@@ -39,6 +39,7 @@ constexpr auto kPumpTimeBudget = std::chrono::milliseconds{2};
 constexpr std::size_t kMaxClipboardBytes = 4096U; // One bounded socket write.
 constexpr std::size_t kRawPayloadBytes = 4U * 1024U * 1024U;
 constexpr std::size_t kRawTargets = 64;
+constexpr std::size_t kDataTargets = kRawTargets - 2; // TARGETS and TIMESTAMP
 constexpr std::size_t kIncomingChunks = 4096;
 constexpr std::size_t kOutgoingTransfers = 4;
 constexpr auto kTransferBudget = std::chrono::seconds{2};
@@ -52,6 +53,10 @@ std::size_t payload_bytes(const SelectionPayload &payload) {
 }
 bool valid_data(const SelectionData &data) {
   return data.target != XCB_ATOM_NONE && data.type != XCB_ATOM_NONE &&
+         data.type != XCB_ATOM_WINDOW && data.type != XCB_ATOM_BITMAP &&
+         data.type != XCB_ATOM_PIXMAP && data.type != XCB_ATOM_DRAWABLE &&
+         data.type != XCB_ATOM_COLORMAP && data.type != XCB_ATOM_CURSOR &&
+         data.type != XCB_ATOM_FONT && data.type != XCB_ATOM_ATOM &&
          (data.format == 8 || data.format == 16 || data.format == 32) &&
          data.bytes.size() % (data.format / 8U) == 0;
 }
@@ -2046,12 +2051,19 @@ std::optional<SelectionRead> ClipboardManager::get_text_with_owner(
   return read;
 }
 
-bool ClipboardManager::portable_target(
+bool ClipboardManager::PortableTarget::accepts(
+    const SelectionData &data) const {
+  return data.target == atom && valid_data(data) &&
+         (!self_typed_bytes || (data.type == atom && data.format == 8));
+}
+
+std::optional<ClipboardManager::PortableTarget>
+ClipboardManager::portable_target(
     xcb_atom_t target, std::chrono::steady_clock::time_point deadline) {
   if (target == atom_utf8_string_ || target == atom_text_plain_ ||
       target == atom_text_plain_utf8_ || target == XCB_ATOM_STRING ||
       target == atom_compound_text_ || target == atom_text_)
-    return true;
+    return PortableTarget{target};
   const auto cookie = xcb_get_atom_name(connection_, target);
   void *raw = nullptr;
   xcb_generic_error_t *error = nullptr;
@@ -2061,12 +2073,12 @@ bool ClipboardManager::portable_target(
     std::free(error);
     if (!connection_healthy())
       fail_closed();
-    return false;
+    return std::nullopt;
   }
   auto name = xcb_ptr(static_cast<xcb_get_atom_name_reply_t *>(raw));
   auto owned_error = xcb_ptr(error);
   if (!name || owned_error || name->name_len == 0 || name->name_len > 128)
-    return false;
+    return std::nullopt;
   const std::string_view value{xcb_get_atom_name_name(name.get()),
                                name->name_len};
   const auto token = [](char byte) {
@@ -2077,19 +2089,25 @@ bool ClipboardManager::portable_target(
   };
   const auto slash = value.find('/');
   if (slash == std::string_view::npos)
-    return false;
+    return std::nullopt;
   const auto tail = value.substr(slash + 1U);
   const auto subtype = tail.substr(0, tail.find(';'));
+  // Chromium and Electron attach opaque byte formats to ordinary text copies.
+  // Require the matching wire type, even if the advertised name looks valid.
+  if (value.starts_with("chromium/x-") && tail.size() > 2 &&
+      std::all_of(tail.begin(), tail.end(), token))
+    return PortableTarget{target, true};
   // Private MIME byte data is portable; arbitrary private/resource atom names
   // provide no such conversion contract and are never probed.
-  return !subtype.empty() &&
-         std::all_of(subtype.begin(), subtype.end(), token) &&
-         std::all_of(tail.begin(), tail.end(),
-                     [&](char byte) {
-                       return token(byte) || byte == ';' || byte == '=';
-                     }) &&
-         (value.starts_with("text/") || value == "image/png" ||
-          value == "image/jpeg" || value.starts_with("application/"));
+  if (!subtype.empty() && std::all_of(subtype.begin(), subtype.end(), token) &&
+      std::all_of(tail.begin(), tail.end(),
+                  [&](char byte) {
+                    return token(byte) || byte == ';' || byte == '=';
+                  }) &&
+      (value.starts_with("text/") || value == "image/png" ||
+       value == "image/jpeg" || value.starts_with("application/")))
+    return PortableTarget{target};
+  return std::nullopt;
 }
 
 std::optional<SelectionSnapshot> ClipboardManager::capture_payload(
@@ -2108,26 +2126,24 @@ std::optional<SelectionSnapshot> ClipboardManager::capture_payload(
   std::vector<xcb_atom_t> targets(catalogue->bytes.size() / 4U);
   std::memcpy(targets.data(), catalogue->bytes.data(), catalogue->bytes.size());
   auto payload = std::make_shared<std::vector<SelectionData>>();
-  std::vector<xcb_atom_t> data_targets;
+  std::vector<PortableTarget> data_targets;
   for (const auto target : targets) {
     if (target == atom_targets_ || target == atom_timestamp_ ||
         target == atom_multiple_ || target == atom_save_targets_)
       continue;
-    if (std::find(data_targets.begin(), data_targets.end(), target) !=
-            data_targets.end() ||
-        !portable_target(target, deadline))
+    const auto format = portable_target(target, deadline);
+    if (!format ||
+        std::ranges::find(data_targets, target, &PortableTarget::atom) !=
+            data_targets.end())
       return std::nullopt;
-    data_targets.push_back(target);
+    data_targets.push_back(*format);
   }
-  if (data_targets.empty())
+  if (data_targets.empty() || data_targets.size() > kDataTargets)
     return std::nullopt;
   std::size_t total = 0;
-  for (const auto target : data_targets) {
-    auto data = read_target(sel, target, *origin, deadline, nullptr);
-    if (!data || !valid_data(*data) || data->type == XCB_ATOM_WINDOW ||
-        data->type == XCB_ATOM_PIXMAP || data->type == XCB_ATOM_DRAWABLE ||
-        data->type == XCB_ATOM_COLORMAP || data->type == XCB_ATOM_CURSOR ||
-        data->type == XCB_ATOM_FONT || data->type == XCB_ATOM_ATOM ||
+  for (const auto &target : data_targets) {
+    auto data = read_target(sel, target.atom, *origin, deadline, nullptr);
+    if (!data || !target.accepts(*data) ||
         data->bytes.size() > kRawPayloadBytes - total)
       return std::nullopt;
     total += data->bytes.size();
@@ -2330,7 +2346,7 @@ bool ClipboardManager::publish_payload(
     const SelectionRead *expected, PayloadPublication *publication) {
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||
       (payload &&
-       (payload->size() + 2U > kRawTargets ||
+       (payload->size() > kDataTargets ||
         payload_bytes(payload) > kRawPayloadBytes ||
         !std::all_of(payload->begin(), payload->end(), valid_data))) ||
       (expected && !current_connection(*expected))) {
@@ -2618,19 +2634,17 @@ PayloadPublication ClipboardManager::set_payload_if_owner(
   PayloadPublication publication;
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||
       !current_connection(expected) || !payload ||
-      payload->size() > kRawTargets ||
+      payload->size() > kDataTargets ||
       payload_bytes(payload) > kRawPayloadBytes)
     return publication;
   std::vector<xcb_atom_t> seen;
   for (const auto &data : *payload) {
-    if (!valid_data(data) || data.type == atom_incr_ ||
-        data.type == XCB_ATOM_WINDOW || data.type == XCB_ATOM_PIXMAP ||
-        data.type == XCB_ATOM_DRAWABLE || data.type == XCB_ATOM_COLORMAP ||
-        data.type == XCB_ATOM_CURSOR || data.type == XCB_ATOM_FONT ||
-        data.type == XCB_ATOM_ATOM || data.target == atom_targets_ ||
-        data.target == atom_timestamp_ ||
-        std::find(seen.begin(), seen.end(), data.target) != seen.end() ||
-        !portable_target(data.target, deadline))
+    if (data.target == XCB_ATOM_NONE || data.type == atom_incr_ ||
+        data.target == atom_targets_ || data.target == atom_timestamp_ ||
+        std::find(seen.begin(), seen.end(), data.target) != seen.end())
+      return publication;
+    const auto target = portable_target(data.target, deadline);
+    if (!target || !target->accepts(data))
       return publication;
     seen.push_back(data.target);
   }

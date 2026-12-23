@@ -4947,6 +4947,13 @@ void test_raw_payload_roundtrip_and_incr_receipt() {
   payload->push_back({png, png, 8, std::vector<std::uint8_t>(16384, 0xa5)});
   const auto jpeg = intern_atom(peer.value, "image/jpeg");
   payload->push_back({jpeg, jpeg, 8, {0xff, 0xd8, 0, 0xff}});
+  for (const auto *name :
+       {"chromium/x-source-url", "chromium/x-web-custom-data",
+        "chromium/x-internal-source-rfh-token"}) {
+    const auto target = intern_atom(peer.value, name);
+    const auto tag = static_cast<std::uint8_t>(payload->size());
+    payload->push_back({target, target, 8, {tag, 0, 0x80, 0xff}});
+  }
   const auto opaque = intern_atom(peer.value, "application/octet-stream");
   std::vector<std::uint8_t> words32(4116), words16(4102);
   for (std::size_t i = 0; i < words32.size(); ++i)
@@ -4962,6 +4969,23 @@ void test_raw_payload_roundtrip_and_incr_receipt() {
   const auto empty =
       source->get_selection_identity(punto::Selection::Clipboard);
   expect(empty.has_value(), "real source origin");
+  const auto custom_data =
+      intern_atom(peer.value, "chromium/x-web-custom-data");
+  for (const auto &bad : {
+           punto::SelectionData{custom_data, XCB_ATOM_BITMAP, 32, {1, 0, 0, 0}},
+           punto::SelectionData{custom_data, custom_data, 16, {1, 0}},
+           punto::SelectionData{custom_data, utf8, 8, {1}},
+           punto::SelectionData{opaque, XCB_ATOM_BITMAP, 32, {1, 0, 0, 0}},
+       }) {
+    auto invalid = std::make_shared<std::vector<punto::SelectionData>>(1, bad);
+    expect(
+        !source
+             ->set_payload_if_owner(punto::Selection::Clipboard, *empty,
+                                    invalid,
+                                    std::chrono::steady_clock::now() + 1s)
+             .submitted,
+        "resource IDs and incorrectly typed browser data cannot be published");
+  }
   const auto source_publication =
       source->set_payload_if_owner(punto::Selection::Clipboard, *empty, payload,
                                    std::chrono::steady_clock::now() + 1s);
@@ -5892,6 +5916,10 @@ void test_raw_snapshot_never_probes_action_targets() {
   const std::array forbidden{intern_atom(peer.value, "DELETE"),
                              static_cast<xcb_atom_t>(XCB_ATOM_PIXMAP),
                              intern_atom(peer.value, "PUNTO_PRIVATE_BYTES"),
+                             intern_atom(peer.value, "chromium/x-"),
+                             intern_atom(peer.value, "chromium/x-a/b"),
+                             intern_atom(peer.value, "chromium/x-a;command=1"),
+                             intern_atom(peer.value, "chromium/DELETE"),
                              intern_atom(peer.value, "application/")};
   auto error = xcb_ptr(xcb_request_check(
       peer.value, xcb_set_selection_owner_checked(peer.value, window, clipboard,
@@ -5901,6 +5929,13 @@ void test_raw_snapshot_never_probes_action_targets() {
       manager->get_selection_identity(punto::Selection::Clipboard);
   expect(initial.has_value(), "fenced actual owner before refusal");
   std::atomic<xcb_atom_t> advertised_forbidden{forbidden.front()};
+  const auto browser_data =
+      intern_atom(peer.value, "chromium/x-web-custom-data");
+  std::vector<xcb_atom_t> formats{utf8};
+  for (int i = 1; i < 63; ++i)
+    formats.push_back(
+        intern_atom(peer.value, "chromium/x-data-" + std::to_string(i)));
+  std::atomic<int> format_count{0};
   std::atomic<unsigned int> action_requests{0}, data_requests{0};
   std::exception_ptr failure;
   std::jthread provider{[&](std::stop_token stop) {
@@ -5931,19 +5966,32 @@ void test_raw_snapshot_never_probes_action_targets() {
           if (const auto bad = advertised_forbidden.load();
               bad != XCB_ATOM_NONE)
             catalogue.push_back(bad);
+          if (const auto count = format_count.load()) {
+            // A foreign owner need not advertise TIMESTAMP. We always do.
+            catalogue = {targets};
+            catalogue.insert(catalogue.end(), formats.begin(),
+                             formats.begin() + count);
+          }
           xcb_change_property(peer.value, XCB_PROP_MODE_REPLACE,
                               request.requestor, property, XCB_ATOM_ATOM, 32,
                               static_cast<std::uint32_t>(catalogue.size()),
                               catalogue.data());
           notify.property = property;
+        } else if (request.target == browser_data) {
+          xcb_change_property(peer.value, XCB_PROP_MODE_REPLACE,
+                              request.requestor, property, XCB_ATOM_BITMAP, 32,
+                              1, &window);
+          notify.property = property;
         } else if (std::find(forbidden.begin(), forbidden.end(),
                              request.target) != forbidden.end()) {
           ++action_requests;
-        } else if (request.target == utf8) {
+        } else if (std::ranges::find(formats, request.target) !=
+                   formats.end()) {
           ++data_requests;
           constexpr char text[] = "fresh";
           xcb_change_property(peer.value, XCB_PROP_MODE_REPLACE,
-                              request.requestor, property, utf8, 8, 5, text);
+                              request.requestor, property, request.target, 8, 5,
+                              text);
           notify.property = property;
         }
         xcb_send_event(peer.value, 0, request.requestor,
@@ -5972,7 +6020,29 @@ void test_raw_snapshot_never_probes_action_targets() {
            "action/resource/non-MIME private/malformed MIME rejects without "
            "data/action probes");
   }
+  advertised_forbidden = browser_data;
+  const auto unsafe = manager->capture_payload(
+      punto::Selection::Clipboard, std::chrono::steady_clock::now() + 1s);
+  expect(
+      !unsafe && data_requests == 1 && action_requests == 0,
+      "a resource ID behind a browser data target rejects the whole snapshot");
   advertised_forbidden = XCB_ATOM_NONE;
+  format_count = 63;
+  const auto too_many = manager->capture_payload(
+      punto::Selection::Clipboard, std::chrono::steady_clock::now() + 2s);
+  const auto owner =
+      manager->get_selection_identity(punto::Selection::Clipboard);
+  expect(!too_many && data_requests == 1 && owner && owner->owner == window &&
+             owner->owner_generation == initial->owner_generation,
+         "an unpublishable catalogue is refused before data reads or takeover");
+  format_count = 62;
+  const auto full = manager->capture_payload(
+      punto::Selection::Clipboard, std::chrono::steady_clock::now() + 2s);
+  expect(full && full->payload && full->payload->size() == 62 &&
+             full->payload->front().bytes ==
+                 std::vector<std::uint8_t>({'f', 'r', 'e', 's', 'h'}),
+         "the largest restorable snapshot preserves the source data");
+  format_count = 0;
   auto reassert = xcb_ptr(xcb_request_check(
       peer.value, xcb_set_selection_owner_checked(peer.value, window, clipboard,
                                                   XCB_CURRENT_TIME)));

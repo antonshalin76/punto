@@ -8010,21 +8010,13 @@ class EventLoopGtkE2E(unittest.TestCase):
         for code in (KEY_TAB, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
             self.assertFalse(self.key_is_down(code))
 
-    def test_auto_tab_portable_clipboard_preserves_all_representations(self) -> None:
-        self.prepare_word_editor()
-        self.window.remove(self.entry)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        destination = Gtk.Entry()
-        box.pack_start(self.entry, False, False, 0)
-        box.pack_start(destination, False, False, 0)
-        self.window.add(box)
-        self.window.show_all()
-        self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "portable clipboard source focus")
+    def prepare_portable_clipboard(self):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         payloads = (
             ("UTF8_STRING", "UTF8_STRING", 8, b"portable clipboard sentinel"),
             ("text/html", "text/html", 8, b"<b>portable</b>\x00tail"),
+            ("chromium/x-web-custom-data", "chromium/x-web-custom-data", 8,
+             b"\x00\xff\x80\x00"),
             ("application/x-punto-fixture", "application/octet-stream", 8,
              b"\x00\xff\x01\x00\x7f\x80\x00"),
         )
@@ -8077,15 +8069,32 @@ class EventLoopGtkE2E(unittest.TestCase):
             return data
         before = snapshot()
         self.assertEqual(before, sorted(payloads))
+
+        def assert_restored() -> None:
+            self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+                            == "portable clipboard sentinel", "complete baseline restoration")
+            self.assertEqual(snapshot(), before)
+        return assert_restored
+
+    def test_auto_tab_portable_clipboard_preserves_all_representations(self) -> None:
+        self.prepare_word_editor()
+        self.window.remove(self.entry)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        destination = Gtk.Entry()
+        box.pack_start(self.entry, False, False, 0)
+        box.pack_start(destination, False, False, 0)
+        self.window.add(box)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "portable clipboard source focus")
+        assert_restored = self.prepare_portable_clipboard()
         daemon_pid = self.harness.process.pid
         self.harness.type_word("ghbdtn")
         self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "portable source word")
         self.harness.send_key(KEY_TAB)
         self.pump_until(destination.has_focus, "original Tab after portable correction")
         self.assertEqual(self.entry.get_text(), "привет", self.harness.diagnostic())
-        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
-                        == "portable clipboard sentinel", "complete baseline restoration")
-        self.assertEqual(snapshot(), before)
+        assert_restored()
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertIsNone(self.harness.process.poll())
         self.assertEqual(self.output_count(KEY_TAB, 1), 1)
@@ -10660,6 +10669,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_space_automatic_correction_and_immediate_inverse(self) -> None:
         terminal, received = self.prepare_vte_line_editor()
+        assert_restored = self.prepare_portable_clipboard()
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_SPACE)
         self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
@@ -10674,7 +10684,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.exists() and received.read_bytes() == b"ghbdtn \n",
                         "terminal inverse restores exact original word and Space")
-        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        assert_restored()
 
     def test_vte_reverse_space_inverse_restores_exact_utf8_and_layout(self) -> None:
         terminal, received = self.prepare_vte_line_editor()

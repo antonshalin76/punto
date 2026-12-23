@@ -310,10 +310,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
             check=True, capture_output=True, text=True, timeout=3,
         ).stdout.splitlines()
-        checked_targets = sorted(
-            target for target in targets
-            if target == "text/html" or target.startswith("chromium/x-")
-        )
+        metadata = {"TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS"}
+        checked_targets = sorted(set(targets) - metadata)
         payloads = {
             target: subprocess.run(
                 ["xclip", "-selection", "clipboard", "-t", target, "-o"],
@@ -322,6 +320,20 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             for target in checked_targets
         }
         return self.clipboard_owner(), sorted(targets), payloads
+
+    def copy_browser_selection(self, expected):
+        self.xdo("key", "ctrl+c")
+        self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
+                        == expected, "browser owns the freshly copied text")
+        before = self.rich_clipboard_snapshot()
+        self.assertIn("chromium/x-internal-source-rfh-token", before[2])
+        return before
+
+    def assert_browser_copy_restored(self, before):
+        self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
+                        == before[2]["UTF8_STRING"].decode(),
+                        "original browser clipboard restored", timeout=2)
+        self.assertEqual(self.rich_clipboard_snapshot()[2], before[2])
 
     def external_clipboard_target(self, target):
         # Pump GTK while an independent X client reads a GTK-owned selection.
@@ -690,6 +702,32 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_contenteditable_paragraph_automatic_layout_immediate_undo(self):
         self.check_paragraph_automatic_layout(undo=True)
+
+    def test_contenteditable_paragraph_automatic_layout_after_browser_copy(self):
+        self.xdo("key", "ctrl+a")
+        before = self.copy_browser_selection("before ")
+        self.xdo("key", "ctrl+End")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "caret after copied prefix")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn", 13, 13],
+                        "word typed with browser data in clipboard")
+        self.harness.send_key(gtk.KEY_PAUSE)
+        self.wait_word_dispatches(1, "manual paragraph conversion after copy")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before привет", 13, 13],
+                        "Pause replaces only the word")
+        self.assert_browser_copy_restored(before)
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.harness.type_word("hello")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before привет руддщ", 19, 19],
+                        "physical English keys produce Russian source text")
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.wait_word_dispatches(2, "automatic conversion after restored browser copy")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before привет hello ", 20, 20],
+                        "automatic reverse conversion in the same paragraph")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assert_browser_copy_restored(before)
 
     def check_paragraph_automatic_layout(self, *, undo):
         clipboard = self.plain_clipboard_snapshot()
@@ -1489,20 +1527,13 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_extensionless_unrepresentable_selection_preserves_rich_clipboard(self):
         self.prepare_unrepresentable_selection()
-        self.xdo("key", "ctrl+c")
-        before = self.rich_clipboard_snapshot()
-        self.assertIn("chromium/x-internal-source-rfh-token", before[2],
-                      "real Chromium non-text metadata was read, not assumed")
-        source = self.browser_state()[:7]
-        attempts = self.word_edit_attempts()
+        before = self.copy_browser_selection("ghbdtn☃☃")
         self.send_chord((gtk.KEY_LEFTSHIFT,))
-        self.pump_until(lambda: self.word_edit_attempts() > attempts,
-                        "unrepresentable selection refusal was attempted")
-        self.wait_for_fresh_dom(self.browser_state()[-1], "fresh rich-refusal DOM")
-        self.assertEqual(self.browser_state()[:7], source)
-        self.assertEqual(self.rich_clipboard_snapshot(), before)
-        self.assertIn("rejection_stage=clipboard_snapshot_targets", self.full_diagnostic())
-        self.assertEqual(self.dispatches(), 0)
+        self.wait_word_dispatches(1, "Shift+Pause after a real browser copy")
+        self.pump_until(lambda: self.browser_state()[:3] == ["привет☃☃", 8, 8],
+                        "browser selection converted without losing unmapped characters")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assert_browser_copy_restored(before)
 
     def assert_oversized_native_word_refuses_and_recovers(self, source):
         self.xdo("type", "--clearmodifiers", "--delay", "0", source)

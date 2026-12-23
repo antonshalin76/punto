@@ -419,7 +419,12 @@ private:
   read_target(Selection sel, xcb_atom_t target, const SelectionRead &origin,
               std::chrono::steady_clock::time_point deadline,
               ClipboardResult *result);
-  [[nodiscard]] bool
+  struct PortableTarget {
+    xcb_atom_t atom;
+    bool self_typed_bytes = false;
+    [[nodiscard]] bool accepts(const SelectionData &data) const;
+  };
+  [[nodiscard]] std::optional<PortableTarget>
   portable_target(xcb_atom_t target,
                   std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool

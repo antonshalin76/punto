@@ -2381,12 +2381,12 @@ bool ClipboardManager::publish_payload(
       return true;
     }
     grabbed = false;
-    if (!is_open() || connection_ != original_connection ||
+    if (connection_ != original_connection ||
         connection_generation_ != original_generation) {
       return false;
     }
-    if (!complete_checked_request(xcb_ungrab_server_checked(connection_),
-                                  deadline)) {
+    if (!is_open() || !complete_checked_request(
+                          xcb_ungrab_server_checked(connection_), deadline)) {
       fail_closed();
       return false;
     }
@@ -2395,6 +2395,22 @@ bool ClipboardManager::publish_payload(
   const auto unlock = [&](xcb_connection_t *) { (void)release_guard(); };
   const std::unique_ptr<xcb_connection_t, decltype(unlock)> release_on_exit{
       original_connection, unlock};
+  // GetSelectionOwner fences the preceding checked request. After Set, queue
+  // the checked release behind the query before waiting for either reply.
+  const auto owner_after = [&](xcb_void_cookie_t request,
+                               bool release) -> std::optional<xcb_window_t> {
+    const auto query = xcb_get_selection_owner(connection_, selection);
+    if (release && !release_guard())
+      return std::nullopt;
+    x11_detail::XcbOperationResult result{};
+    auto owner = xcb_ptr(static_cast<xcb_get_selection_owner_reply_t *>(
+        connection_owner_.wait_for_reply(query.sequence, deadline, result)));
+    if (!owner || !connection_owner_.check_after_reply(request, result)) {
+      fail_closed();
+      return std::nullopt;
+    }
+    return owner->owner;
+  };
   if (expected) {
     for (;;) {
       // A peer's identity fence may defer another old-generation read. Finish
@@ -2410,22 +2426,9 @@ bool ClipboardManager::publish_payload(
         return false;
       }
       grabbed = true;
-      if (!complete_checked_request(xcb_grab_server_checked(connection_),
-                                    deadline)) {
-        fail_closed();
-        return false;
-      }
-      const auto cookie = xcb_get_selection_owner(connection_, selection);
-      void *raw_owner = nullptr;
-      xcb_generic_error_t *raw_error = nullptr;
-      if (!wait_for_reply(cookie.sequence, deadline, &raw_owner, &raw_error)) {
-        fail_closed();
-        return false;
-      }
-      auto owner =
-          xcb_ptr(static_cast<xcb_get_selection_owner_reply_t *>(raw_owner));
-      auto error = xcb_ptr(raw_error);
-      if (error || !owner)
+      const auto owner =
+          owner_after(xcb_grab_server_checked(connection_), false);
+      if (!owner)
         return false;
       xcb_generic_event_t *raw_request = nullptr;
       const bool history_complete = drain_queued_events_to_fence(
@@ -2441,7 +2444,7 @@ bool ClipboardManager::publish_payload(
         // guarded owner/history fence under the same deadline and total budget.
         continue;
       }
-      if (!current_connection(*expected) || owner->owner != expected->owner ||
+      if (!current_connection(*expected) || *owner != expected->owner ||
           state.observed_owner != expected->owner ||
           (expected->owner != XCB_WINDOW_NONE &&
            state.observed_selection_timestamp !=
@@ -2469,21 +2472,10 @@ bool ClipboardManager::publish_payload(
       connection_, published_owner, selection, timestamp);
   if (publication)
     publication->submitted = true;
-  const auto query_cookie = xcb_get_selection_owner(connection_, selection);
-  void *raw_owner = nullptr;
-  xcb_generic_error_t *raw_error = nullptr;
-  if (!wait_for_reply(query_cookie.sequence, deadline, &raw_owner,
-                      &raw_error)) {
-    state.owns = false;
-    state.payload.reset();
-    fail_closed();
+  const auto owner = owner_after(owner_cookie, true);
+  if (!owner)
     return false;
-  }
-  auto owner =
-      xcb_ptr(static_cast<xcb_get_selection_owner_reply_t *>(raw_owner));
-  auto query_error = xcb_ptr(raw_error);
-  if (!complete_checked_request(owner_cookie, deadline) || query_error ||
-      !owner || owner->owner != published_owner || !connection_healthy()) {
+  if (*owner != published_owner || !connection_healthy()) {
     state.owns = false;
     state.payload.reset();
     if (!connection_healthy()) {
@@ -2515,9 +2507,6 @@ bool ClipboardManager::publish_payload(
   state.receipt_request_sequence = 0;
   state.receipt_deadline = std::chrono::steady_clock::time_point::max();
 
-  if (!release_guard()) {
-    return false;
-  }
   while (connection_healthy() &&
          (state.owner_generation == previous_owner_generation ||
           state.observed_owner != published_owner ||

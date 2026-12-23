@@ -127,6 +127,10 @@ private:
   friend class X11Session;
   explicit BoundedXcbConnection(xcb_connection_t *connection,
                                 int screen_number) noexcept;
+  // A later reply on this connection must already have arrived.
+  [[nodiscard]] bool
+  check_after_reply(xcb_void_cookie_t cookie,
+                    x11_detail::XcbOperationResult &result) noexcept;
   [[nodiscard]] void *
   poll_reply(std::uint32_t sequence,
              std::chrono::steady_clock::time_point deadline,

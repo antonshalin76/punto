@@ -1184,7 +1184,16 @@ bool BoundedXcbConnection::check_request(
     result = barrier_result;
     return false;
   }
+  return check_after_reply(cookie, result);
+}
 
+bool BoundedXcbConnection::check_after_reply(
+    xcb_void_cookie_t cookie, x11_detail::XcbOperationResult &result) noexcept {
+  if (!is_open() || cookie.sequence == 0) {
+    result = x11_detail::XcbOperationResult::ConnectionFailed;
+    close();
+    return false;
+  }
   void *reply = nullptr;
   xcb_generic_error_t *error = nullptr;
   const int ready =

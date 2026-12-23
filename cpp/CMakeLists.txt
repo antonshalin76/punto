@@ -1040,6 +1040,7 @@ if(BUILD_TESTING)
         src/x11_session.cpp
     )
     target_link_options(punto-clipboard-contract PRIVATE
+        -Wl,--wrap=xcb_connection_has_error
         -Wl,--wrap=xcb_poll_for_reply
         -Wl,--wrap=xcb_intern_atom
         -Wl,--wrap=xcb_prefetch_extension_data

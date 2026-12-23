@@ -114,6 +114,9 @@ enum class Stage {
   PeerCopy,
   ReleaseCopy,
   ReleaseABA,
+  GrabUnconfirmed,
+  SetUnconfirmed,
+  ConnectionErrorAfterSet,
   GrabStop,
   SetStop,
   ReleaseStop
@@ -133,6 +136,9 @@ bool held = false;
 bool consumed = false;
 bool peer_queued_while_held = false;
 bool count_all_writes = false;
+bool waited_before_release = false;
+unsigned int held_barriers = 0;
+unsigned int unconfirmed = 0;
 unsigned int grabs = 0;
 unsigned int releases = 0;
 unsigned int writes = 0;
@@ -153,6 +159,8 @@ void reset(xcb_connection_t *candidate = nullptr) {
   second_payload_property = XCB_ATOM_NONE;
   server = -1;
   held = consumed = peer_queued_while_held = count_all_writes = false;
+  waited_before_release = false;
+  held_barriers = unconfirmed = 0;
   grabs = releases = writes = writes_while_held = 0;
   responses = responses_while_held = 0;
 }
@@ -174,6 +182,18 @@ void stop_after_actual_request(xcb_connection_t *candidate, Stage boundary) {
 } // namespace publication_guard_fault
 
 extern "C" {
+int __real_xcb_connection_has_error(xcb_connection_t *);
+int __wrap_xcb_connection_has_error(xcb_connection_t *connection) {
+  namespace guard = publication_guard_fault;
+  // A failed connection can still have a live socket holding the X server.
+  if (connection == guard::connection && guard::held && guard::writes &&
+      guard::stage == guard::Stage::ConnectionErrorAfterSet) {
+    guard::consumed = true;
+    return XCB_CONN_ERROR;
+  }
+  return __real_xcb_connection_has_error(connection);
+}
+
 int __real_xcb_poll_for_reply(xcb_connection_t *, unsigned int, void **,
                               xcb_generic_error_t **);
 int __wrap_xcb_poll_for_reply(xcb_connection_t *connection,
@@ -181,6 +201,16 @@ int __wrap_xcb_poll_for_reply(xcb_connection_t *connection,
                               xcb_generic_error_t **error) {
   const int ready =
       __real_xcb_poll_for_reply(connection, sequence, reply, error);
+  if (connection == publication_guard_fault::connection) {
+    using namespace publication_guard_fault;
+    if (held && writes)
+      waited_before_release = true;
+    if (unconfirmed && sequence == unconfirmed && ready && reply && !*reply &&
+        error && !*error) {
+      consumed = true;
+      return 0;
+    }
+  }
   if (connection == peer_response_fault::connection &&
       peer_response_fault::actual_delayed_barriers != 0 && ready != 0 &&
       reply && !*reply && error && !*error)
@@ -232,6 +262,9 @@ xcb_void_cookie_t __real_xcb_grab_server_checked(xcb_connection_t *);
 xcb_void_cookie_t __wrap_xcb_grab_server_checked(xcb_connection_t *connection) {
   const auto cookie = __real_xcb_grab_server_checked(connection);
   if (connection == publication_guard_fault::connection) {
+    if (publication_guard_fault::stage ==
+        publication_guard_fault::Stage::GrabUnconfirmed)
+      publication_guard_fault::unconfirmed = cookie.sequence;
     publication_guard_fault::held = true;
     ++publication_guard_fault::grabs;
     publication_guard_fault::stop_after_actual_request(
@@ -294,6 +327,9 @@ __wrap_xcb_set_selection_owner_checked(xcb_connection_t *connection,
       publication_guard_fault::count_all_writes)
     ++publication_guard_fault::writes;
   if (connection == publication_guard_fault::connection) {
+    if (publication_guard_fault::stage ==
+        publication_guard_fault::Stage::SetUnconfirmed)
+      publication_guard_fault::unconfirmed = cookie.sequence;
     if (publication_guard_fault::held) {
       ++publication_guard_fault::writes_while_held;
     }
@@ -323,6 +359,9 @@ xcb_get_input_focus_cookie_t __real_xcb_get_input_focus(xcb_connection_t *);
 xcb_get_input_focus_cookie_t
 __wrap_xcb_get_input_focus(xcb_connection_t *connection) {
   const auto cookie = __real_xcb_get_input_focus(connection);
+  if (connection == publication_guard_fault::connection &&
+      publication_guard_fault::held)
+    ++publication_guard_fault::held_barriers;
   if (connection == peer_response_fault::connection &&
       peer_response_fault::delay_next_barrier) {
     if (peer_response_fault::barriers_before_delay != 0) {
@@ -6069,6 +6108,38 @@ void test_raw_snapshot_never_probes_action_targets() {
 
 enum class ForeignDisposition { Absent, Owned, Released };
 
+void test_guarded_publication_fences() {
+  using namespace std::chrono_literals;
+  namespace guard = publication_guard_fault;
+  NestedXServer server = start_nested_xvfb();
+  for (auto stage :
+       {guard::Stage::None, guard::Stage::GrabUnconfirmed,
+        guard::Stage::SetUnconfirmed, guard::Stage::ConnectionErrorAfterSet}) {
+    auto manager = raw_manager(server.display.c_str());
+    const auto sel = punto::Selection::Clipboard;
+    expect(manager->set_text(sel, "baseline") == punto::ClipboardResult::Ok,
+           "publish baseline before testing checked acknowledgements");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin.has_value(), "current clipboard identity");
+    guard::reset(punto::ClipboardManagerTestAccess::connection(*manager));
+    guard::stage = stage;
+    const auto result = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("replacement"),
+        std::chrono::steady_clock::now() + 500ms);
+    const bool submitted = stage != guard::Stage::GrabUnconfirmed;
+    const bool success = stage == guard::Stage::None;
+    expect(result.completed == success && result.submitted == submitted &&
+               manager->is_open() == success && guard::consumed == !success &&
+               guard::grabs == 1 && guard::writes == unsigned(submitted) &&
+               guard::writes_while_held == guard::writes && !guard::held,
+           "owner reply alone cannot authorize a write or confirm publication");
+    expect(!guard::held_barriers && !guard::waited_before_release,
+           "no extra focus barrier under grab or reply wait before queuing "
+           "release");
+    guard::reset();
+  }
+}
+
 void test_raw_uncertain_publication_preserves_baseline(
     publication_guard_fault::Stage stage, ForeignDisposition foreign) {
   using namespace std::chrono_literals;
@@ -6314,6 +6385,7 @@ int main(int argc, char **argv) {
                 ForeignDisposition::Released})
             test_raw_uncertain_publication_preserves_baseline(stage, foreign);
       } else if (selected == "publication-guard") {
+        test_guarded_publication_fences();
         test_conditional_publication_from_absent_owner();
         test_conditional_publication_preserves_queued_foreign_copy();
         test_conditional_publication_releases_before_serving_request();
@@ -6394,6 +6466,7 @@ int main(int argc, char **argv) {
           publication_fault::Stage::ForeignTakeover);
     });
     run("same-owner-fence", test_xfixes_timestamp_fences_same_owner_new_copy);
+    run("publication-fences", test_guarded_publication_fences);
     run("publication-absent", test_conditional_publication_from_absent_owner);
     run("publication-peer-copy",
         test_conditional_publication_preserves_queued_foreign_copy);

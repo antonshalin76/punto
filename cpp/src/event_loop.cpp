@@ -47,6 +47,8 @@ constexpr auto kRuntimeShutdownDeadline = std::chrono::seconds{3};
 constexpr auto kOutputWriteTimeout = std::chrono::seconds{2};
 constexpr std::size_t kMacroEventCapacity = 4096;
 constexpr auto kFrameCoalesceBudget = std::chrono::milliseconds{4};
+constexpr auto kAutoInputQuiet = std::chrono::milliseconds{30};
+constexpr auto kTabReleaseReserve = std::chrono::milliseconds{50};
 constexpr auto kUndoWindow = std::chrono::milliseconds{2500};
 
 #if defined(PUNTO_DELIVERED_TRIGGER_PROTOTYPE)
@@ -1361,7 +1363,8 @@ void EventLoop::dispatch_read_frame() {
                             : input_frame_accepts_.front();
   HeldTabFrame held;
   held.accepted_at = accepted;
-  held.deadline = accepted + std::chrono::milliseconds{1000};
+  // The one-second limit includes returning the original key after the edit.
+  held.deadline = accepted + std::chrono::seconds{1} - kTabReleaseReserve;
   held.events = std::move(read_frame_events_);
   read_frame_events_.clear();
   const auto previous_word_id = next_word_id_;
@@ -3231,14 +3234,17 @@ void EventLoop::process_pending_word_edit() {
     pending_is_undo_ = false;
     return;
   }
+  // Let the renderer publish the separator before the first AUTO caret read.
+  // Stay in the input loop so new keys update the candidate during this time.
+  const auto quiet =
+      pending_word_edit_ ? std::chrono::milliseconds{6} : kAutoInputQuiet;
   if (!word_editor_ || word_editor_->busy() ||
       (pending_is_undo_ && word_editor_->has_pending_paste()) || pause_down_ ||
       modifiers_.any_ctrl() || modifiers_.any_shift() || modifiers_.any_alt() ||
       modifiers_.any_meta() || held_keys_.any() || input_frame_size_ != 0 ||
       !input_frame_accepts_.empty() ||
       stop_requested_.load(std::memory_order_relaxed) ||
-      std::chrono::steady_clock::now() - last_key_event_at_ <
-          std::chrono::milliseconds{6}) {
+      std::chrono::steady_clock::now() - last_key_event_at_ < quiet) {
     return;
   }
   // A poll timeout alone is not an admission fence: input may arrive between

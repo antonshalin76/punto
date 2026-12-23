@@ -55,6 +55,7 @@ bool consume_private_fault_marker(const char *path) {
 std::mutex keyboard_query_mutex;
 std::optional<std::pair<xcb_connection_t *, unsigned int>> keyboard_query;
 thread_local std::uint64_t keyboard_request_id = 0;
+thread_local xcb_connection_t *held_keyboard_connection = nullptr;
 thread_local bool fixture_session_query = false;
 
 extern "C" void
@@ -143,8 +144,9 @@ void mark_private_macro_event(const char *path) noexcept {
   }
 }
 
-extern "C" bool punto_e2e_hold_contextual_result() {
-  const int marker = ::open("/run/punto-e2e-hold-contextual-result",
+extern "C" bool punto_e2e_hold_word_result(bool contextual) {
+  const int marker = ::open(contextual ? "/run/punto-e2e-hold-contextual-result"
+                                       : "/run/punto-e2e-hold-word-result",
                             O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (marker < 0)
     return false;
@@ -155,7 +157,9 @@ extern "C" bool punto_e2e_hold_contextual_result() {
                     (metadata.st_mode & 0077) == 0;
   (void)::close(marker);
   if (held)
-    mark_private_macro_event("/run/punto-e2e-contextual-result-held");
+    mark_private_macro_event(contextual
+                                 ? "/run/punto-e2e-contextual-result-held"
+                                 : "/run/punto-e2e-word-result-held");
   return held;
 }
 
@@ -1269,15 +1273,8 @@ extern "C" int __wrap_xcb_poll_for_reply(xcb_connection_t *connection,
         std::abort();
       (void)::close(marker);
     }
-    // Test-only delayed delivery of an already captured reply, not a server
-    // delay or a production timeout. Never retain the mutex while waiting.
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds{2};
-    while (hold && std::chrono::steady_clock::now() < deadline &&
-           !consume_private_fault_marker(
-               "/run/punto-e2e-release-keyboard-observation")) {
-      std::this_thread::sleep_for(std::chrono::milliseconds{1});
-    }
+    if (hold)
+      held_keyboard_connection = connection;
   }
   return result;
 }
@@ -1346,6 +1343,18 @@ extern "C" void __wrap_xcb_disconnect(xcb_connection_t *connection) {
     if (injected_keymap_connection == connection) {
       injected_keymap_connection = nullptr;
       injected_keymap_query.reset();
+    }
+  }
+  // Delay delivery of the complete sample. Holding the XKB reply itself
+  // consumes the deadline for the following focus and pointer reads.
+  if (held_keyboard_connection == connection) {
+    held_keyboard_connection = nullptr;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (std::chrono::steady_clock::now() < deadline &&
+           !consume_private_fault_marker(
+               "/run/punto-e2e-release-keyboard-observation")) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
   }
   __real_xcb_disconnect(connection);
@@ -1628,9 +1637,9 @@ punto::DictionaryLoadOutcome deterministic_dictionary_loader() {
   const ScopedFixturePath russian{"/tmp/punto-e2e-ru" + suffix};
   const ScopedFixturePath affix{"/tmp/punto-e2e" + suffix + ".aff"};
   punto::DictionaryLoadOutcome outcome;
-  if (!write_fixture(english.path, "2\nhello\nworld\n") ||
+  if (!write_fixture(english.path, "3\nhello\nworld\nafter\n") ||
       !write_fixture(russian.path,
-                     "6\nпривет\nжест\nлюблю\nклуб\nпляж\nалоэ\n") ||
+                     "7\nпривет\nжест\nлюблю\nклуб\nпляж\nалоэ\nзнаешь\n") ||
       !write_fixture(affix.path,
                      "SET UTF-8\nTRY esiarntolcdugmphbyfvkwzxjq\n")) {
     return outcome;

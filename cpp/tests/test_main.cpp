@@ -4,6 +4,7 @@
 #include "punto/history_manager.hpp"
 #include "punto/input_buffer.hpp"
 #include "punto/ipc_server.hpp"
+#include "punto/key_entry_text.hpp"
 #include "punto/layout_sync_sound.hpp"
 #include "punto/runtime_tuning.hpp"
 #include "punto/terminal_detection.hpp"
@@ -14,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include <atomic>
 #include <chrono>
@@ -127,6 +129,86 @@ void test_text_processor() {
   expect(transliterate("привет") == "privet", "transliterate");
 }
 
+void test_physical_key_levels_match_xkb() {
+  const auto context =
+      std::unique_ptr<xkb_context, decltype(&xkb_context_unref)>(
+          xkb_context_new(XKB_CONTEXT_NO_FLAGS), xkb_context_unref);
+  expect(context != nullptr, "XKB oracle context");
+  const xkb_rule_names names{"evdev", "pc105", "us,ru", "", ""};
+  const auto keymap = std::unique_ptr<xkb_keymap, decltype(&xkb_keymap_unref)>(
+      xkb_keymap_new_from_names(context.get(), &names,
+                                XKB_KEYMAP_COMPILE_NO_FLAGS),
+      xkb_keymap_unref);
+  expect(keymap != nullptr, "standard US/RU XKB oracle map");
+  const auto state = std::unique_ptr<xkb_state, decltype(&xkb_state_unref)>(
+      xkb_state_new(keymap.get()), xkb_state_unref);
+  expect(state != nullptr, "XKB oracle state");
+  const auto modifier = [&](const char *name) {
+    const auto index = xkb_keymap_mod_get_index(keymap.get(), name);
+    expect(index != XKB_MOD_INVALID, "XKB oracle modifier exists");
+    return xkb_mod_mask_t{1} << index;
+  };
+  const auto shift_mask = modifier(XKB_MOD_NAME_SHIFT);
+  const auto caps_mask = modifier(XKB_MOD_NAME_CAPS);
+  const auto num_mask = modifier(XKB_MOD_NAME_NUM);
+  const ScanCode codes[]{
+      KEY_A,         KEY_B,          KEY_C,     KEY_D,         KEY_E,
+      KEY_F,         KEY_G,          KEY_H,     KEY_I,         KEY_J,
+      KEY_K,         KEY_L,          KEY_M,     KEY_N,         KEY_O,
+      KEY_P,         KEY_Q,          KEY_R,     KEY_S,         KEY_T,
+      KEY_U,         KEY_V,          KEY_W,     KEY_X,         KEY_Y,
+      KEY_Z,         KEY_1,          KEY_2,     KEY_3,         KEY_4,
+      KEY_5,         KEY_6,          KEY_7,     KEY_8,         KEY_9,
+      KEY_0,         KEY_MINUS,      KEY_EQUAL, KEY_LEFTBRACE, KEY_RIGHTBRACE,
+      KEY_SEMICOLON, KEY_APOSTROPHE, KEY_GRAVE, KEY_BACKSLASH, KEY_COMMA,
+      KEY_DOT,       KEY_SLASH,      KEY_KP0,   KEY_KP1,       KEY_KP2,
+      KEY_KP3,       KEY_KP4,        KEY_KP5,   KEY_KP6,       KEY_KP7,
+      KEY_KP8,       KEY_KP9,        KEY_KPDOT, KEY_KPSLASH,   KEY_KPASTERISK,
+      KEY_KPMINUS,   KEY_KPPLUS};
+  std::size_t checked = 0;
+  for (const auto code : codes) {
+    for (const int group : {0, 1}) {
+      for (const bool shifted : {false, true}) {
+        for (const bool caps : {false, true}) {
+          for (const bool num : {false, true}) {
+            xkb_state_update_mask(state.get(), shifted ? shift_mask : 0, 0,
+                                  (caps ? caps_mask : 0) | (num ? num_mask : 0),
+                                  0, 0, static_cast<xkb_layout_index_t>(group));
+            char glyph[16]{};
+            const int length = xkb_state_key_get_utf8(state.get(), code + 8,
+                                                      glyph, sizeof(glyph));
+            expect(length >= 0 && length < static_cast<int>(sizeof(glyph)),
+                   "bounded XKB glyph");
+            const KeyEntry key{code, shifted};
+            const auto actual = key_entries_to_visible_text_checked(
+                std::span{&key, 1}, group, caps, num);
+            const std::optional<std::string> expected =
+                length ? std::optional<std::string>{glyph} : std::nullopt;
+            if (actual != expected) {
+              std::cerr << "XKB mismatch code=" << code << " group=" << group
+                        << " shift=" << shifted << " caps=" << caps
+                        << " num=" << num
+                        << " expected=" << expected.value_or("<navigation>")
+                        << " actual=" << actual.value_or("<rejected>") << '\n';
+            }
+            expect(actual == expected, "physical key level agrees with XKB");
+            ++checked;
+          }
+        }
+      }
+    }
+  }
+  expect(checked == 992, "all 62 physical keys and 16 states checked");
+  const KeyEntry unsupported{KEY_PAUSE, false};
+  expect(!key_entries_to_visible_text_checked(std::span{&unsupported, 1}, 0,
+                                              false, true),
+         "unsupported physical key is rejected");
+  const KeyEntry letter{KEY_A, false};
+  expect(!key_entries_to_visible_text_checked(std::span{&letter, 1}, 2, false,
+                                              true),
+         "unsupported keyboard group is rejected");
+}
+
 void test_input_buffer_overflow() {
   InputBuffer buffer;
 
@@ -139,6 +221,8 @@ void test_input_buffer_overflow() {
   expect(!buffer.push_char(KEY_B, false), "buffer overflow trigger");
   expect(buffer.current_overflowed(), "overflow flag set");
   expect(buffer.current_length() == 0, "overflow clears current word");
+  expect(buffer.push_trailing(KEY_SPACE) && !buffer.pop_space(),
+         "space deletion cannot restore overflowed word");
 
   buffer.commit_word();
   expect(!buffer.current_overflowed(), "overflow flag reset on commit");
@@ -147,6 +231,105 @@ void test_input_buffer_overflow() {
 
   expect(buffer.push_char(KEY_C, true), "buffer reusable after overflow");
   expect(buffer.current_length() == 1, "buffer reusable length");
+}
+
+void test_input_buffer_pop_space() {
+  for (std::size_t length = 1; length <= kMaxWordLen; ++length) {
+    InputBuffer buffer;
+    for (std::size_t i = 0; i < length; ++i) {
+      const bool shifted = i % 2 == 0;
+      expect(buffer.push_char(shifted ? KEY_G : KEY_H, shifted),
+             "type tracked word");
+    }
+    expect(!buffer.pop_space(), "space deletion cannot change active word");
+    buffer.commit_word({"first", "editor-a", true});
+    expect(!buffer.pop_space(), "space deletion requires a recorded boundary");
+    expect(buffer.push_trailing(KEY_SPACE) && buffer.push_trailing(KEY_SPACE),
+           "track two spaces after the word");
+    for (std::size_t i = 0; i < length; ++i)
+      expect(buffer.push_char(KEY_Z, false) && buffer.has_stored_separator() &&
+                 buffer.trailing().empty() && buffer.trailing_length() == 0 &&
+                 !buffer.pop_space(),
+             "the previous separator is hidden during the next word");
+    for (std::size_t i = length; i > 0; --i)
+      expect(buffer.pop_char() && buffer.trailing_length() == (i == 1 ? 2 : 0),
+             "erasing the following word restores only its preceding spaces");
+    expect(buffer.pop_space() && buffer.current_word().empty() &&
+               buffer.last_length() == length &&
+               buffer.trailing_length() == 1 &&
+               buffer.last_context().editor_token == "editor-a" &&
+               buffer.last_context().manually_edited,
+           "word remains committed while a space remains");
+    expect(buffer.pop_space() && !buffer.has_stored_separator() &&
+               buffer.current_length() == length &&
+               buffer.last_word().empty() && buffer.trailing().empty() &&
+               !buffer.last_context().visible &&
+               buffer.last_context().editor_token.empty(),
+           "deleting the final space reopens the full word");
+    const auto reopened = buffer.get_active_word();
+    for (std::size_t i = 0; i < length; ++i) {
+      const bool shifted = i % 2 == 0;
+      expect(reopened[i].code == (shifted ? KEY_G : KEY_H) &&
+                 reopened[i].shifted == shifted,
+             "reopened word preserves physical keys and shift levels");
+    }
+    expect(buffer.pop_char() && buffer.push_char(KEY_J, false) &&
+               buffer.current_length() == length &&
+               buffer.get_active_word().back().code == KEY_J,
+           "backspace and retyping edit the reopened word");
+    if (length < kMaxWordLen) {
+      expect(buffer.push_char(KEY_K, true) &&
+                 buffer.get_active_word().size() == length + 1,
+             "new characters extend the reopened word");
+    }
+    buffer.commit_word();
+    expect(buffer.push_char(KEY_G, false) && buffer.current_length() == 1,
+           "a new word starts independent physical history");
+  }
+
+  InputBuffer buffer;
+  expect(!buffer.pop_space(), "cannot delete a space from an empty buffer");
+  expect(buffer.push_char(KEY_A, false), "type word before unsupported suffix");
+  buffer.commit_word();
+  expect(buffer.push_trailing(KEY_TAB) && !buffer.pop_space() &&
+             buffer.trailing_length() == 1 && buffer.last_length() == 1,
+         "tab is never deleted as a space");
+  const ScanCode mixed_prefixes[]{KEY_TAB, KEY_SPACE};
+  for (const auto prefix : mixed_prefixes) {
+    buffer.reset_trailing();
+    expect(buffer.push_trailing(prefix) &&
+               buffer.push_trailing(prefix == KEY_TAB ? KEY_SPACE : KEY_TAB) &&
+               !buffer.pop_space() && buffer.trailing_length() == 2 &&
+               buffer.last_length() == 1 && buffer.current_word().empty(),
+           "mixed space and tab suffix is left intact");
+  }
+  buffer.reset_trailing();
+  for (std::size_t i = 0; i < kMaxWordLen; ++i) {
+    expect(buffer.push_trailing(KEY_SPACE), "fill space buffer");
+  }
+  expect(buffer.pop_space() && buffer.trailing_length() == kMaxWordLen - 1,
+         "can delete a space from the largest tracked suffix");
+  expect(buffer.push_trailing(KEY_SPACE) && !buffer.push_trailing(KEY_SPACE) &&
+             !buffer.pop_space() && buffer.get_active_word().empty(),
+         "space overflow discards tracking without restoring the word");
+  expect(buffer.push_char(KEY_B, false), "type another word before reset");
+  buffer.commit_word({"a", "editor-a", true});
+  expect(buffer.push_trailing(KEY_SPACE), "track space before reset");
+  buffer.reset_all();
+  expect(!buffer.last_context().visible &&
+             buffer.last_context().editor_token.empty() &&
+             !buffer.last_context().manually_edited,
+         "reset drops the editor and text together with the keys");
+  expect(buffer.push_char(KEY_C, false), "type a word in another field");
+  buffer.commit_word({"c", "editor-b"});
+  expect(buffer.push_trailing(KEY_TAB) &&
+             buffer.last_context().visible == "c" &&
+             buffer.last_context().editor_token == "editor-b" &&
+             !buffer.last_context().manually_edited,
+         "literal tab keeps only the newly committed context");
+  buffer.reset_all();
+  expect(!buffer.pop_space() && buffer.get_active_word().empty(),
+         "reset discards the prior word and its space");
 }
 
 void test_analysis_pool_terminality_on_stop() {
@@ -361,14 +544,17 @@ void test_analysis_pool_admission_receipt_and_bound() {
   expect(terminals == 2, "each bounded accepted task has one terminal");
 }
 
+std::vector<KeyEntry> physical_keys(std::string_view text);
+WordResult analyze_task(AnalysisWorkerPool &pool, WordTask task);
+
 void test_analysis_pool_russian_endings_and_punctuation() {
   char pattern[] = "/tmp/punto-word-endings-XXXXXX";
   const char *directory = ::mkdtemp(pattern);
   expect(directory != nullptr, "word-ending dictionary directory");
   const auto english = std::filesystem::path(directory) / "en.txt";
   const auto russian = std::filesystem::path(directory) / "ru.txt";
-  std::ofstream(english) << "hello\nworld\n";
-  std::ofstream(russian) << "люблю\nклуб\nпляж\nалоэ\nпривет\n";
+  std::ofstream(english) << "hello\nworld\nafter\n";
+  std::ofstream(russian) << "люблю\nклуб\nпляж\nалоэ\nпривет\nзнаешь\n";
   DictionaryLoadSpec spec;
   spec.english_paths = {english};
   spec.russian_paths = {russian};
@@ -411,6 +597,39 @@ void test_analysis_pool_russian_endings_and_punctuation() {
         expect(result.need_switch == (layout == 0),
                "Russian ending switches only from wrong layout");
       }
+    }
+  }
+  const ScanCode number_row[]{KEY_1, KEY_2, KEY_3, KEY_4, KEY_5,
+                              KEY_6, KEY_7, KEY_8, KEY_9, KEY_0};
+  for (const auto core : {"pyftim", "after"}) {
+    const int language = std::string_view{core} == "pyftim" ? 1 : 0;
+    for (const int layout : {0, 1}) {
+      const auto verify = [&](KeyEntry suffix, bool punctuation) {
+        WordTask task;
+        task.task_id = ++id;
+        task.word = physical_keys(core);
+        task.word.push_back(suffix);
+        task.analysis_len = task.word.size();
+        task.layout_at_boundary = layout;
+        task.cfg.typo_correction_enabled = false;
+        const auto result = analyze_task(pool, std::move(task));
+        expect(result.analysis_len ==
+                   std::strlen(core) + (punctuation ? 0U : 1U),
+               "symbol suffix isolates known core; digit suffix remains part "
+               "of token");
+        expect(result.need_switch == (punctuation && layout != language),
+               "known core switches only with a punctuation suffix and wrong "
+               "layout");
+        expect(!result.correction.has_value(),
+               "suffix classification does not rewrite the known core");
+      };
+      for (const auto code : number_row) {
+        verify({code, true}, true);
+        verify({code, false}, false);
+      }
+      verify({KEY_KPDOT, false}, true);
+      verify({KEY_KPSLASH, false}, true);
+      verify({KEY_KPSLASH, true}, true);
     }
   }
   pool.stop();
@@ -1050,7 +1269,9 @@ void test_control_plane_promotion_planning() {
 
 int main() {
   test_text_processor();
+  test_physical_key_levels_match_xkb();
   test_input_buffer_overflow();
+  test_input_buffer_pop_space();
   test_analysis_pool_terminality_on_stop();
   test_analysis_pool_epoch_has_one_terminal_winner();
   test_analysis_pool_worker_stop_race_has_one_terminal();

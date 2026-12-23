@@ -6,7 +6,9 @@
 #include "punto/x11_session.hpp"
 
 #include <X11/Xauth.h>
+#include <linux/input.h>
 #include <systemd/sd-login.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wkeyword-macro"
@@ -631,6 +633,52 @@ enable_xkb(BoundedXcbConnection &connection,
   }
   std::free(reply);
   return group;
+}
+
+std::uint8_t
+get_num_lock_mask(BoundedXcbConnection &connection,
+                  std::chrono::steady_clock::time_point deadline) noexcept {
+  x11_detail::XcbOperationResult result{};
+  const auto symbols_cookie =
+      xcb_get_keyboard_mapping(connection.get(), KEY_NUMLOCK + 8, 1);
+  std::unique_ptr<xcb_get_keyboard_mapping_reply_t, decltype(&std::free)>
+      symbols{static_cast<xcb_get_keyboard_mapping_reply_t *>(
+                  connection.wait_for_reply(symbols_cookie.sequence, deadline,
+                                            result)),
+              &std::free};
+  if (result != x11_detail::XcbOperationResult::Success || !symbols)
+    return 0;
+  const auto *values = xcb_get_keyboard_mapping_keysyms(symbols.get());
+  bool found = false;
+  for (int i = 0; i < xcb_get_keyboard_mapping_keysyms_length(symbols.get());
+       ++i) {
+    if (values[i] != XKB_KEY_NoSymbol && values[i] != XKB_KEY_Num_Lock)
+      return 0;
+    found |= values[i] == XKB_KEY_Num_Lock;
+  }
+  if (!found)
+    return 0;
+  const auto cookie = xcb_get_modifier_mapping(connection.get());
+  std::unique_ptr<xcb_get_modifier_mapping_reply_t, decltype(&std::free)>
+      mapping{static_cast<xcb_get_modifier_mapping_reply_t *>(
+                  connection.wait_for_reply(cookie.sequence, deadline, result)),
+              &std::free};
+  if (result != x11_detail::XcbOperationResult::Success || !mapping)
+    return 0;
+  const auto *keys = xcb_get_modifier_mapping_keycodes(mapping.get());
+  std::uint8_t mask = 0;
+  for (unsigned int row = 3; row < 8; ++row) {
+    bool present = false;
+    for (unsigned int i = 0; i < mapping->keycodes_per_modifier; ++i) {
+      const auto key = keys[row * mapping->keycodes_per_modifier + i];
+      if (key != 0 && key != KEY_NUMLOCK + 8)
+        break;
+      present |= key == KEY_NUMLOCK + 8;
+      if (i + 1 == mapping->keycodes_per_modifier && present)
+        mask |= static_cast<std::uint8_t>(1U << row);
+    }
+  }
+  return mask;
 }
 
 using Environment = std::unordered_map<std::string, std::string>;
@@ -1355,6 +1403,7 @@ void X11Session::run_background_probe(
   if (state->kind == BackgroundState::Kind::Keyboard) {
     int group = -1;
     std::uint8_t locked_mods = 0;
+    std::uint8_t num_lock_mask = 0;
     std::uint32_t focus_window = 0;
     std::int16_t pointer_x = 0;
     std::int16_t pointer_y = 0;
@@ -1395,6 +1444,8 @@ void X11Session::run_background_probe(
             }
             std::free(pointer);
           }
+          if (group >= 0)
+            num_lock_mask = get_num_lock_mask(connection, deadline);
         }
       }
     }
@@ -1402,6 +1453,7 @@ void X11Session::run_background_probe(
     state->keyboard.group = group;
     state->keyboard.focus_window = focus_window;
     state->keyboard.locked_mods = locked_mods;
+    state->keyboard.num_lock_mask = num_lock_mask;
     state->keyboard.pointer_x = pointer_x;
     state->keyboard.pointer_y = pointer_y;
     state->keyboard.pointer_buttons = pointer_buttons;

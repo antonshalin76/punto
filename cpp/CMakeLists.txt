@@ -698,6 +698,7 @@ if(BUILD_TESTING)
             Threads::Threads
             ${HUNSPELL_LIBRARIES}
             yaml-cpp::yaml-cpp
+            ${XKBCOMMON_LIBRARIES}
     )
     target_link_options(punto-tests PRIVATE -Wl,--wrap=fsync)
 
@@ -1241,7 +1242,9 @@ if(BUILD_TESTING)
             -Wl,--wrap=xcb_disconnect)
 
         set(PUNTO_GTK_E2E_TESTS)
-        foreach(PUNTO_GTK_E2E_SHARD RANGE 0 3)
+        set(PUNTO_GTK_SHARDS 6)
+        math(EXPR PUNTO_GTK_LAST "${PUNTO_GTK_SHARDS} - 1")
+        foreach(PUNTO_GTK_E2E_SHARD RANGE 0 ${PUNTO_GTK_LAST})
             math(EXPR PUNTO_GTK_E2E_NUMBER "${PUNTO_GTK_E2E_SHARD} + 1")
             if(PUNTO_GTK_E2E_SHARD EQUAL 0)
                 set(PUNTO_GTK_E2E_NAME punto-event-loop-gtk-e2e)
@@ -1263,7 +1266,7 @@ if(BUILD_TESTING)
                     SKIP_RETURN_CODE 77
                     RUN_SERIAL TRUE
                     ENVIRONMENT
-                        "PUNTO_EVENT_LOOP_E2E_SHARD=${PUNTO_GTK_E2E_SHARD}/4"
+                        "PUNTO_EVENT_LOOP_E2E_SHARD=${PUNTO_GTK_E2E_SHARD}/${PUNTO_GTK_SHARDS}"
             )
             list(APPEND PUNTO_GTK_E2E_TESTS ${PUNTO_GTK_E2E_NAME})
         endforeach()
@@ -1349,7 +1352,9 @@ if(BUILD_TESTING)
             PROPERTIES TIMEOUT 70 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
         )
         set(PUNTO_CHROMIUM_E2E_TESTS)
-        foreach(PUNTO_CHROMIUM_E2E_SHARD RANGE 0 3)
+        set(PUNTO_CHROMIUM_SHARDS 9)
+        math(EXPR PUNTO_CHROMIUM_LAST "${PUNTO_CHROMIUM_SHARDS} - 1")
+        foreach(PUNTO_CHROMIUM_E2E_SHARD RANGE 0 ${PUNTO_CHROMIUM_LAST})
             math(EXPR PUNTO_CHROMIUM_E2E_NUMBER "${PUNTO_CHROMIUM_E2E_SHARD} + 1")
             if(PUNTO_CHROMIUM_E2E_SHARD EQUAL 0)
                 set(PUNTO_CHROMIUM_E2E_NAME punto-event-loop-chromium-e2e)
@@ -1370,7 +1375,7 @@ if(BUILD_TESTING)
                     TIMEOUT 120
                     SKIP_RETURN_CODE 77
                     RUN_SERIAL TRUE
-                    ENVIRONMENT "PUNTO_EVENT_LOOP_E2E_SHARD=${PUNTO_CHROMIUM_E2E_SHARD}/4"
+                    ENVIRONMENT "PUNTO_EVENT_LOOP_E2E_SHARD=${PUNTO_CHROMIUM_E2E_SHARD}/${PUNTO_CHROMIUM_SHARDS}"
             )
             list(APPEND PUNTO_CHROMIUM_E2E_TESTS ${PUNTO_CHROMIUM_E2E_NAME})
         endforeach()

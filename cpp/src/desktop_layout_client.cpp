@@ -378,7 +378,7 @@ template <typename Reply> struct PendingCall {
   Reply reply;
   bool complete = false;
   bool valid = false;
-  bool selection = false;
+  AccessibleScope scope = AccessibleScope::Range;
 };
 
 int state_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
@@ -451,6 +451,7 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
   const char *helper = nullptr, *registry = nullptr, *provider = nullptr;
   const char *object = nullptr, *sha = nullptr, *token = nullptr;
   const char *identity = "";
+  std::uint8_t at_word_start = 0;
   const int read = sd_bus_message_read(
       message, "ustssottuiiiiiss", &status, &helper, &value.bus_epoch,
       &registry, &provider, &object, &value.focus_generation,
@@ -458,11 +459,16 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
       &value.selection_start, &value.selection_end, &value.range.start,
       &value.range.end, &sha, &token);
   const bool identity_read =
-      !call.selection ||
+      call.scope != AccessibleScope::Selection ||
       (read > 0 && sd_bus_message_read(message, "s", &identity) > 0);
-  if (read > 0 && identity_read && sd_bus_message_at_end(message, 1) > 0 &&
-      status <= 4 && helper && registry && provider && object && sha && token &&
-      identity && std::strlen(identity) <= 64 && std::strlen(helper) <= 64 &&
+  const bool word_start_read =
+      call.scope != AccessibleScope::Word ||
+      (read > 0 && sd_bus_message_read(message, "y", &at_word_start) > 0 &&
+       at_word_start <= 1);
+  if (read > 0 && identity_read && word_start_read &&
+      sd_bus_message_at_end(message, 1) > 0 && status <= 4 && helper &&
+      registry && provider && object && sha && token && identity &&
+      std::strlen(identity) <= 64 && std::strlen(helper) <= 64 &&
       std::strlen(registry) <= 255 && std::strlen(provider) <= 255 &&
       std::strlen(object) <= 512 && std::strlen(sha) <= 64 &&
       std::strlen(token) <= 64) {
@@ -473,6 +479,7 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
     value.object = object;
     value.range.sha256 = sha;
     value.range.identity = identity;
+    value.range.at_word_start = at_word_start == 1;
     value.token = token;
     call.valid = true;
   }
@@ -601,12 +608,19 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
     bool preparation) {
   const auto started = Clock::now();
   const bool selection = scope == AccessibleScope::Selection;
+  const bool word = scope == AccessibleScope::Word;
+  const bool terminal = scope == AccessibleScope::Terminal;
   if (provider_pid == 0 || started >= hard_deadline ||
       (scope == AccessibleScope::Child && expected_range) ||
       (preparation &&
        (scope != AccessibleScope::Child || !expected_token.empty())) ||
       (selection && expected_range &&
        !lower_hex(expected_range->identity, 64)) ||
+      ((word || terminal) && expected_token.empty()) ||
+      (terminal && (!expected_range || expected_range->start != 0 ||
+                    expected_range->end <= 0 ||
+                    expected_range->end > kAccessibleWordSelectionCharacters ||
+                    !lower_hex(expected_range->sha256, 64))) ||
       (!expected_token.empty() && !lower_hex(expected_token, 64)))
     return {};
   const auto deadline = std::min(hard_deadline, started + kCallBudget);
@@ -618,12 +632,14 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
     return {};
   Message message;
   sd_bus_message *raw_message = nullptr;
-  if (sd_bus_message_new_method_call(
-          bus.get(), &raw_message, nullptr, kPath, kInterface,
-          preparation ? "PrepareEditorOrigin"
-                      : (scope == AccessibleScope::Child ? "ObserveEditorOrigin"
-                         : selection                     ? "ObserveSelection"
-                                     : "ObserveEditor")) < 0)
+  const char *method = preparation                       ? "PrepareEditorOrigin"
+                       : scope == AccessibleScope::Child ? "ObserveEditorOrigin"
+                       : selection                       ? "ObserveSelection"
+                       : word                            ? "ObserveWord"
+                       : terminal                        ? "ConfirmTerminalWord"
+                                                         : "ObserveEditor";
+  if (sd_bus_message_new_method_call(bus.get(), &raw_message, nullptr, kPath,
+                                     kInterface, method) < 0)
     return {};
   message.reset(raw_message);
   const AccessibleRange range = expected_range.value_or(AccessibleRange{});
@@ -643,7 +659,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       sd_bus_message_append(message.get(), "s", range.identity.c_str()) < 0)
     return {};
   PendingCall<EditorReply> call;
-  call.selection = selection;
+  call.scope = scope;
   sd_bus_slot *raw_slot = nullptr;
   if (sd_bus_call_async(bus.get(), &raw_slot, message.get(), editor_callback,
                         &call, timeout_us(deadline)) < 0)
@@ -680,6 +696,15 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       value.provider.empty() || value.provider.front() != ':' ||
       value.object == "/" || !lower_hex(value.token, 64) ||
       (selection && !lower_hex(value.range.identity, 64)) ||
+      (terminal && (value.caret <= value.range.end ||
+                    value.selection_start != value.caret ||
+                    value.selection_end != value.caret)) ||
+      (word && (value.range.start < 0 || value.range.end <= value.range.start ||
+                value.range.end - value.range.start >
+                    kAccessibleWordSelectionCharacters ||
+                value.selection_start != value.range.start ||
+                value.selection_end != value.range.end ||
+                (value.range.start == 0 && !value.range.at_word_start))) ||
       (scope == AccessibleScope::Child &&
        (value.caret != -1 || value.selection_start != -1 ||
         value.selection_end != -1 || value.range.start != -1 ||

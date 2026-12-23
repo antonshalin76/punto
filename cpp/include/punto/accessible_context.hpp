@@ -13,6 +13,7 @@ namespace punto {
 
 inline constexpr int kAccessibleRangeCharacters = 4096;
 inline constexpr int kAccessibleRangeBytes = 4096;
+inline constexpr int kAccessibleWordSelectionCharacters = 128 + 1;
 
 enum class AccessibleStatus : std::uint32_t {
   Observed,
@@ -22,12 +23,19 @@ enum class AccessibleStatus : std::uint32_t {
   Unknown
 };
 
-enum class AccessibleScope { Child = 0, Range = 1, Selection = 2 };
+enum class AccessibleScope {
+  Child = 0,
+  Range = 1,
+  Selection = 2,
+  Word = 3,
+  Terminal = 4
+};
 
 struct AccessibleRange {
   std::int32_t start = -1, end = -1;
   std::string sha256;
   std::string identity{};
+  bool at_word_start = false;
 };
 
 struct AccessibleRequest {
@@ -49,7 +57,7 @@ struct AccessibleObservation {
   std::string registry_owner, provider, object = "/", token;
   std::int32_t caret = -1, selection_start = -1, selection_end = -1;
   AccessibleRange range;
-  GVariant *wire(std::string_view helper, bool selection = false) const;
+  GVariant *wire(std::string_view helper, AccessibleScope scope) const;
 };
 
 // Desktop-user GMainContext only; never initializes libatspi or mutates text.

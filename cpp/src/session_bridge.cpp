@@ -1659,7 +1659,16 @@ void SessionBridge::handle_method(GDBusConnection *connection,
   const bool origin_only =
       preparation || g_strcmp0(method, "ObserveEditorOrigin") == 0;
   const bool selection = g_strcmp0(method, "ObserveSelection") == 0;
-  if (origin_only || selection || g_strcmp0(method, "ObserveEditor") == 0) {
+  const bool word = g_strcmp0(method, "ObserveWord") == 0;
+  const bool terminal = g_strcmp0(method, "ConfirmTerminalWord") == 0;
+  if (origin_only || selection || word || terminal ||
+      g_strcmp0(method, "ObserveEditor") == 0) {
+    using punto::AccessibleScope;
+    const auto scope = origin_only ? AccessibleScope::Child
+                       : selection ? AccessibleScope::Selection
+                       : word      ? AccessibleScope::Word
+                       : terminal  ? AccessibleScope::Terminal
+                                   : AccessibleScope::Range;
     const gchar *helper = nullptr, *token = nullptr, *sha = "", *identity = "";
     guint pid = 0;
     guint64 deadline = 0;
@@ -1696,6 +1705,9 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     const bool current =
         !stopping_ && helper_id_ == helper && pid > 0 &&
         (token[0] == '\0' || is_lower_hex(token, 64)) &&
+        (!(word || terminal) || token[0] != '\0') &&
+        (!terminal || (begin == 0 && end > 0 &&
+                       end <= punto::kAccessibleWordSelectionCharacters)) &&
         (!selection ||
          (begin >= 0 ? is_lower_hex(identity, 64) : identity[0] == '\0')) &&
         (!preparation || token[0] == '\0') && range_valid &&
@@ -1705,16 +1717,13 @@ void SessionBridge::handle_method(GDBusConnection *connection,
       refused.status = !valid_deadline(deadline, now_us())
                            ? punto::AccessibleStatus::Expired
                            : punto::AccessibleStatus::Stale;
-      g_dbus_method_invocation_return_value(
-          invocation, refused.wire(helper_id_, selection));
+      g_dbus_method_invocation_return_value(invocation,
+                                            refused.wire(helper_id_, scope));
       return;
     }
     punto::AccessibleRequest request{pid, deadline, token, std::nullopt};
     request.preparation = preparation;
-    if (origin_only)
-      request.scope = punto::AccessibleScope::Child;
-    else if (selection)
-      request.scope = punto::AccessibleScope::Selection;
+    request.scope = scope;
     if (begin >= 0)
       request.expected_range =
           punto::AccessibleRange{begin, end, sha, identity};
@@ -1723,8 +1732,8 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     g_object_ref(connection);
     g_object_ref(invocation);
     accessible_->observe(
-        std::move(request), [this, connection, invocation, deadline, selection](
-                                punto::AccessibleObservation observation) {
+        std::move(request), [this, connection, invocation, deadline,
+                             scope](punto::AccessibleObservation observation) {
           const auto peer = connections_.find(connection);
           if (peer != connections_.end()) {
             peer->second.inflight = false;
@@ -1739,7 +1748,7 @@ void SessionBridge::handle_method(GDBusConnection *connection,
             observation =
                 punto::AccessibleObservation{punto::AccessibleStatus::Expired};
           g_dbus_method_invocation_return_value(
-              invocation, observation.wire(helper_id_, selection));
+              invocation, observation.wire(helper_id_, scope));
           g_object_unref(invocation);
           g_object_unref(connection);
         });

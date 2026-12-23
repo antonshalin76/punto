@@ -498,6 +498,43 @@ class EditorMatrixE2E(native.AccessibleContextGtkE2E):
         print('[owned-code-model-bytes] ' + actual.hex(), flush=True)
         self.assertEqual(actual, b'ghbdtnf')
 
+    def test_matrix_chromium_address(self):
+        from test_event_loop_chromium_e2e import browser_path
+        binary = browser_path()
+        if not binary:
+            self.skipTest('host Chromium is not installed')
+        page = self.root / 'address.html'
+        page.write_text('<!doctype html><title>Punto address fixture</title>')
+        self.launch([binary, '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+                     '--no-first-run', '--no-default-browser-check', '--disable-sync',
+                     '--disable-background-networking', '--disable-component-update',
+                     '--password-store=basic', '--ozone-platform=x11',
+                     '--user-data-dir=' + str(self.root / 'profile'), page.as_uri()],
+                    'Punto address fixture')
+        self.xdo('key', 'ctrl+l', 'BackSpace')
+        self.prove_provider()
+        self.assert_text('')
+        self.assertEqual(native.ipc_request(b'SET_STATUS 0\n'), b'OK DISABLED\n')
+        self.harness.type_word('ghbdtn')
+        self.assert_text('ghbdtn')
+        for count, expected in enumerate(('привет', 'ghbdtn'), 1):
+            self.harness.send_key(native.KEY_PAUSE)
+            self.assert_text(expected)
+            self.wait_word_dispatches(count, 'address bar layout correction')
+        self.send_chord((native.KEY_LEFTCTRL,), KEY_A)
+        self.harness.send_key(native.KEY_BACKSPACE)
+        self.assert_text('')
+        self.assertEqual(native.ipc_request(b'SET_STATUS 1\n'), b'OK ENABLED\n')
+        self.harness.type_word('ghbdtn')
+        self.assert_text('ghbdtn')
+        self.harness.send_key(native.KEY_SPACE)
+        self.assert_text('привет ')
+        self.wait_word_dispatches(3, 'address bar automatic correction')
+        self.harness.type_word('f')
+        self.assert_text('привет а')
+        self.assertEqual(self.selection_text(native.Gdk.SELECTION_CLIPBOARD),
+                         'startup clipboard baseline')
+
     def test_matrix_writer(self):
         binary = pathlib.Path('/usr/bin/libreoffice')
         if not binary.is_file():

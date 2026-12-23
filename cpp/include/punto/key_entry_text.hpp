@@ -84,10 +84,12 @@ namespace detail {
 
 } // namespace detail
 
-/// Конвертирует последовательность KeyEntry (скан-коды + shift) в QWERTY-строку.
+/// Конвертирует последовательность KeyEntry (скан-коды + shift) в
+/// QWERTY-строку.
 ///
-/// Важно: это НЕ «видимый текст» в русской раскладке. Для RU раскладки используйте
-/// qwerty_to_visible_text(..., layout=1), которая делает EN->RU маппинг.
+/// Важно: это НЕ «видимый текст» в русской раскладке. Для RU раскладки
+/// используйте qwerty_to_visible_text(..., layout=1), которая делает EN->RU
+/// маппинг.
 [[nodiscard]] inline std::string
 key_entries_to_qwerty(std::span<const KeyEntry> entries) {
   std::string out;
@@ -112,7 +114,7 @@ key_entries_to_qwerty(std::span<const KeyEntry> entries) {
       continue;
     }
 
-    if (e.shifted) {
+    if (e.shifted && !is_keypad_text_key(e.code)) {
       c = detail::apply_shift_to_qwerty_char(c);
     }
 
@@ -124,8 +126,8 @@ key_entries_to_qwerty(std::span<const KeyEntry> entries) {
 
 /// Применяет «видимую» раскладку к QWERTY-строке.
 /// layout: 0=EN, 1=RU.
-[[nodiscard]] inline std::string
-qwerty_to_visible_text(std::string_view qwerty, int layout) {
+[[nodiscard]] inline std::string qwerty_to_visible_text(std::string_view qwerty,
+                                                        int layout) {
   if (layout == 0) {
     return std::string{qwerty};
   }
@@ -141,25 +143,45 @@ qwerty_to_visible_text(std::string_view qwerty, int layout) {
 /// layout: 0=EN, 1=RU.
 [[nodiscard]] inline std::string
 key_entries_to_visible_text(std::span<const KeyEntry> entries, int layout) {
-  std::string qwerty = key_entries_to_qwerty(entries);
-  return qwerty_to_visible_text(qwerty, layout);
+  std::string text;
+  for (const auto &entry : entries) {
+    if (is_keypad_text_key(entry.code)) {
+      if (entry.code == KEY_KPDOT)
+        text += layout == 1 ? ',' : '.';
+      else
+        text += kScancodeToChar[entry.code];
+    } else {
+      text += qwerty_to_visible_text(
+          key_entries_to_qwerty(std::span{&entry, 1}), layout);
+    }
+  }
+  return layout == 0 || layout == 1 ? text : std::string{};
 }
 
 /// Как key_entries_to_visible_text, но fail-fast если какие-то скан-коды не
 /// удалось смэппить в QWERTY (чтобы не терять символы при oneshot-замене).
 [[nodiscard]] inline std::optional<std::string>
 key_entries_to_visible_text_checked(std::span<const KeyEntry> entries,
-                                   int layout) {
-  std::string qwerty = key_entries_to_qwerty(entries);
-  if (qwerty.size() != entries.size()) {
+                                    int layout, bool caps = false,
+                                    bool num = true) {
+  if (layout != 0 && layout != 1)
     return std::nullopt;
+  std::string visible;
+  for (auto entry : entries) {
+    if (is_keypad_numeric(entry.code) && (!num || entry.shifted))
+      return std::nullopt;
+    if (caps && !is_keypad_text_key(entry.code)) {
+      const KeyEntry base{entry.code, false};
+      if (count_letters(
+              key_entries_to_visible_text(std::span{&base, 1}, layout))
+              .second != 0)
+        entry.shifted = !entry.shifted;
+    }
+    auto text = key_entries_to_visible_text(std::span{&entry, 1}, layout);
+    if (text.empty())
+      return std::nullopt;
+    visible += text;
   }
-
-  std::string visible = qwerty_to_visible_text(qwerty, layout);
-  if (visible.empty() && !qwerty.empty()) {
-    return std::nullopt;
-  }
-
   return visible;
 }
 

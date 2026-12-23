@@ -27,21 +27,24 @@ std::string digest(const void *data, gsize size) {
   g_free(value);
   return result;
 }
-bool focused(GVariant *reply) {
+bool focused(GVariant *reply, bool terminal) {
   GVariant *bits = g_variant_get_child_value(reply, 0);
   gsize count = 0;
   const auto *values = static_cast<const guint32 *>(
       g_variant_get_fixed_array(bits, &count, sizeof(guint32)));
   // AT-SPI state bits: defunct=6, editable=7, focused=12.
-  const bool result = count > 0 && count <= 2 && (values[0] & (1U << 7)) &&
+  const bool result = count > 0 && count <= 2 &&
+                      (terminal || (values[0] & (1U << 7))) &&
                       (values[0] & (1U << 12)) && !(values[0] & (1U << 6));
   g_variant_unref(bits);
   return result;
 }
 GVariant *focus_rule(gint32 required = (1 << 7) | (1 << 12),
-                     const char *interface = nullptr) {
+                     const char *interface = nullptr, bool terminal = false) {
   const std::array<gint32, 2> states{required, 0};
-  const std::array<gint32, 4> roles{};
+  std::array<gint32, 4> roles{};
+  if (terminal)
+    roles[60 / 32] = 1 << (60 % 32);
   const std::array<const gchar *, 1> interfaces{interface};
   return g_variant_new(
       "(@aii@a{ss}i@aii@asib)",
@@ -54,15 +57,22 @@ GVariant *focus_rule(gint32 required = (1 << 7) | (1 << 12),
 }
 } // namespace
 GVariant *AccessibleObservation::wire(std::string_view helper,
-                                      bool selection) const {
+                                      AccessibleScope scope) const {
   const std::string identity(helper);
-  if (selection)
+  if (scope == AccessibleScope::Selection)
     return g_variant_new(
         "(ustssottuiiiiisss)", static_cast<guint>(status), identity.c_str(),
         bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
         focus_generation, observed_us, provider_pid, caret, selection_start,
         selection_end, range.start, range.end, range.sha256.c_str(),
         token.c_str(), range.identity.c_str());
+  if (scope == AccessibleScope::Word)
+    return g_variant_new(
+        "(ustssottuiiiiissy)", static_cast<guint>(status), identity.c_str(),
+        bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
+        focus_generation, observed_us, provider_pid, caret, selection_start,
+        selection_end, range.start, range.end, range.sha256.c_str(),
+        token.c_str(), static_cast<guchar>(range.at_word_start));
   return g_variant_new("(ustssottuiiiiiss)", static_cast<guint>(status),
                        identity.c_str(), bus_epoch, registry_owner.c_str(),
                        provider.c_str(), object.c_str(), focus_generation,
@@ -127,6 +137,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   bool done = false;
   GVariant *native_endpoints = nullptr, *native_children = nullptr;
   std::vector<NativePart> native_parts;
+  std::string word_block;
+  Meta block_parent;
   gint native_begin = 0, native_end = 0;
   std::size_t native_bytes = 0;
 #if defined(PUNTO_SESSION_BRIDGE_APP_E2E)
@@ -407,12 +419,25 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            self->find_application();
          });
   }
-  void matches(bool final) { match_application(final, 0, {}); }
+  bool terminal_search = false;
+  void matches(bool final) {
+    if (!final)
+      terminal_search = request.scope == AccessibleScope::Terminal;
+    match_application(final, 0, {});
+  }
   void match_application(bool final, std::size_t index,
                          std::pair<std::string, std::string> found) {
     auto self = shared_from_this();
     if (index == providers.size()) {
       if (found.first.empty()) {
+        // A browser may focus both its toolbar and an editable descendant.
+        // Never mix those results with the non-editable terminal role.
+        if (!final && !terminal_search &&
+            request.scope == AccessibleScope::Child) {
+          terminal_search = true;
+          match_application(false, 0, {});
+          return;
+        }
         // Only the single-provider browser path may activate its lazy tree.
         if (!final && providers.size() == 1 &&
             std::binary_search(provider_interfaces[0].begin(),
@@ -491,7 +516,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     const auto application = providers[index];
     call(state->bus, application.first, application.second.c_str(), kCollection,
          "GetMatches",
-         g_variant_new("(@(aiia{ss}iaiiasib)uib)", focus_rule(), 1U, 2, TRUE),
+         g_variant_new("(@(aiia{ss}iaiiasib)uib)",
+                       terminal_search ? focus_rule(1 << 12, nullptr, true)
+                                       : focus_rule(),
+                       1U, 2, TRUE),
          "(a(so))",
          [self, final, index, application, found](GVariant *value) mutable {
            GVariant *children = g_variant_get_child_value(value, 0);
@@ -534,7 +562,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
              self->finish(AccessibleStatus::Unknown);
              return;
            }
-           if (focused(value)) {
+           if (focused(value, self->terminal_search)) {
              if (!found.first.empty()) {
                self->finish(AccessibleStatus::Unavailable);
                return;
@@ -577,7 +605,12 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            guint role = 0;
            g_variant_get(value, "(u)", &role);
            // AT-SPI PASSWORD_TEXT must never reach any Text method.
-           if (role == 40) {
+           // Some terminals also advertise EDITABLE. Bind only their identity
+           // in Child and revalidate the terminal role without reading text.
+           if (!final && role == 60 &&
+               self->request.scope == AccessibleScope::Child)
+             self->terminal_search = true;
+           if (role == 40 || (role == 60) != self->terminal_search) {
              self->finish(AccessibleStatus::Unavailable);
              return;
            }
@@ -585,8 +618,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            if (final) {
              self->call(self->state->bus, self->observation.provider,
                         path.c_str(), kAccessible, "GetState", nullptr, "(au)",
-                        [self](GVariant *value) {
-                          if (!focused(value)) {
+                        [self, role](GVariant *value) {
+                          if (!focused(value, role == 60)) {
                             self->finish(AccessibleStatus::Stale);
                             return;
                           }
@@ -612,8 +645,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            self->range = self->state->range_generation;
            self->call(self->state->bus, self->observation.provider,
                       path.c_str(), kAccessible, "GetState", nullptr, "(au)",
-                      [self](GVariant *state) {
-                        if (!focused(state)) {
+                      [self, role](GVariant *state) {
+                        if (!focused(state, role == 60)) {
                           self->finish(AccessibleStatus::Stale);
                           return;
                         }
@@ -621,8 +654,14 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                           self->matches(true);
                           return;
                         }
-                        self->metadata(
-                            [self](Meta meta) { self->read_range(meta); });
+                        self->metadata([self, role](Meta meta) {
+                          if (role == 79 && meta.count > 0 &&
+                              (self->request.scope == AccessibleScope::Word ||
+                               self->request.scope == AccessibleScope::Range))
+                            self->read_entry(meta);
+                          else
+                            self->read_range(meta);
+                        });
                       });
          });
   }
@@ -797,8 +836,83 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
               });
         });
   }
+  // Chromium represents each paragraph in a rich entry as one embedded
+  // object. Its parent caret is a block index, not a character offset.
+  void read_entry(Meta parent) {
+    auto self = shared_from_this();
+    call(state->bus, observation.provider, observation.object.c_str(),
+         kAccessible, "GetChildren", nullptr, "(a(so))",
+         [self, parent](GVariant *value) {
+           auto *children = g_variant_get_child_value(value, 0);
+           const auto count = g_variant_n_children(children);
+           if (count != static_cast<gsize>(parent.count)) {
+             g_variant_unref(children);
+             self->read_range(parent);
+             return;
+           }
+           const auto index = std::min(parent.start, parent.count - 1);
+           self->native_children = children;
+           self->call(self->state->bus, self->observation.provider,
+                      self->observation.object.c_str(), kText, "GetText",
+                      g_variant_new("(ii)", index, index + 1), "(s)",
+                      [self, parent, index](GVariant *value) {
+                        const gchar *text = nullptr;
+                        g_variant_get(value, "(&s)", &text);
+                        if (std::string_view{text} != "\xef\xbf\xbc")
+                          self->read_range(parent);
+                        else
+                          self->read_entry_block(parent, index);
+                      });
+         });
+  }
+  void read_entry_block(Meta parent, gint index) {
+    if (parent.count > 128 || parent.end - parent.start > 1) {
+      finish(AccessibleStatus::Unavailable);
+      return;
+    }
+    const gchar *owner = nullptr, *object = nullptr;
+    g_variant_get_child(native_children, static_cast<gsize>(index), "(&s&o)",
+                        &owner, &object);
+    if (observation.provider != owner || observation.object == object) {
+      finish(AccessibleStatus::Stale);
+      return;
+    }
+    word_block = object;
+    block_parent = parent;
+    state->range_objects.emplace_back(object);
+    native_parts.push_back(NativePart{object, {}});
+    read_native_part(parent, 0);
+  }
   void read_range(Meta before) {
     ++range_attempts;
+    if (range_attempts > 1 && !word_block.empty() &&
+        request.scope == AccessibleScope::Range && !request.expected_range &&
+        (before.caret != observation.caret || before.selections != 0)) {
+      finish(AccessibleStatus::Stale);
+      return;
+    }
+    const bool word = request.scope == AccessibleScope::Word;
+    const bool terminal = request.scope == AccessibleScope::Terminal;
+    if (terminal &&
+        (!request.expected_range || request.expected_range->start != 0 ||
+         request.expected_range->end <= 0 ||
+         request.expected_range->end > kAccessibleWordSelectionCharacters ||
+         before.selections != 0 ||
+         before.caret <= request.expected_range->end || epoch != state->epoch ||
+         focus != state->focus_generation || range != state->range_generation ||
+         !state->ready || request.expected_token != editor_token())) {
+      finish(AccessibleStatus::Stale);
+      return;
+    }
+    if (word &&
+        (before.selections != 1 || before.start == before.end ||
+         before.end - before.start > kAccessibleWordSelectionCharacters ||
+         epoch != state->epoch || focus != state->focus_generation ||
+         range != state->range_generation || !state->ready ||
+         request.expected_token != editor_token())) {
+      finish(AccessibleStatus::Stale);
+      return;
+    }
     if (request.scope == AccessibleScope::Selection &&
         request.expected_token.empty() && !request.expected_range &&
         before.start == before.end && range_attempts <= 3) {
@@ -812,7 +926,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     observation.selection_start = before.start;
     observation.selection_end = before.end;
     if (before.end - before.start > kAccessibleRangeCharacters) {
-      if (request.expected_range ||
+      if (!word_block.empty() || request.expected_range ||
           request.scope == AccessibleScope::Selection) {
         finish(AccessibleStatus::Stale);
         return;
@@ -828,42 +942,86 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       });
       return;
     }
-    call(state->bus, observation.provider, observation.object.c_str(), kText,
-         "GetText", g_variant_new("(ii)", before.start, before.end), "(s)",
-         [self, before](GVariant *value) {
-           const gchar *text = nullptr;
-           g_variant_get(value, "(&s)", &text);
-           const gsize bytes = std::char_traits<char>::length(text);
-           if (bytes > kAccessibleRangeBytes ||
-               g_utf8_strlen(text, -1) != before.end - before.start) {
-             self->finish(AccessibleStatus::Unknown);
-             return;
-           }
-           if (self->request.scope == AccessibleScope::Selection &&
-               std::string_view{text}.find("\xef\xbf\xbc") !=
-                   std::string_view::npos) {
-             self->read_native_selection(before);
-             return;
-           }
-           self->observation.range = {before.start, before.end,
-                                      digest(text, bytes)};
-           if (self->request.scope == AccessibleScope::Selection) {
-             auto *proof = g_variant_ref_sink(g_variant_new(
-                 "(soiis)", self->observation.provider.c_str(),
-                 self->observation.object.c_str(), before.start, before.end,
-                 self->observation.range.sha256.c_str()));
-             self->observation.range.identity =
-                 digest(g_variant_get_data(proof), g_variant_get_size(proof));
-             g_variant_unref(proof);
-           }
-           self->metadata([self, before](Meta after) {
-             if (!(before == after)) {
-               self->reobserve_range();
-               return;
-             }
-             self->matches(true);
-           });
-         });
+    const bool include_prefix = terminal || (word && before.start > 0);
+    const gint read_start = terminal
+                                ? before.caret - request.expected_range->end - 1
+                            : include_prefix ? before.start - 1
+                                             : before.start;
+    const auto &path = word_block.empty() ? observation.object : word_block;
+    call(
+        state->bus, observation.provider, path.c_str(), kText, "GetText",
+        g_variant_new("(ii)", read_start, before.end), "(s)",
+        [self, before, word, terminal, include_prefix,
+         read_start](GVariant *value) {
+          const gchar *text = nullptr;
+          g_variant_get(value, "(&s)", &text);
+          const gsize bytes = std::char_traits<char>::length(text);
+          if (bytes > kAccessibleRangeBytes ||
+              ((word || terminal) && !g_utf8_validate(text, -1, nullptr)) ||
+              g_utf8_strlen(text, -1) != before.end - read_start) {
+            self->finish(AccessibleStatus::Unknown);
+            return;
+          }
+          if (self->request.scope == AccessibleScope::Selection &&
+              std::string_view{text}.find("\xef\xbf\xbc") !=
+                  std::string_view::npos) {
+            self->read_native_selection(before);
+            return;
+          }
+          const auto *selected = include_prefix ? g_utf8_next_char(text) : text;
+          const auto selected_bytes =
+              bytes - static_cast<gsize>(selected - text);
+          const auto hash = digest(selected, selected_bytes);
+          if (terminal) {
+            // Only confirm the caller's bounded suffix. No terminal contents
+            // or hashes for mismatched text leave the session helper.
+            if (!g_unichar_isspace(g_utf8_get_char(text)) ||
+                hash != self->request.expected_range->sha256) {
+              self->finish(AccessibleStatus::Stale);
+              return;
+            }
+            self->observation.range = *self->request.expected_range;
+          } else {
+            self->observation.range = {before.start, before.end, hash};
+          }
+          if (word)
+            self->observation.range.at_word_start =
+                !include_prefix || g_unichar_isspace(g_utf8_get_char(text));
+          if (self->request.scope == AccessibleScope::Selection) {
+            auto *proof = g_variant_ref_sink(g_variant_new(
+                "(soiis)", self->observation.provider.c_str(),
+                self->observation.object.c_str(), before.start, before.end,
+                self->observation.range.sha256.c_str()));
+            self->observation.range.identity =
+                digest(g_variant_get_data(proof), g_variant_get_size(proof));
+            g_variant_unref(proof);
+          }
+          self->metadata(
+              [self, before](Meta after) {
+                if (!(before == after)) {
+                  self->reobserve_range();
+                  return;
+                }
+                if (self->word_block.empty()) {
+                  self->matches(true);
+                  return;
+                }
+                self->call(
+                    self->state->bus, self->observation.provider,
+                    self->observation.object.c_str(), kAccessible,
+                    "GetChildren", nullptr, "(a(so))", [self](GVariant *value) {
+                      auto *children = g_variant_get_child_value(value, 0);
+                      const bool same =
+                          g_variant_equal(children, self->native_children);
+                      g_variant_unref(children);
+                      if (same)
+                        self->matches(true);
+                      else
+                        self->finish(AccessibleStatus::Stale);
+                    });
+              },
+              self->word_block);
+        });
   }
 
   void read_native_selection(Meta before) {
@@ -956,6 +1114,14 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
          nullptr, "(u)", [self, before, index, path](GVariant *value) {
            guint role = 0;
            g_variant_get(value, "(u)", &role);
+           // A flat entry can have one static text child for its newline.
+           // STATIC (116) shares the entry's offsets and owns no paragraph.
+           if (role == 116 && !self->word_block.empty()) {
+             self->word_block.clear();
+             self->state->range_objects.clear();
+             self->read_range(before);
+             return;
+           }
            // AT-SPI paragraph=73 and section=85 are Chromium block text owners.
            if (role != 73 && role != 85) {
              self->finish(AccessibleStatus::Unavailable);
@@ -983,6 +1149,14 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                  }
                  self->metadata(
                      [self, before, index, path](Meta meta) {
+                       if (!self->word_block.empty()) {
+                         if (meta.caret < 0 ||
+                             meta.selections != before.selections)
+                           self->finish(AccessibleStatus::Stale);
+                         else
+                           self->read_range(meta);
+                         return;
+                       }
                        auto &part = self->native_parts[index];
                        part.begin = index == 0 ? self->native_begin : 0;
                        part.end = index + 1 == self->native_parts.size()
@@ -1097,16 +1271,40 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
          });
   }
   void reobserve_range() {
-    if (epoch == state->epoch && focus == state->focus_generation &&
-        state->ready) {
+    // A rich editor may deliver the typed character's caret signal while
+    // reading the paragraph. Keep the original parent, child and roster.
+    const bool same_block = request.scope == AccessibleScope::Range &&
+                            !request.expected_range && !word_block.empty() &&
+                            block_parent.selections == 0 && range_attempts <= 3;
+    if ((word_block.empty() || same_block) &&
+        request.scope != AccessibleScope::Word &&
+        request.scope != AccessibleScope::Terminal && epoch == state->epoch &&
+        focus == state->focus_generation && state->ready) {
       // Let queued caret/selection signals settle within the original deadline
       // and this Job's authority; never retry an editor mutation.
       range = state->range_generation;
       auto self = shared_from_this();
-      metadata([self](Meta value) { self->read_range(value); });
+      metadata([self](Meta value) {
+        if (self->word_block.empty())
+          self->read_range(value);
+        else if (value == self->block_parent)
+          self->read_native_part(value, 0);
+        else
+          self->finish(AccessibleStatus::Stale);
+      });
       return;
     }
     finish(AccessibleStatus::Stale);
+  }
+  std::string editor_token() const {
+    GVariant *identity = g_variant_ref_sink(
+        g_variant_new("(stssotu)", state->helper.c_str(), epoch,
+                      state->registry.c_str(), observation.provider.c_str(),
+                      observation.object.c_str(), focus, request.provider_pid));
+    auto token =
+        digest(g_variant_get_data(identity), g_variant_get_size(identity));
+    g_variant_unref(identity);
+    return token;
   }
   void complete() {
     if (request.scope != AccessibleScope::Child &&
@@ -1126,13 +1324,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     observation.registry_owner = state->registry;
     observation.provider_pid = request.provider_pid;
     observation.observed_us = now();
-    GVariant *identity = g_variant_ref_sink(g_variant_new(
-        "(stssotu)", state->helper.c_str(), epoch, state->registry.c_str(),
-        observation.provider.c_str(), observation.object.c_str(), focus,
-        observation.provider_pid));
-    observation.token =
-        digest(g_variant_get_data(identity), g_variant_get_size(identity));
-    g_variant_unref(identity);
+    observation.token = editor_token();
+    if (!word_block.empty())
+      observation.object = word_block;
     const auto &expected = request.expected_range;
     if ((!request.expected_token.empty() &&
          request.expected_token != observation.token) ||
@@ -1143,8 +1337,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       finish(AccessibleStatus::Stale);
       return;
     }
-    GVariant *reply = g_variant_ref_sink(observation.wire(
-        state->helper, request.scope == AccessibleScope::Selection));
+    GVariant *reply =
+        g_variant_ref_sink(observation.wire(state->helper, request.scope));
     const bool bounded = g_variant_get_size(reply) <= 1024;
     g_variant_unref(reply);
     finish(bounded ? AccessibleStatus::Observed

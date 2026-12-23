@@ -47,11 +47,19 @@ KEY_C = 46
 KEY_V = 47
 KEY_COMMA = 51
 KEY_DOT = 52
+KEY_SLASH = 53
 KEY_RIGHTSHIFT = 54
 KEY_LEFTALT = 56
 KEY_SPACE = 57
+KEY_CAPSLOCK = 58
 KEY_NUMLOCK = 69
+KEY_KP4 = 75
+KEY_KP1 = 79
+KEY_KP2 = 80
+KEY_KP3 = 81
+KEY_KPDOT = 83
 KEY_RIGHTCTRL = 97
+KEY_KPSLASH = 98
 KEY_RIGHTALT = 100
 KEY_F8 = 66
 KEY_LEFT = 105
@@ -983,7 +991,8 @@ def ipc_request_at(path: str, command: bytes, timeout: float = EVENT_TIMEOUT,
         response = bytearray()
         while b"\n" not in response:
             if pump is not None:
-                if not select.select([client], [], [], min(0.002, remaining()))[0]:
+                # This process also serves the editor's AT-SPI requests.
+                if not select.select([client], [], [], min(0.0005, remaining()))[0]:
                     pump()
                     remaining()
                     continue
@@ -1384,6 +1393,8 @@ class EventLoopGtkE2E(unittest.TestCase):
             "test_raw_candidate_bound_one_keeps_newest_delayed_word": 1,
             "test_raw_candidate_bound_five_keeps_newest_delayed_word": 5,
             "test_contextual_single_letter_uses_both_neighbors": 2,
+            "test_contextual_single_letter_after_backspace": 2,
+            "test_undo_keeps_right_neighbor_after_contextual_edit": 2,
             "test_contextual_single_letter_and_following_word_correct_serially": 2,
             "test_contextual_single_letter_after_corrected_right_keeps_ru_layout": 2,
             "test_contextual_single_letter_requires_history_capacity": 1,
@@ -1400,6 +1411,13 @@ class EventLoopGtkE2E(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+        if self._testMethodName == "test_vte_reopen_after_multiword_case_correction":
+            path = pathlib.Path("/tmp/punto-home/.config/punto/config.yaml")
+            original = path.read_text(encoding="utf-8")
+            self.addCleanup(path.write_text, original, encoding="utf-8")
+            path.write_text(original.replace("sticky_shift_correction_enabled: false",
+                                             "sticky_shift_correction_enabled: true"),
+                            encoding="utf-8")
         if self._testMethodName == "test_contextual_single_letter_ignores_ordinary_minimum":
             path = pathlib.Path("/tmp/punto-home/.config/punto/config.yaml")
             original = path.read_text(encoding="utf-8")
@@ -3283,6 +3301,52 @@ class EventLoopGtkE2E(unittest.TestCase):
         )
         self.assert_numlock_word_correction(32)
 
+    def test_remapped_numlock_preserves_physical_keypad_decimal(self) -> None:
+        self.prepare_word_editor()
+        subprocess.run(
+            ["xmodmap", "-display", self.x11.display, "-e", "clear Mod2",
+             "-e", "clear Mod3", "-e", "add Mod3 = Num_Lock"],
+            check=True, timeout=3,
+        )
+        self.keyboard_locks(32)
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_KPDOT)
+        self.pump_until(lambda: self.entry.get_text() == "g.", "remapped NumLock keypad source")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "п,", "physical keypad decimal in Russian group")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.keyboard_locks(), 32)
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "п,а", "next Russian glyph with remapped NumLock")
+        for key in (KEY_KPDOT, KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_keypad_decimal_comma_in_both_groups_preserves_origin(self) -> None:
+        self.prepare_word_editor()
+        self.install_word_test_map(
+            'replace key <KPDL> { type[Group1]="KEYPAD", '
+            'symbols[Group1]=[ KP_Delete, KP_Separator ], '
+            'type[Group2]="KEYPAD", symbols[Group2]=[ KP_Delete, KP_Separator ] };')
+        self.keyboard_locks(16)
+        for group in (0, 1):
+            self.assertEqual(self.lookup_test_keysym(KEY_KPDOT, group, 16), "KP_Separator")
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_KPDOT)
+        self.pump_until(lambda: self.entry.get_text() == "g,", "actual comma keypad source in English")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "п,",
+                        "actual keypad comma retains its key instead of becoming Russian б")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.keyboard_locks(), 16)
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "п,а", "next Russian glyph after comma keypad conversion")
+        for key in (KEY_KPDOT, KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
     def assert_locked_word_rejected(self, source: str, mask: int,
                                     *, after_native_range: bool = False) -> None:
         self.harness.type_word("ghbdtn")
@@ -4450,7 +4514,14 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_contextual_single_letter_ignores_ordinary_minimum(self) -> None:
         self.assert_contextual_single_letter(1, left_group=1)
 
-    def assert_contextual_single_letter(self, right_group: int, left_group: int = 0) -> None:
+    def test_contextual_single_letter_after_backspace(self) -> None:
+        self.assert_contextual_single_letter(1, edit=True)
+
+    def test_undo_keeps_right_neighbor_after_contextual_edit(self) -> None:
+        self.assert_contextual_single_letter(1, left_group=1, undo=True)
+
+    def assert_contextual_single_letter(self, right_group: int, left_group: int = 0,
+                                        edit: bool = False, undo: bool = False) -> None:
         self.prepare_word_editor()
         daemon = self.harness.process.pid
         clipboard = self.selection_text(Gdk.SELECTION_CLIPBOARD)
@@ -4462,6 +4533,9 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.wait_word_dispatches(initial_corrections, 'left context correction complete')
         self.set_desktop_layout(0)
         self.harness.type_word('d')
+        if edit:
+            self.harness.type_word('z')
+            self.harness.send_key(KEY_BACKSPACE)
         self.harness.send_key(KEY_SPACE)
         self.pump_until(lambda: self.entry.get_text() == 'привет d ', 'one letter not guessed')
         self.wait_event_loop_idle('one letter awaits its right neighbor')
@@ -4475,6 +4549,16 @@ class EventLoopGtkE2E(unittest.TestCase):
                                  'context correction dispatched')
         self.assertLessEqual(int(self.stats_fields()[1]['history_max_words']), 2)
         self.assertEqual(self.keyboard_group(), 1)
+        if undo:
+            self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+            self.wait_word_dispatches(2, "undo earlier word with committed neighbor")
+            self.assertEqual(self.entry.get_text(), "привет d привет ")
+            self.harness.send_key(KEY_BACKSPACE)
+            self.harness.send_key(KEY_SPACE)
+            self.wait_event_loop_idle("right neighbor reopened and recommitted")
+            self.assertEqual(self.entry.get_text(), "привет d привет ")
+            self.assertEqual(self.stats_fields()[1]["history_words"], "1")
+            return
         self.harness.type_word('f')
         self.pump_until(lambda: self.entry.get_text() == 'привет в привет а', 'next RU glyph')
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
@@ -4575,6 +4659,249 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.stats_fields()[1]['word_dispatches'], '2')
         self.assertEqual(self.keyboard_group(), 0)
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), 'startup clipboard baseline')
+
+    def test_auto_waits_for_caret_after_a_preceding_word(self) -> None:
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        if not hasattr(type(self), "_delayed_caret_entry"):
+            class DelayedCaret(Gtk.EntryAccessible, Atk.Text):
+                __gtype_name__ = "PuntoDelayedCaretAccessible"
+
+                def do_get_caret_offset(self):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return -1
+                    if (widget.get_text() == "left ghbdtn " and widget.get_position() == 12
+                            and not widget.get_selection_bounds() and widget.lag_reads < 2):
+                        # One complete AT-SPI snapshot reports the position before Space.
+                        widget.lag_reads += 1
+                        return 11
+                    return widget.get_position()
+
+            class DelayedEntry(Gtk.Entry):
+                __gtype_name__ = "PuntoDelayedCaretEntry"
+
+            DelayedEntry.set_accessible_type(DelayedCaret)
+            type(self)._delayed_caret_entry = DelayedEntry
+        self.window.remove(self.entry)
+        self.entry = type(self)._delayed_caret_entry()
+        self.entry.lag_reads = 0
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "delayed caret editor focus")
+        self.prepare_word_editor()
+        self.entry.set_text("left ")
+        self.entry.set_position(-1)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "left ghbdtn", "second word")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "settled second word correction")
+        self.assertEqual(self.entry.lag_reads, 2)
+        self.assertEqual(self.entry.get_text(), "left привет ")
+        self.assertEqual(self.entry.get_position(), 12)
+
+    def test_auto_preserves_editor_initial_capital_and_inverse(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "typed word")
+        # Writer capitalizes the first word of a paragraph before selection.
+        self.entry.set_text("Ghbdtn")
+        self.entry.set_position(-1)
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "capitalized auto correction")
+        self.assertEqual(self.entry.get_text(), "Привет ")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(lambda: self.entry.get_text() == "Ghbdtn ", "exact capitalized undo")
+        self.assertEqual(self.keyboard_group(), 0)
+
+    def test_pause_accepts_native_initial_capital(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "physical word")
+        self.entry.set_text("Ghbdtn")
+        self.entry.set_position(-1)
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "manual layout follows visible capitalization")
+        self.assertEqual(self.entry.get_text(), "Привет")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(lambda: self.entry.get_text() == "Ghbdtn", "exact native undo")
+
+    def test_auto_rejects_other_editor_case_changes(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "typed word")
+        self.entry.set_text("GhbdTn")
+        self.entry.set_position(-1)
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: b"Word edit dispatch status=" in self.harness.stderr,
+                        "changed word evaluated")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.entry.get_text(), "GhbdTn ")
+        self.assertEqual(self.keyboard_group(), 0)
+
+    def test_auto_after_deleting_separator_and_retyping_ending(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: self.entry.get_text() == "g ", "committed prefix")
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("hbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "rejoined word")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "rejoined word analyzed once")
+        self.assertEqual(self.entry.get_text(), "привет ")
+        self.assertEqual(self.entry.get_position(), 7)
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn ", "whole-word inverse")
+        self.assertEqual(self.keyboard_group(), 0)
+
+    def test_auto_rejoins_prefix_after_erasing_the_next_word(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_SPACE)
+        self.harness.type_word("zz")
+        self.pump_until(lambda: self.entry.get_text() == "g zz", "two words")
+        for _ in range(3):
+            self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("hbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "rejoined word")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "rejoined prefix after erasing next word")
+        self.assertEqual(self.entry.get_text(), "привет ")
+
+    def test_manual_after_space_reopen(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("test")
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: self.entry.get_text() == "test ", "first boundary")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "manual after space")
+        self.assertEqual(self.entry.get_text(), "еуые ")
+        self.check_reopened_override("еуые", "яя", 1)
+
+    def test_undo_after_space_reopen(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "initial auto")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.wait_word_dispatches(2, "manual inverse")
+        self.assertEqual(self.entry.get_text(), "ghbdtn ")
+        self.check_reopened_override("ghbdtn", "zz", 2)
+
+    def test_gtk_reopen_after_multiword_inverse(self) -> None:
+        self.prepare_word_editor()
+        hold = self.type_before_delayed_correction("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn zz", "live tail")
+        hold.unlink()
+        self.wait_word_dispatches(1, "automatic correction before tail")
+        self.assertEqual(self.entry.get_text(), "привет zz")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.wait_word_dispatches(2, "exact inverse with tail")
+        self.assertEqual(self.entry.get_text(), "ghbdtn zz")
+        self.erase_tail_and_recommit("ghbdtn", 2)
+        self.assertEqual(self.stats_fields()[1]["history_words"], "1")
+
+    def check_reopened_override(self, word: str, tail: str, count: int) -> None:
+        self.harness.type_word("zz")
+        self.pump_until(lambda: self.entry.get_text() == word + " " + tail, "next word")
+        self.erase_tail_and_recommit(word, count)
+
+    def erase_tail_and_recommit(self, word: str, count: int) -> None:
+        for _ in range(3):
+            self.harness.send_key(KEY_BACKSPACE)
+        self.pump_until(lambda: self.entry.get_text() == word, "reopened override")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_event_loop_idle("manual override retained across the boundary")
+        self.pump_for(.2)
+        self.assertEqual(self.entry.get_text(), word + " ")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], str(count))
+
+    def test_erasing_next_word_preserves_manual_override(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("ghbdtn")
+        for count, word in enumerate(("привет", "ghbdtn"), 1):
+            self.harness.send_key(KEY_PAUSE)
+            self.wait_word_dispatches(count, "manual layout override")
+            self.assertEqual(self.entry.get_text(), word)
+        self.harness.send_key(KEY_SPACE)
+        self.harness.send_key(KEY_SPACE)
+        for word in ("zz", "x"):
+            self.harness.type_word(word)
+            self.pump_until(lambda: self.entry.get_text() == "ghbdtn  " + word, "next word")
+            for _ in word:
+                self.harness.send_key(KEY_BACKSPACE)
+            self.pump_until(lambda: self.entry.get_text() == "ghbdtn  ", "return to two spaces")
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("z")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn z", "one space remains")
+        for _ in range(2):
+            self.harness.send_key(KEY_BACKSPACE)
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "reopened word")
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: int(self.stats_fields()[1]["analyzed"]) >= 2,
+                        "both boundaries analyzed")
+        self.pump_for(.2)
+        self.assertEqual(self.entry.get_text(), "ghbdtn ")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "2")
+
+    def test_pause_recovers_after_unavailable_retained_origin(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "first correction")
+        helper = self.session_bridge_process
+        self.assertIsNone(helper.poll())
+        self.assertEqual(os.readlink(f"/proc/{helper.pid}/ns/pid"),
+                         os.readlink("/proc/self/ns/pid"))
+        self.assertNotEqual(os.readlink("/proc/self/ns/pid"),
+                            os.environ["PUNTO_E2E_OUTER_PID_NAMESPACE"])
+        os.kill(helper.pid, signal.SIGSTOP)
+        try:
+            self.harness.type_word("f")
+            self.pump_until(lambda: self.entry.get_text() == "привета",
+                            "typing through an unavailable editor probe")
+        finally:
+            os.kill(helper.pid, signal.SIGCONT)
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(2, "fresh verification after recovery")
+        self.assertEqual(self.entry.get_text(), "ghbdtnf")
+
+    def test_auto_new_word_after_removing_one_of_two_spaces(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("left")
+        self.harness.send_key(KEY_SPACE)
+        self.harness.send_key(KEY_SPACE)
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "left ghbdtn", "one separator remains")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "only the new word is corrected")
+        self.assertEqual(self.entry.get_text(), "left привет ")
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+
+    def test_auto_refuses_untracked_prefix_and_pause_recovers(self) -> None:
+        self.prepare_word_editor()
+        self.entry.set_text("left ghbdtn")
+        self.entry.set_position(-1)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "left ghbdtnghbdtn", "typed ending")
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: b"Word edit dispatch status=" in self.harness.stderr,
+                        "AUTO candidate evaluated")
+        self.assertEqual(self.entry.get_text(), "left ghbdtnghbdtn ")
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "left приветпривет ",
+                        "Pause obtains the entire native word including untracked prefix")
+        self.wait_word_dispatches(1, "manual recovery")
+        self.assertEqual(self.entry.get_position(), len("left приветпривет "))
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
 
     def test_auto_layout_changes_real_editor_text(self) -> None:
         self.prepare_word_editor()
@@ -4940,7 +5267,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
-    def test_auto_layout_preserves_trailing_punctuation(self) -> None:
+    def test_auto_layout_converts_trailing_key_levels(self) -> None:
         self.prepare_word_editor()
         daemon_pid = self.harness.process.pid
         daemon_start = process_start_time(daemon_pid)
@@ -4952,7 +5279,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.entry.get_text() == "ghbdtn.", "punctuated word")
         self.harness.send_key(KEY_SPACE)
         self.pump_until(
-            lambda: self.entry.get_text() == "привет. ", "punctuation preservation"
+            lambda: self.entry.get_text() == "приветю ", "trailing main-keyboard level is converted physically"
         )
         self.assertEqual(self.desktop_activation_count(), activations + 1)
         self.assertEqual((self.entry.get_position(), self.entry.get_selection_bounds()),
@@ -4961,7 +5288,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.desktop_source_role(), 1)
         self.wait_word_dispatches(1, "punctuation correction completed")
         self.harness.type_word("f")
-        self.pump_until(lambda: self.entry.get_text() == "привет. а",
+        self.pump_until(lambda: self.entry.get_text() == "приветю а",
                         "next physical input after punctuation uses RU")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
         self.assertEqual(self.selection_owner("CLIPBOARD"), clipboard_owner)
@@ -4970,6 +5297,60 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertEqual(process_start_time(daemon_pid), daemon_start)
         self.assertIsNone(self.harness.process.poll())
+
+    def test_auto_layout_ending_key_levels_match_native_xkb(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+        daemon = (self.harness.process.pid, process_start_time(self.harness.process.pid))
+        clipboard = self.selection_text(Gdk.SELECTION_CLIPBOARD)
+        endings = ((KEY_DOT, False), (KEY_KPDOT, False),
+                   (3, True), (4, True), (5, True), (7, True), (8, True),
+                   (55, False), (74, False), (78, False), (KEY_KPSLASH, False))
+        cases = [(group, 16, "pyftim" if group == 0 and ending == (8, True)
+                  else "ghbdtn" if group == 0 else "after", (ending,))
+                 for group in (0, 1) for ending in endings]
+        cases.extend(((1, 16, "after", ((KEY_SLASH, True),)),
+                      (1, 18, "after", ((KEY_COMMA, False),)),
+                      (0, 16, "ghbdtn", ((KEY_KPSLASH, True), (3, True)))))
+
+        def visible(code, group, shifted, locks):
+            symbol = self.lookup_test_keysym(code, group, locks | int(shifted))
+            value = Gdk.keyval_to_unicode(Gdk.keyval_from_name(symbol))
+            self.assertGreater(value, 0, "AUTO source and target use actual native XKB glyphs")
+            return chr(value)
+
+        for group, locks, core, tail in cases:
+            with self.subTest(group=group, locks=locks, core=core, tail=tail):
+                self.set_desktop_layout(group)
+                self.keyboard_locks(locks)
+                self.entry.set_text("")
+                self.harness.send_key(KEY_RIGHT)
+                keys = tuple((LETTER_CODES[character], False) for character in core) + tail
+                source = "".join(visible(code, group, shifted, locks) for code, shifted in keys)
+                target = "".join(visible(code, 1 - group, shifted, locks) for code, shifted in keys)
+                dispatches = int(self.stats_fields()[1]["word_dispatches"])
+                for code, shifted in keys:
+                    self.harness.send_key(code, shifted)
+                self.pump_until(lambda: self.entry.get_text() == source, "physical word and ending before AUTO boundary")
+                self.harness.send_key(KEY_SPACE)
+                self.pump_until(lambda: self.entry.get_text() == target + " ",
+                                "AUTO converts every ending key through its target layout level")
+                self.wait_word_dispatches(dispatches + 1, "whole token including ending dispatched automatically")
+                self.assertEqual(self.entry.get_selection_bounds(), ())
+                self.assertEqual(self.entry.get_position(), len(target) + 1)
+                self.assertEqual(self.keyboard_group(), 1 - group)
+                self.assertEqual(self.desktop_source_role(), 1 - group)
+                self.assertEqual(self.keyboard_locks(), locks)
+                self.harness.type_word("f")
+                following = target + " " + visible(LETTER_CODES["f"], 1 - group, False, locks)
+                self.pump_until(lambda: self.entry.get_text() == following,
+                                "next physical glyph follows the AUTO target group and locks")
+                self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
+                self.assertEqual(self.output_count(KEY_PAUSE), 0, "ending conversion requires no manual hotkey")
+                self.assertEqual((self.harness.process.pid, process_start_time(daemon[0])), daemon)
+                self.assertIsNone(self.harness.process.poll())
+                for code in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+                    self.assertFalse(self.key_is_down(code))
 
     def test_manual_word_case_uses_actual_content_not_stale_history(self) -> None:
         self.prepare_word_editor()
@@ -5184,6 +5565,431 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.entry.get_text() == "before привета after",
                         "next typed symbol uses the selected target layout")
 
+    def test_selection_layout_converts_both_letter_groups(self) -> None:
+        self.assert_selection_correction("helloпривет", "руддщghbdtn", (KEY_LEFTSHIFT,))
+
+    def test_selection_layout_preserves_primary_key_levels(self) -> None:
+        self.assert_selection_correction(
+            "бБюЮжЖэЭхХъЪёЁ", ",<.>;:'\"[{]}`~", (KEY_LEFTSHIFT,))
+        self.assertEqual(self.keyboard_group(), 0)
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "before ,<.>;:'\"[{]}`~f after",
+                        "next key after canonical primary-key conversion")
+
+    def test_selection_layout_preserves_shifted_digit_levels(self) -> None:
+        self.assert_layout_follows_actual_source(
+            "a!@#$%^&*()", 0, 'ф!"№;%:?*()', 1, selected=True)
+
+    def test_selection_layout_derives_shift_under_caps_lock(self) -> None:
+        self.prepare_word_editor()
+        self.keyboard_locks(2)
+        self.entry.set_text("бБ")
+        self.entry.select_region(0, -1)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "бБ",
+                        "selected Russian comma levels under Caps Lock")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "<,",
+                        "canonical physical Shift levels under current Caps Lock")
+        self.assertEqual(self.keyboard_locks(), 2)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "<,F", "Caps Lock survives selected conversion")
+
+    def test_selection_layout_uses_active_group_without_letters(self) -> None:
+        self.assert_layout_follows_actual_source(":", 1, "^", 0, selected=True)
+
+    def test_selection_layout_uses_english_group_without_letters(self) -> None:
+        self.assert_layout_follows_actual_source(":", 0, "Ж", 1, selected=True)
+
+    def test_selection_layout_unique_english_symbols_keep_russian_target(self) -> None:
+        self.assert_layout_follows_actual_source("@#$^&", 1, '"№;:?', 1, selected=True)
+
+    def test_selection_layout_unique_russian_symbol_keeps_english_target(self) -> None:
+        self.assert_layout_follows_actual_source("№", 0, "#", 0, selected=True)
+
+    def test_selection_case_right_control_left_alt_alias(self) -> None:
+        self.assert_selection_correction("sEleCt", "SeLEcT", (KEY_RIGHTCTRL, KEY_LEFTALT))
+        self.assertFalse(self.key_is_down(KEY_RIGHTCTRL))
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "before SeLEcTf after",
+                        "right-Control plus left-Alt case alias preserves surrounding text and caret")
+
+    def test_current_word_layout_preserves_shifted_russian_comma(self) -> None:
+        self.prepare_word_editor()
+        self.set_desktop_layout(1)
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_COMMA, shifted=True)
+        self.pump_until(lambda: self.entry.get_text() == "пБ", "physical shifted Russian comma")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "g<", "same physical Shift in target group")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "g<f", "next key after shifted comma")
+
+    def test_current_word_key_levels_match_native_xkb(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        daemon_pid = self.harness.process.pid
+        clipboard = self.selection_text(Gdk.SELECTION_CLIPBOARD)
+        cases = ((KEY_COMMA, False), (KEY_COMMA, True),
+                 (KEY_KPDOT, False), (KEY_KPSLASH, False),
+                 (KEY_KPSLASH, True),
+                 (KEY_SLASH, False), (KEY_SLASH, True))
+
+        def visible(code, group, shifted, locks):
+            symbol = self.lookup_test_keysym(code, group, locks | int(shifted))
+            value = Gdk.keyval_to_unicode(Gdk.keyval_from_name(symbol))
+            self.assertGreater(value, 0, "physical test key has an actual XKB glyph")
+            return chr(value)
+
+        for group in (0, 1):
+            for locks in (16, 18):
+                for code, shifted in cases:
+                    with self.subTest(group=group, locks=locks, code=code, shifted=shifted):
+                        self.set_desktop_layout(group)
+                        self.keyboard_locks(locks)
+                        self.entry.set_text("")
+                        self.harness.send_key(KEY_RIGHT)
+                        source = visible(LETTER_CODES["g"], group, False, locks)
+                        source += visible(code, group, shifted, locks)
+                        target = visible(LETTER_CODES["g"], 1 - group, False, locks)
+                        target += visible(code, 1 - group, shifted, locks)
+                        self.harness.type_word("g")
+                        self.harness.send_key(code, shifted)
+                        self.pump_until(lambda: self.entry.get_text() == source,
+                                        "actual physical source before native conversion")
+                        dispatches = int(self.stats_fields()[1]["word_dispatches"])
+                        self.harness.send_key(KEY_PAUSE)
+                        self.pump_until(lambda: self.entry.get_text() == target,
+                                        "native source and target match actual XKB key levels")
+                        self.wait_word_dispatches(dispatches + 1, "physical-key operation dispatched")
+                        self.assertEqual(self.keyboard_group(), 1 - group)
+                        self.assertEqual(self.keyboard_locks(), locks)
+                        self.assertEqual(self.entry.get_selection_bounds(), ())
+                        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
+                        self.harness.type_word("f")
+                        following = target + visible(LETTER_CODES["f"], 1 - group, False, locks)
+                        self.pump_until(lambda: self.entry.get_text() == following,
+                                        "next glyph retains target group and locks")
+                        self.assertEqual(self.harness.process.pid, daemon_pid)
+                        self.assertIsNone(self.harness.process.poll())
+                        for modifier in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+                            self.assertFalse(self.key_is_down(modifier))
+
+    def assert_physical_layout_roundtrip(self, keys: tuple[tuple[int, bool], ...],
+                                        group: int, locks: int,
+                                        *, extend: bool = False) -> None:
+        def visible(code, selected_group, shifted=False):
+            symbol = self.lookup_test_keysym(code, selected_group, locks | int(shifted))
+            value = Gdk.keyval_to_unicode(Gdk.keyval_from_name(symbol))
+            self.assertGreater(value, 0, "roundtrip source has an actual native XKB glyph")
+            return chr(value)
+
+        self.set_desktop_layout(group)
+        self.keyboard_locks(locks)
+        self.entry.set_text("")
+        self.harness.send_key(KEY_RIGHT)
+        daemon = (self.harness.process.pid, process_start_time(self.harness.process.pid))
+        clipboard = self.selection_text(Gdk.SELECTION_CLIPBOARD)
+        dispatches = int(self.stats_fields()[1]["word_dispatches"])
+        source = "".join(visible(code, group, shifted) for code, shifted in keys)
+        target = "".join(visible(code, 1 - group, shifted) for code, shifted in keys)
+        self.assertNotEqual(source, target, "this sequence tests a real layout-dependent change")
+        for code, shifted in keys:
+            self.harness.send_key(code, shifted)
+        self.pump_until(lambda: self.entry.get_text() == source, "native physical-key source before roundtrip")
+        for number, expected, selected_group in ((1, target, 1 - group), (2, source, group)):
+            self.harness.send_key(KEY_PAUSE)
+            self.pump_until(lambda: self.entry.get_text() == expected,
+                            "Pause preserves physical key origin through both conversion directions")
+            self.wait_word_dispatches(dispatches + number, "physical-key roundtrip operation dispatched")
+            self.assertEqual(self.keyboard_group(), selected_group)
+            self.assertEqual(self.keyboard_locks(), locks)
+            self.assertEqual(self.entry.get_selection_bounds(), ())
+            self.assertEqual(self.entry.get_position(), len(expected))
+            self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
+        self.harness.type_word("f")
+        following = source + visible(LETTER_CODES["f"], group)
+        self.pump_until(lambda: self.entry.get_text() == following, "next glyph uses the restored source layout")
+        if extend:
+            self.harness.send_key(KEY_PAUSE)
+            extended_target = target + visible(LETTER_CODES["f"], 1 - group)
+            self.pump_until(lambda: self.entry.get_text() == extended_target,
+                            "new input extends the owned key origin instead of reinterpreting its punctuation")
+            self.wait_word_dispatches(dispatches + 3, "extended physical history dispatched")
+            self.assertEqual(self.keyboard_group(), 1 - group)
+            self.assertEqual(self.keyboard_locks(), locks)
+            self.assertEqual(self.entry.get_selection_bounds(), ())
+            self.assertEqual(self.entry.get_position(), len(extended_target))
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
+        self.assertEqual((self.harness.process.pid, process_start_time(daemon[0])), daemon)
+        self.assertIsNone(self.harness.process.poll())
+        for code in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(code))
+
+    def test_current_word_keypad_origin_survives_layout_roundtrip(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        cases = (((LETTER_CODES["g"], False), (KEY_KPDOT, False)),
+                 ((LETTER_CODES["g"], False), (KEY_KPSLASH, False)),
+                 ((KEY_KP1, False), (KEY_KPDOT, False)))
+        for group in (0, 1):
+            for keys in cases:
+                with self.subTest(group=group, keys=keys):
+                    self.assert_physical_layout_roundtrip(
+                        keys, group, 16, extend=group == 0 and keys == cases[0])
+
+    def test_current_word_reported_shifted_punctuation_examples(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        keys = tuple((LETTER_CODES[c], False) for c in "pyftim") + ((8, True),)
+        self.assert_physical_layout_roundtrip(keys, 0, 16)
+        self.assertEqual(self.entry.get_text(), "pyftim&f")
+        keys = tuple((LETTER_CODES[c], False) for c in "after") + ((KEY_SLASH, True),)
+        self.assert_physical_layout_roundtrip(keys, 1, 16)
+        self.assertEqual(self.entry.get_text(), "фаеук,а")
+
+    def test_current_word_shifted_punctuation_roundtrip_matches_native_xkb(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        for group in (0, 1):
+            for code in (3, 7, 8, 39):
+                with self.subTest(group=group, code=code):
+                    self.assert_physical_layout_roundtrip(((code, True),), group, 16)
+        self.assert_physical_layout_roundtrip(((KEY_COMMA, False),), 1, 18)
+        digits = tuple((code, shifted) for shifted in (False, True) for code in range(2, 12))
+        for group in (0, 1):
+            with self.subTest(group=group, keys="whole top row"):
+                self.assert_physical_layout_roundtrip(digits, group, 16)
+
+    def test_current_word_keypad_origin_survives_undo_and_trailing_space(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        daemon = (self.harness.process.pid, process_start_time(self.harness.process.pid))
+        clipboard = self.selection_text(Gdk.SELECTION_CLIPBOARD)
+        for undo in (True, False):
+            with self.subTest(undo=undo):
+                self.set_desktop_layout(0)
+                self.keyboard_locks(16)
+                self.entry.set_text("")
+                self.harness.send_key(KEY_RIGHT)
+                dispatches = int(self.stats_fields()[1]["word_dispatches"])
+                self.harness.type_word("g")
+                self.harness.send_key(KEY_KPDOT)
+                trailing = "" if undo else " "
+                if trailing:
+                    self.harness.send_key(KEY_SPACE)
+                source, target = "g." + trailing, "п," + trailing
+                self.pump_until(lambda: self.entry.get_text() == source,
+                                "keypad decimal source and exact trailing range")
+                self.harness.send_key(KEY_PAUSE)
+                self.pump_until(lambda: self.entry.get_text() == target, "first keypad conversion")
+                self.wait_word_dispatches(dispatches + 1, "keypad source converted once")
+                if undo:
+                    self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+                    self.pump_until(lambda: self.entry.get_text() == source,
+                                    "Punto undo restores keypad origin as well as visible text")
+                    self.wait_word_dispatches(dispatches + 2, "keypad inverse undo dispatched")
+                    self.assertEqual(self.keyboard_group(), 0)
+                    self.assertEqual(self.output_count(KEY_Z), 0)
+                    self.harness.send_key(KEY_PAUSE)
+                    expected, group, count = target, 1, dispatches + 3
+                else:
+                    self.harness.send_key(KEY_PAUSE)
+                    expected, group, count = source, 0, dispatches + 2
+                self.pump_until(lambda: self.entry.get_text() == expected,
+                                "physical keypad source survives undo or trailing-space roundtrip")
+                self.wait_word_dispatches(count, "final keypad provenance operation dispatched")
+                self.assertEqual(self.entry.get_selection_bounds(), ())
+                self.assertEqual(self.entry.get_position(), len(expected))
+                self.assertEqual(self.keyboard_group(), group)
+                self.assertEqual(self.keyboard_locks(), 16)
+                self.harness.type_word("f")
+                self.pump_until(lambda: self.entry.get_text() == expected + ("а" if group else "f"),
+                                "next glyph follows the exact restored word and trailing space")
+                self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
+                self.assertEqual((self.harness.process.pid, process_start_time(daemon[0])), daemon)
+                self.assertIsNone(self.harness.process.poll())
+                for code in (KEY_PAUSE, KEY_Z, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+                    self.assertFalse(self.key_is_down(code))
+
+    def test_current_word_keypad_origin_rejects_same_window_child_switch(self) -> None:
+        self.window.remove(self.entry)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        other = Gtk.Entry(text="п, ")
+        other.connect("key-press-event", self._record_key, "press")
+        other.connect("key-release-event", self._record_key, "release")
+        box.pack_start(self.entry, False, False, 0)
+        box.pack_start(other, False, False, 0)
+        self.window.add(box)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "keypad source child focused")
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.keyboard_locks(16)
+        daemon = (self.harness.process.pid, process_start_time(self.harness.process.pid))
+        parent_xid = self.window.get_window().get_xid()
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_KPDOT)
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: self.entry.get_text() == "g. ", "physical keypad source with committed trailing space")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "п, ", "first child owns the converted keypad source")
+        self.wait_word_dispatches(1, "first child keypad correction dispatched")
+        other.set_position(-1)
+        other.grab_focus()
+        self.pump_until(other.has_focus, "identical text in another child of the same X11 window")
+        self.assertEqual(self.window.get_window().get_xid(), parent_xid)
+        foreign_selection = other.get_selection_bounds()
+        foreign_caret = other.get_position()
+        attempts = self.harness.diagnostic().count("Word edit dispatch status=")
+        activations = self.desktop_activation_count()
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.harness.diagnostic().count(
+            "Word edit dispatch status=") > attempts, "stale keypad provenance is refused in another native child")
+        self.assertEqual(self.entry.get_text(), "п, ")
+        self.assertEqual(other.get_text(), "п, ")
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(other.get_selection_bounds(), foreign_selection)
+        self.assertEqual(other.get_position(), foreign_caret)
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.keyboard_locks(), 16)
+        self.assertEqual(self.desktop_activation_count(), activations)
+        self.set_desktop_layout(0)
+        other.set_text("")
+        self.harness.send_key(KEY_RIGHT)
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_KPDOT)
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: other.get_text() == "g. ", "fresh physical keypad input in the new child")
+        for count, expected, group in ((2, "п, ", 1), (3, "g. ", 0)):
+            self.harness.send_key(KEY_PAUSE)
+            self.pump_until(lambda: other.get_text() == expected, "new child owns only its fresh keypad history")
+            self.wait_word_dispatches(count, "new child keypad roundtrip dispatched")
+            self.assertEqual(self.keyboard_group(), group)
+            self.assertEqual(other.get_selection_bounds(), ())
+            self.assertEqual(other.get_position(), len(expected))
+            self.assertEqual(self.entry.get_text(), "п, ")
+        self.harness.type_word("f")
+        self.pump_until(lambda: other.get_text() == "g. f", "next glyph stays in the fresh child after recovery")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.assertEqual((self.harness.process.pid, process_start_time(daemon[0])), daemon)
+        self.assertIsNone(self.harness.process.poll())
+        for code in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(code))
+
+    def test_keypad_navigation_does_not_become_text_and_recovers(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        for locks, shifted in ((0, False), (16, True)):
+            with self.subTest(locks=locks, shifted=shifted):
+                self.keyboard_locks(locks)
+                self.entry.set_text("ab")
+                self.entry.set_position(-1)
+                before = len(self.key_events)
+                self.harness.send_key(KEY_KP4, shifted)
+                self.pump_until(lambda: any(phase == "release" and name == "KP_Left"
+                                           for phase, name, _ in self.key_events[before:]),
+                                "keypad navigation reaches the native editor")
+                self.assertEqual(self.entry.get_text(), "ab")
+                self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.keyboard_locks(16)
+        self.entry.set_text("")
+        self.harness.send_key(KEY_RIGHT)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "fresh word after keypad navigation")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "привет", "native conversion recovers after navigation")
+        self.assertEqual(self.keyboard_locks(), 16)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+
+    def test_external_numlock_change_clears_keypad_navigation_history(self) -> None:
+        self.prepare_word_editor()
+
+        def fresh_keyboard_observation():
+            ready, _ = self.arm_keyboard_observation()
+            self.pump_until(lambda: ready.exists() and ready.read_text().strip().isdecimal(),
+                            "fresh private XKB observation has an identified request")
+            request = int(ready.read_text())
+            self.assertGreater(request, 0)
+            self.pump_until(lambda: f"[punto-e2e] keyboard_completed id={request} group=0 "
+                            in self.harness.diagnostic(), "the same fresh XKB observation completed")
+
+        self.keyboard_locks(16)
+        fresh_keyboard_observation()
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "tracked word began with NumLock enabled")
+        diagnostic_start = len(self.harness.diagnostic())
+        self.keyboard_locks(0)
+        fresh_keyboard_observation()
+        before = len(self.key_events)
+        self.harness.send_key(KEY_KP4)
+        self.pump_until(lambda: any(phase == "release" and name == "KP_Left"
+                                   for phase, name, _ in self.key_events[before:]),
+                        "fresh NumLock observation makes KP4 native navigation")
+        self.assertEqual(self.entry.get_text(), "ghbdtn")
+        self.assertEqual(self.entry.get_position(), 5)
+        self.assertIn("[punto-e2e] origin_clear", self.harness.diagnostic()[diagnostic_start:],
+                      "navigation clears physical history before any correction request")
+        self.assertEqual(self.output_count(KEY_NUMLOCK), 0, "lock changed outside local input handling")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.entry.set_text("")
+        self.harness.send_key(KEY_RIGHT)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "fresh word after external lock navigation")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "привет", "native correction recovers after navigation")
+        self.assertEqual(self.keyboard_locks(), 0)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "привета", "next glyph follows recovered Russian group")
+        for key in (KEY_KP4, KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_numeric_keypad_input_keeps_automatic_bypass(self) -> None:
+        self.prepare_word_editor()
+        self.keyboard_locks(16)
+        for code in (KEY_KP1, KEY_KP2, KEY_KP3, KEY_KPDOT):
+            self.harness.send_key(code)
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: self.entry.get_text() == "123. ", "numeric keypad input remains literal")
+        self.pump_for(0.15)
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.keyboard_locks(), 16)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+
+    def test_foreign_current_word_does_not_borrow_matching_history_suffix(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_KPSLASH)
+        self.pump_until(lambda: self.entry.get_text() == "g/", "tracked physical keypad divide")
+        self.entry.set_text("xg/")
+        self.entry.set_position(-1)
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "чп.",
+                        "foreign complete word uses canonical primary slash")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+
+    def test_selected_text_does_not_borrow_keypad_history(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_KPSLASH)
+        self.pump_until(lambda: self.entry.get_text() == "g/", "tracked keypad source before selection")
+        self.entry.select_region(0, -1)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "g/",
+                        "explicit text selection has no physical-key provenance")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "п.",
+                        "selected slash uses canonical primary keyboard mapping")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+
     def test_selection_hotkeys_without_visible_selection_preserve_receipt(self) -> None:
         self.prepare_word_editor()
         self.harness.type_word("ghbdtn")
@@ -5382,6 +6188,35 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.keyboard_group(), 1)
         self.assertFalse(self.key_is_down(KEY_LEFTCTRL))
         self.assertIsNone(self.harness.process.poll())
+
+    def test_word_boundary_changes_before_first_write(self) -> None:
+        self.prepare_word_editor()
+        self.set_desktop_layout(1)
+        self.entry.set_text("left ghbdtn")
+        self.entry.set_position(-1)
+        arm = pathlib.Path("/run/punto-e2e-arm-after-replay-layout")
+        reached = pathlib.Path("/run/punto-e2e-after-replay-layout")
+        release = pathlib.Path("/run/punto-e2e-release-after-replay-layout")
+        for marker in (arm, reached, release):
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(release.touch, mode=0o600, exist_ok=True)
+        arm.touch(mode=0o600)
+        self.send_chord((KEY_LEFTCTRL,))
+        self.pump_until(reached.exists, "whole word prepared")
+        self.assertEqual(self.entry.get_selection_bounds(), (5, 11))
+        # Same child, offsets and selected bytes, but now only a suffix.
+        self.entry.set_text("leftXghbdtn")
+        self.entry.select_region(11, 5)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "selection after adjacent edit")
+        release.touch(mode=0o600)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "revalidation after adjacent edit")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.entry.get_text(), "leftXghbdtn")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
+                         "startup clipboard baseline")
 
     def assert_selection_change_before_first_write_refuses_and_recovers(
             self, boundary: str, paste: bool = True, word: bool = False,
@@ -6311,6 +7146,174 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_extensionless_current_en_word_with_ru_desktop(self) -> None:
         self.assert_layout_follows_actual_source("ghbdtn", 1, "привет", 1)
 
+    def assert_whitespace_current_word(self, source: str, expected: str, *,
+                                       typed: bool = False,
+                                       typed_suffix: str | None = None,
+                                       case: bool = False,
+                                       caret: int | None = None) -> None:
+        from unittest.mock import patch
+
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.set_desktop_layout(0)
+        self.harness.send_key(KEY_RIGHT)
+        daemon_pid = self.harness.process.pid
+        daemon_start = process_start_time(daemon_pid)
+        dispatches = int(self.stats_fields()[1]["word_dispatches"])
+        prefix = "" if typed else (source[:-len(typed_suffix)] if typed_suffix else source)
+        self.entry.set_text(prefix)
+        self.entry.set_position(-1)
+        with patch.dict(LETTER_CODES, {" ": KEY_SPACE, "-": 12, ".": KEY_DOT,
+                                      ";": 39, "[": 26, "]": 27}):
+            if typed or typed_suffix:
+                self.harness.type_word(source if typed else typed_suffix)
+        self.pump_until(lambda: self.entry.get_text() == source, "complete native token source")
+        position = len(source) if caret is None else caret
+        self.entry.set_position(position)
+        self.send_chord((KEY_LEFTCTRL,) if case else ())
+        self.pump_until(lambda: self.entry.get_text() == expected,
+                        "whitespace boundary includes the complete punctuation-bearing token")
+        self.wait_word_dispatches(dispatches + 1, "complete whitespace token dispatched once")
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.entry.get_position(), position)
+        self.assertEqual(self.keyboard_group(), 0 if case else 1)
+        self.harness.type_word("f")
+        following = expected[:position] + ("f" if case else "а") + expected[position:]
+        self.pump_until(lambda: self.entry.get_text() == following,
+                        "next glyph preserves untouched token prefix and suffix")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.assertEqual(self.output_count(KEY_PAUSE), 0)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(process_start_time(daemon_pid), daemon_start)
+        self.assertIsNone(self.harness.process.poll())
+        for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_current_word_whitespace_boundary_includes_internal_punctuation(self) -> None:
+        for source, expected, typed in (
+            ("before ghbdtn-ghbdtn", "before привет-привет", False),
+            ("ghbdtn--ghbdtn", "привет--привет", True),
+            ("before ghbdtn.ghbdtn", "before приветюпривет", True),
+            ("before ghbdtn;ghbdtn", "before приветжпривет", True),
+            ("before [ghbdtn]", "before хприветъ", True),
+            ("before\u00a0ghbdtn-ghbdtn  ", "before\u00a0привет-привет  ", False),
+        ):
+            with self.subTest(source=source, typed=typed):
+                self.assert_whitespace_current_word(source, expected, typed=typed)
+
+    def test_current_word_whitespace_boundary_includes_untracked_prefix(self) -> None:
+        self.assert_whitespace_current_word(
+            "before ghbdtn-ghbdtn", "before привет-привет", typed_suffix="ghbdtn")
+
+    def test_current_word_whitespace_boundary_case_and_caret(self) -> None:
+        for source, expected, caret in (
+            ("before hELLo-hELLo", "before HellO-HellO", None),
+            ("before hELLo-hELLo", "before HellO-HelLo", 16),
+            ("before\u00a0hELLo-hELLo  ", "before\u00a0HellO-HellO  ", None),
+        ):
+            with self.subTest(source=source, caret=caret):
+                self.assert_whitespace_current_word(source, expected, case=True, caret=caret)
+
+    def test_current_word_boundary_slow_native_reads_share_snapshot(self) -> None:
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        if not hasattr(type(self), "_slow_token_range_entry_type"):
+            class SlowTokenRange(Gtk.EntryAccessible, Atk.Text):
+                __gtype_name__ = "PuntoE2ESlowTokenRangeAccessible"
+
+                def do_get_text(self, start, end):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return ""
+                    text = widget.get_text()
+                    result = text[start:] if end < 0 else text[start:end]
+                    if result and widget.native_read_delay:
+                        widget.native_delay_calls += 1
+                        if text == widget.native_read_source:
+                            snapshot = (start, end)
+                            widget.native_reads[snapshot] = widget.native_reads.get(snapshot, 0) + 1
+                        time.sleep(widget.native_read_delay)
+                    return result
+
+            class SlowTokenEntry(Gtk.Entry):
+                __gtype_name__ = "PuntoE2ESlowTokenRangeEntry"
+
+            SlowTokenEntry.set_accessible_type(SlowTokenRange)
+            type(self)._slow_token_range_entry_type = SlowTokenEntry
+        warmed = self.harness.diagnostic().count("[punto-e2e] editor_warmed")
+        self.window.remove(self.entry)
+        self.entry = type(self)._slow_token_range_entry_type()
+        self.entry.native_read_delay = 0
+        self.entry.native_delay_calls = 0
+        self.entry.native_reads = {}
+        self.entry.native_read_source = "before ghbdtn-ghbdtn"
+        self.entry.connect("key-press-event", self._record_key, "press")
+        self.entry.connect("key-release-event", self._record_key, "release")
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "slow native token editor focus")
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.pump_until(lambda: self.harness.diagnostic().count(
+            "[punto-e2e] editor_warmed") > warmed, "replacement accessible child warmed")
+        source = self.entry.native_read_source
+        self.entry.set_text(source)
+        self.entry.set_position(-1)
+        self.entry.native_read_delay = .015
+        daemon_pid = self.harness.process.pid
+        daemon_start = process_start_time(daemon_pid)
+        self.harness.send_key(KEY_PAUSE)
+        expected = "before привет-привет"
+        self.pump_until(lambda: self.entry.get_text() == expected,
+                        "slow native reads still permit complete compound replacement")
+        self.wait_word_dispatches(1, "slow native token dispatched completely")
+        self.assertGreaterEqual(self.entry.native_delay_calls, 6, "real provider reads exercised the delay")
+        self.assertEqual(self.entry.native_reads.get((source.index("-"), len(source))), 1,
+                         "one intermediate exact PRIMARY snapshot needs one native text read")
+        self.assertNotIn("Word edit dispatch status=3", self.harness.diagnostic())
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.entry.get_position(), len(expected))
+        self.assertEqual(self.keyboard_group(), 1)
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == expected + "а", "next glyph after slow native boundary")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.assertEqual((self.harness.process.pid, process_start_time(daemon_pid)), (daemon_pid, daemon_start))
+        self.assertIsNone(self.harness.process.poll())
+        for key in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_current_word_whitespace_boundary_oversize_refuses_and_recovers(self) -> None:
+        self.prepare_word_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        daemon_pid = self.harness.process.pid
+        source = "before " + "a-" * 64 + "a"
+        self.entry.set_text(source)
+        self.entry.set_position(-1)
+        attempts = self.harness.diagnostic().count("Word edit dispatch status=")
+        self.send_chord((KEY_LEFTCTRL,))
+        self.pump_until(lambda: self.harness.diagnostic().count(
+            "Word edit dispatch status=") > attempts, "overlong compound token refused")
+        self.assertEqual(self.entry.get_text(), source)
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.entry.set_text("")
+        self.harness.send_key(KEY_RIGHT)
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "привет",
+                        "fresh short token corrects after overlong-token refusal")
+        self.wait_word_dispatches(1, "fresh token recovers without daemon restart")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "привета", "next glyph after recovery")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertIsNone(self.harness.process.poll())
+        for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
     def test_extensionless_selected_ru_word_with_en_desktop(self) -> None:
         self.assert_layout_follows_actual_source("привет", 0, "ghbdtn", 0, selected=True)
 
@@ -6425,6 +7428,21 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_text(), "HellO")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
                          "startup clipboard baseline")
+
+    def test_inverse_restores_exact_explicit_selection_inside_word(self) -> None:
+        self.prepare_word_editor()
+        self.entry.set_text("leftghbdtnright")
+        self.entry.select_region(4, 10)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "selected interior range")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.wait_word_dispatches(1, "only explicit selection converted")
+        self.assertEqual(self.entry.get_text(), "leftприветright")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.wait_word_dispatches(2, "inverse at the same interior range")
+        self.assertEqual(self.entry.get_text(), "leftghbdtnright")
+        self.assertEqual(self.entry.get_position(), 10)
+        self.assertEqual(self.output_count(KEY_Z, 1), 0)
 
     def test_immediate_undo_restores_word_and_then_passes_through(self) -> None:
         self.prepare_word_editor()
@@ -6645,6 +7663,54 @@ class EventLoopGtkE2E(unittest.TestCase):
         document = next_editor.get_buffer()
         self.pump_until(lambda: document.get_text(*document.get_bounds(), True) == "а",
                         "first key in corrected layout after focus transfer")
+
+    def test_pause_ru_keypad_with_literal_tab_roundtrip(self) -> None:
+        self.check_keypad_tab_roundtrip(automatic=False)
+
+    def test_pause_ru_keypad_after_auto_skips_literal_tab(self) -> None:
+        self.check_keypad_tab_roundtrip(automatic=True)
+
+    def test_pause_uppercase_keeps_keypad_origin_across_literal_tab(self) -> None:
+        self.check_keypad_tab_roundtrip(automatic=False, capitalize=True)
+
+    def test_pause_two_level_caps_keeps_keypad_origin(self) -> None:
+        self.check_keypad_tab_roundtrip(automatic=False, two_level=True)
+
+    def check_keypad_tab_roundtrip(self, *, automatic: bool, capitalize: bool = False,
+                                  two_level: bool = False) -> None:
+        self.prepare_word_editor()
+        if not automatic:
+            self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.window.remove(self.entry)
+        editor = Gtk.TextView()
+        self.window.add(editor)
+        self.window.show_all()
+        editor.grab_focus()
+        self.pump_until(editor.has_focus, "literal Tab keypad field")
+        if two_level:
+            self.install_word_test_map(
+                'key <AC05> { type[Group1]="TWO_LEVEL", type[Group2]="TWO_LEVEL", '
+                'symbols[Group1]=[ g, G ], symbols[Group2]=[ Cyrillic_pe, Cyrillic_PE ] };')
+            self.assertEqual(self.lookup_test_keysym(LETTER_CODES["g"], 1, 19), "Cyrillic_PE")
+            self.assertEqual(self.lookup_test_keysym(LETTER_CODES["g"], 0, 19), "G")
+        self.set_desktop_layout(1)
+        self.keyboard_locks(18 if two_level else 16)
+        document = editor.get_buffer()
+        text = lambda: document.get_text(*document.get_bounds(), True)
+        self.harness.send_key(LETTER_CODES["g"], shifted=two_level)
+        self.harness.send_key(KEY_KPDOT)
+        self.harness.send_key(KEY_TAB)
+        initial = "П,\t" if two_level else "п,\t"
+        self.pump_until(lambda: text() == initial, "Russian keypad and literal Tab")
+        if capitalize:
+            document.set_text("П,\t")
+            document.place_cursor(document.get_end_iter())
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "keypad layout preserving literal Tab")
+        self.assertEqual(text(), "G.\t" if capitalize or two_level else "g.\t")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(2, "keypad roundtrip preserving literal Tab")
+        self.assertEqual(text(), "П,\t" if capitalize else initial)
 
     def test_auto_literal_tab_keeps_punto_undo(self) -> None:
         self.prepare_word_editor()
@@ -8137,12 +9203,14 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def assert_keyboard_prefix_refusal_recovers(self, mode: str, prefix: str = ";") -> None:
         daemon_pid = self.prepare_keyboard_punctuation_word(prefix + "tcn")
-        text = "before tcn" if mode == "mismatch" else "before " + prefix + "tcn"
+        text = "before " + prefix + "tcn"
         self.entry.set_text(text)
         self.entry.set_position(-1)
         native_units = []
         native_controls = []
         late_selection = []
+        allow_late = False
+        late_timer = [None]
 
         def native_left(_editor, event):
             modifiers = Gdk.ModifierType.SHIFT_MASK
@@ -8151,20 +9219,24 @@ class EventLoopGtkE2E(unittest.TestCase):
             native_units.append(self.entry.get_chars(*self.entry.get_selection_bounds())
                                 if self.entry.get_selection_bounds() else "")
             native_controls.append(bool(event.state & Gdk.ModifierType.CONTROL_MASK))
-            if len(native_units) != 2 or mode == "mismatch":
+            if len(native_units) != 2:
                 return False
             if mode == "foreign":
                 self.entry.select_region(0, 2)
             elif mode == "timeout":
                 def deliver_late_range():
+                    if not allow_late:
+                        return True
                     self.entry.select_region(7, len(text))
                     late_selection.append(True)
+                    late_timer[0] = None
                     return False
-                GLib.timeout_add(450, deliver_late_range)
+                late_timer[0] = GLib.timeout_add(10, deliver_late_range)
             return True
 
         handler = self.entry.connect("key-press-event", native_left)
         self.addCleanup(self.entry.disconnect, handler)
+        self.addCleanup(lambda: GLib.source_remove(late_timer[0]) if late_timer[0] is not None else None)
         attempts = self.harness.diagnostic().count("Word edit dispatch status=")
         activations = self.desktop_activation_count()
         started = time.monotonic()
@@ -8184,10 +9256,9 @@ class EventLoopGtkE2E(unittest.TestCase):
         else:
             self.assertEqual(self.entry.get_selection_bounds(), ())
             self.assertEqual(self.entry.get_position(), len(text))
-        if mode == "mismatch":
-            self.assertIn("rejection_stage=current_word_prefix_range", self.harness.diagnostic())
         if mode == "timeout":
             self.assertGreaterEqual(time.monotonic() - started, .3)
+            allow_late = True
             self.pump_until(lambda: bool(late_selection), "late native selection arrives after refusal")
             self.pump_for(.05)
             self.assertEqual(len(native_units), 2, "late selection cannot queue the remaining prefix step")
@@ -8214,8 +9285,28 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertIsNone(self.harness.process.poll())
 
-    def test_keyboard_prefix_stale_hint_refuses_foreign_prefix_and_recovers(self) -> None:
-        self.assert_keyboard_prefix_refusal_recovers("mismatch")
+    def test_manual_word_layout_uses_native_boundary_after_stale_prefix_hint(self) -> None:
+        daemon_pid = self.prepare_keyboard_punctuation_word()
+        daemon_start = process_start_time(daemon_pid)
+        self.entry.set_text("before tcn")
+        self.entry.set_position(-1)
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.entry.get_text() == "before ест",
+                        "actual whitespace token overrides the stale punctuation-prefix hint")
+        self.wait_word_dispatches(1, "native token dispatches once without adding the stale prefix")
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.entry.get_position(), len("before ест"))
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "before еста",
+                        "next glyph preserves the untouched native prefix")
+        self.assertEqual(self.output_count(KEY_PAUSE), 0)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(process_start_time(daemon_pid), daemon_start)
+        self.assertIsNone(self.harness.process.poll())
+        for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
 
     def test_keyboard_prefix_unchanged_native_range_refuses_and_recovers(self) -> None:
         self.assert_keyboard_prefix_refusal_recovers("unchanged")
@@ -8234,6 +9325,69 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_multiple_keyboard_prefix_late_first_step_cannot_queue_remaining_step(self) -> None:
         self.assert_keyboard_prefix_refusal_recovers("timeout", ";;")
+
+    def test_current_word_foreign_duplicate_revokes_late_boundary_range(self) -> None:
+        daemon_pid = self.prepare_keyboard_punctuation_word()
+        text = ";tcn before ;tcn"
+        self.entry.set_text(text)
+        self.entry.set_position(-1)
+        native_units = []
+        late_range = []
+        timer = [None]
+        attempts = self.harness.diagnostic().count("Word edit dispatch status=")
+        diagnostic_start = len(self.harness.diagnostic())
+        activations = self.desktop_activation_count()
+
+        def restore_after_native_foreign_observation():
+            diagnostic = self.harness.diagnostic()[diagnostic_start:]
+            if "start=0 end=4 chars=4 hash_match=1" not in diagnostic:
+                return True
+            late_range.append(self.entry.get_selection_bounds())
+            self.entry.select_region(len(text) - 4, len(text))
+            timer[0] = None
+            return False
+
+        def native_left(_editor, event):
+            if (event.keyval != Gdk.KEY_Left or
+                    not event.state & Gdk.ModifierType.SHIFT_MASK):
+                return False
+            native_units.append(bool(event.state & Gdk.ModifierType.CONTROL_MASK))
+            if len(native_units) != 2:
+                return False
+            self.entry.select_region(0, 4)
+            timer[0] = GLib.timeout_add(1, restore_after_native_foreign_observation)
+            return True
+
+        handler = self.entry.connect("key-press-event", native_left)
+        self.addCleanup(self.entry.disconnect, handler)
+        self.addCleanup(lambda: GLib.source_remove(timer[0]) if timer[0] is not None else None)
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: bool(late_range), "old planned range arrives after observed foreign duplicate")
+        self.pump_until(lambda: self.harness.diagnostic().count(
+            "Word edit dispatch status=") > attempts, "foreign native range permanently revokes preparation")
+        self.pump_for(.1)
+        self.assertEqual(late_range, [(0, 4)], "foreign native range is preserved before late publication")
+        self.assertEqual(native_units, [True, False], "revoked operation queues no additional selection step")
+        self.assertEqual(self.entry.get_text(), text)
+        self.assertEqual(self.entry.get_selection_bounds(), (len(text) - 4, len(text)))
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.desktop_activation_count(), activations)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.entry.set_text("before ghbdtn after")
+        self.entry.select_region(7, 13)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "fresh explicit selection after revoked boundary operation")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "before привет after",
+                        "fresh operation recovers without restarting after foreign duplicate")
+        self.wait_word_dispatches(1, "fresh range dispatched independently of revoked operation")
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "before привета after", "next glyph after foreign-range recovery")
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertIsNone(self.harness.process.poll())
+        for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
 
     def test_clear_exclusions_restores_automatic_correction(self) -> None:
         self.prepare_word_editor()
@@ -8543,7 +9697,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.send_text_batch("ghbdtn ")
         self.pump_until(lambda: self.entry.get_text() == "привет ", "automatic correction before reserved undo")
         self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1", "automatic correction recorded")
-        self.entry.set_text("other")
+        # Keep the caret fixed so the prepared case reaches the text mismatch.
+        self.entry.set_text("another")
         self.entry.set_position(-1)
         if failure == "rejected":
             # A layout mismatch alone permits native undo in the same editor.
@@ -8552,7 +9707,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.entry = Gtk.Entry()
             self.entry.connect("key-press-event", self._record_key, "press")
             self.entry.connect("key-release-event", self._record_key, "release")
-            self.entry.set_text("other")
+            self.entry.set_text("another")
             self.entry.set_position(-1)
             self.window.add(self.entry)
             self.entry.show()
@@ -8573,13 +9728,13 @@ class EventLoopGtkE2E(unittest.TestCase):
             status = 0 if failure == "rejected" else 1
             self.pump_until(lambda: f"Word edit dispatch status={status}" in self.harness.diagnostic(),
                             "reserved undo rejected without successful restoration")
-        self.assertEqual(self.entry.get_text(), "other")
+        self.assertEqual(self.entry.get_text(), "another")
         self.assertEqual(self.output_count(KEY_Z, 1), 0, "original Ctrl+Z was reserved, not passed through")
         if explicit:
             self.assertEqual(self.output_count(KEY_BACKSPACE, 1), 0, "failed explicit inverse never falls back to native deletion")
         for _ in range(3):
             self.harness.send_key(KEY_BACKSPACE)
-        self.pump_until(lambda: self.entry.get_text() == "ot", "backspaces edit unrelated text", timeout=0.5)
+        self.pump_until(lambda: self.entry.get_text() == "anot", "backspaces edit unrelated text", timeout=0.5)
         if failure == "cancelled":
             release.touch(mode=0o600)
             self.pump_until(lambda: not release.exists(), "cancelled undo reply delivered")
@@ -8638,7 +9793,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.entry.get_text() == "GHbdtn.", "original word")
         self.harness.send_key(KEY_SPACE)
         self.pump_until(
-            lambda: self.entry.get_text() == "Привет. ", "combined correction"
+            lambda: self.entry.get_text() == "Приветю ", "combined correction retains the ending key"
         )
 
     def test_later_input_cancels_pending_word_hotkey(self) -> None:
@@ -8821,7 +9976,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             )
         )
 
-    def prepare_vte_line_editor(self, selected_source: str = "AbC"):
+    def prepare_vte_line_editor(self, selected_source: str = "AbC", sibling=None):
         self.prepare_word_editor()
         self.window.destroy()
         self.window = Gtk.Window(title="punto-event-loop-vte-line-e2e")
@@ -8831,7 +9986,13 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.connect("key-press-event", self._record_key, "press")
         self.window.connect("key-release-event", self._record_key, "release")
         terminal = Vte.Terminal()
-        self.window.add(terminal)
+        if sibling is None:
+            self.window.add(terminal)
+        else:
+            panes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.window.add(panes)
+            panes.pack_start(terminal, True, True, 0)
+            panes.pack_start(sibling, True, True, 0)
         accelerator = Gtk.AccelGroup()
         self.window.add_accel_group(accelerator)
 
@@ -8978,6 +10139,252 @@ class EventLoopGtkE2E(unittest.TestCase):
                   file=sys.stderr)
             raise
 
+    def test_vte_reopens_word_after_deleting_spaces_and_editing_ending(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.harness.type_word("left")
+        self.harness.send_key(KEY_SPACE)
+        self.harness.type_word("ghbdx")
+        self.harness.send_key(KEY_SPACE)
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: "left ghbdx" in terminal.get_text_format(Vte.Format.TEXT),
+                        "physical PTY input")
+        for _ in range(3):
+            self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("tn")
+        self.pump_until(lambda: "left ghbdtn" in terminal.get_text_format(Vte.Format.TEXT),
+                        "edited ending in terminal")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "terminal whole-word conversion")
+        self.assertFalse(received.exists(), "Punto must not submit a command")
+        self.assertIn("left привет", terminal.get_text_format(Vte.Format.TEXT))
+        self.harness.type_word("f")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == "left привета\n".encode(),
+                        "PTY receives exact prefix, complete correction and next glyph")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+
+    def test_vte_rewritten_word_never_erases_a_command_prefix(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.harness.type_word("left")
+        self.harness.send_key(KEY_SPACE)
+        self.harness.type_word("ghbdx")
+        self.harness.send_key(KEY_SPACE)
+        text = lambda: terminal.get_text_format(Vte.Format.TEXT)
+        self.pump_until(lambda: "left ghbdx " in text(), "physical word echoed")
+        # A shell abbreviation redraws the command line after Space.
+        terminal.feed(b"\r\x1b[Kleft x ")
+        self.pump_until(lambda: "left x " in text(), "shorter shell echo")
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("tn")
+        self.pump_until(lambda: "left tn" in text(), "physical suffix")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "terminal proof completed")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertIn("left tn", text())
+        self.assertFalse(received.exists())
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+
+    def test_vte_caps_at_enter_boundary_preserves_first_word(self) -> None:
+        terminal, _ = self.prepare_vte_line_editor()
+        self.keyboard_locks(2)
+        self.harness.send_key(KEY_ENTER)
+        self.harness.send_key(KEY_CAPSLOCK)
+        self.pump_until(lambda: not self.keyboard_locks() & 2, "Caps Lock off")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: "ghbdtn" in terminal.get_text_format(Vte.Format.TEXT),
+                        "complete word at prompt")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "Caps Lock at a verified boundary")
+        self.assertIn("привет", terminal.get_text_format(Vte.Format.TEXT))
+
+    def test_vte_expanded_word_cannot_authorize_retyped_suffix(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_SPACE)
+        text = lambda: terminal.get_text_format(Vte.Format.TEXT)
+        self.pump_until(lambda: "g " in text(), "one-letter abbreviation")
+        terminal.feed(b"\r\x1b[Kgit ")
+        self.pump_until(lambda: "git " in text(), "longer shell expansion")
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: "gighbdtn" in text(), "suffix after expanded word")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "no counted edit after exhausting the reopened history")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertIn("gighbdtn", text())
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_SPACE)
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "fresh terminal word after shell expansion")
+        self.assertIn("gighbdtn привет", text())
+
+    def test_vte_reopened_suffix_exhaustion_preserves_unknown_prefix(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.harness.type_word("start")
+        self.harness.send_key(KEY_END)
+        self.harness.type_word("x")
+        self.harness.send_key(KEY_SPACE)
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.send_key(KEY_BACKSPACE)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: "ghbdtn" in terminal.get_text_format(Vte.Format.TEXT),
+                        "physical suffix after reopening then deleting a word")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "manual action with unverified prefix")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertIn("ghbdtn", terminal.get_text_format(Vte.Format.TEXT))
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_SPACE)
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "a separator left in the field starts fresh history")
+
+    def test_vte_enter_in_another_window_cannot_validate_a_suffix(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        self.harness.type_word("start")
+        self.harness.send_key(KEY_END)
+        self.pump_until(lambda: "start" in terminal.get_text_format(Vte.Format.TEXT),
+                        "first terminal contains a command prefix")
+        other = Gtk.Window(title="punto-unrelated-window")
+        self.addCleanup(other.destroy)
+        entry = Gtk.Entry()
+        other.add(entry)
+        other.show_all()
+        entry.grab_focus()
+        self.pump_until(lambda: other.get_window().is_viewable(), "second window mapped")
+        for window in (other, self.window):
+            xid = window.get_window().get_xid()
+            self.xdo("windowfocus", "--sync", str(xid))
+            self.publish_active_window(xid)
+            self.pump_until(window.is_active, "window changed")
+            if window is other:
+                self.harness.type_word("x")
+                self.pump_until(lambda: entry.get_text() == "x", "unrelated field typed")
+                self.harness.send_key(KEY_ENTER)
+                self.wait_event_loop_idle("Enter in another window")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: "ghbdtn" in terminal.get_text_format(Vte.Format.TEXT),
+                        "physical suffix after returning to the terminal")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "manual action after window change")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertIn("ghbdtn", terminal.get_text_format(Vte.Format.TEXT))
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(received.exists, "first terminal received its own Enter")
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "first terminal recovered on its own line")
+
+    def test_vte_enter_in_another_pane_cannot_validate_a_suffix(self) -> None:
+        other = Vte.Terminal()
+        terminal, received = self.prepare_vte_line_editor(sibling=other)
+        self.harness.type_word("start")
+        self.harness.send_key(KEY_END)
+        self.pump_until(lambda: "start" in terminal.get_text_format(Vte.Format.TEXT),
+                        "first pane has a command prefix")
+        entered = []
+        other.connect("key-press-event",
+                      lambda _, event: entered.append(event.keyval) or False)
+        other.grab_focus()
+        self.pump_until(other.has_focus, "second terminal pane focused")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: Gdk.KEY_Return in entered, "second pane received Enter")
+        terminal.grab_focus()
+        self.pump_until(terminal.has_focus, "original terminal pane focused")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: "ghbdtn" in terminal.get_text_format(Vte.Format.TEXT),
+                        "suffix appended in the original pane")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "manual action after same-window pane change")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes().endswith(
+            b"ghbdtn\n"), "untouched suffix in original PTY")
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "same pane recovered with a new line")
+
+    def test_vte_auto_refuses_identical_word_in_sibling_pane(self) -> None:
+        self.check_terminal_origin_change(automatic=True)
+
+    def test_vte_pause_refuses_identical_word_in_sibling_pane(self) -> None:
+        self.check_terminal_origin_change(automatic=False)
+
+    def check_terminal_origin_change(self, *, automatic: bool) -> None:
+        other = Vte.Terminal()
+        terminal, received = self.prepare_vte_line_editor(sibling=other)
+        other.feed(b"prefix ghbdtn " if automatic else b"prefix ghbdtn")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: "ghbdtn" in terminal.get_text_format(Vte.Format.TEXT),
+                        "whole physical word typed in the first pane")
+        other.grab_focus()
+        self.pump_until(other.has_focus, "second pane focused before the first proof")
+        self.harness.send_key(KEY_SPACE if automatic else KEY_PAUSE)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "attempted correction in pane with matching text")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertFalse(received.exists())
+        self.assertIn("ghbdtn", terminal.get_text_format(Vte.Format.TEXT))
+
+    def test_vte_inverse_refuses_identical_word_in_sibling_pane(self) -> None:
+        other = Vte.Terminal()
+        terminal, received = self.prepare_vte_line_editor(sibling=other)
+        other.feed("prefix привет".encode())
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "first pane corrected")
+        self.pump_until(lambda: "привет" in terminal.get_text_format(Vte.Format.TEXT),
+                        "first pane echoed replacement")
+        other.grab_focus()
+        self.pump_until(lambda: other.has_focus() and
+                        "prefix привет" in other.get_text_format(Vte.Format.TEXT),
+                        "second pane focused with identical last word")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(lambda: self.harness.diagnostic().count(
+            "Word edit dispatch status=") >= 2, "inverse attempted in second pane")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
+        self.assertEqual(self.output_count(KEY_Z), 0)
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertFalse(received.exists())
+
+    def test_vte_navigation_does_not_authorize_suffix_deletion(self) -> None:
+        _, received = self.prepare_vte_line_editor()
+        self.harness.type_word("ghbd")
+        self.harness.send_key(KEY_END)
+        self.harness.type_word("tn")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                        "manual action after unknown cursor motion")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.harness.send_key(KEY_SPACE)
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(1, "recovered after a real space")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes().endswith(
+            "tn привет\n".encode()), "untouched ending and next whole word")
+
     def test_vte_word_layout_correction_reaches_real_pty(self) -> None:
         terminal, received = self.prepare_vte_line_editor()
         self.harness.type_word("ghbdtn")
@@ -9026,6 +10433,135 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: received.exists() and received.read_bytes() == b"HellO\n",
                         "exact recovered canonical terminal input")
         self.assertEqual(self.harness.process.pid, daemon_pid)
+
+    def test_vte_keypad_decimal_history_mismatch_refuses_and_recovers(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        daemon_pid = self.harness.process.pid
+        self.install_word_test_map(
+            'replace key <KPDL> { type[Group1]="KEYPAD", '
+            'symbols[Group1]=[ KP_Delete, KP_Separator ], '
+            'type[Group2]="KEYPAD", symbols[Group2]=[ KP_Delete, KP_Separator ] };')
+        self.keyboard_locks(16)
+        self.assertEqual(self.lookup_test_keysym(KEY_KPDOT, 0, 16), "KP_Separator")
+        self.harness.type_word("g")
+        self.harness.send_key(KEY_KPDOT)
+        self.pump_until(lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "g,",
+                        "actual terminal keypad comma differs from history's decimal point")
+        keys = []
+        terminal.connect("key-press-event", lambda _widget, event:
+                         keys.append(Gdk.keyval_name(event.keyval)) or False)
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: "rejection_stage=terminal_history_unavailable" in self.harness.diagnostic(),
+                        "unverified terminal physical history refuses before deletion")
+        self.assertEqual(terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1], "g,")
+        self.assertNotIn("BackSpace", keys)
+        self.assertNotIn("Insert", keys)
+        self.assertFalse(received.exists(), "refused correction must not submit terminal input")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.keyboard_locks(), 16)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == b"g,\n",
+                        "user submits the unchanged actual terminal source")
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
+                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
+                        "plain-word terminal correction recovers with the same custom keypad map")
+        self.harness.type_word("f")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.read_bytes() == "g,\nпривета\n".encode(),
+                        "exact recovered terminal input and next Russian glyph")
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertIsNone(self.harness.process.poll())
+        self.assertEqual(self.keyboard_locks(), 16)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        for key in (KEY_KPDOT, KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_vte_pending_word_lock_drift_refuses_and_recovers(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        daemon_pid = self.harness.process.pid
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "ghbdtn",
+                        "tracked terminal word before pending lock change")
+        ready, release = self.arm_keyboard_observation(hold=True)
+        self.pump_until(lambda: ready.exists() and ready.read_text().strip().isdecimal(),
+                        "idle keyboard reply holds the existing background worker")
+        held_request = int(ready.read_text())
+        self.assertGreater(held_request, 0)
+        diagnostic_start = len(self.harness.diagnostic())
+        self.harness.send_events([(EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0)])
+        self.addCleanup(self.harness.send_events,
+                        [(EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0)])
+        self.pump_until(lambda: "[punto-e2e] origin_reset" in self.harness.diagnostic()[diagnostic_start:],
+                        "Pause captured the original terminal history while worker is held")
+        prepared = f"[punto-e2e] manual_prepared id={held_request + 1}\n"
+        self.assertNotIn(prepared, self.harness.diagnostic())
+        self.keyboard_locks(2)
+        release.touch(mode=0o600)
+        self.pump_until(lambda: prepared in self.harness.diagnostic(),
+                        "the pending Pause receives a fresh observation with changed locks")
+        keys = []
+        terminal.connect("key-press-event", lambda _widget, event:
+                         keys.append(Gdk.keyval_name(event.keyval)) or False)
+        self.harness.send_events([(EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0)])
+        self.pump_until(lambda: "rejection_stage=terminal_history_unavailable" in self.harness.diagnostic(),
+                        "captured terminal history cannot survive changed observation locks")
+        self.assertEqual(terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1], "ghbdtn")
+        self.assertNotIn("BackSpace", keys)
+        self.assertNotIn("Insert", keys)
+        self.assertFalse(received.exists())
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.keyboard_locks(), 2)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == b"ghbdtn\n",
+                        "user submits exact unchanged terminal input after lock drift")
+        self.harness.type_word("GHBDTN")
+        self.pump_until(lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "ghbdtn",
+                        "fresh Shift plus Caps Lock word has current physical history")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
+                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
+                        "fresh terminal word recovers under the changed locks")
+        self.harness.type_word("F")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.read_bytes() == "ghbdtn\nпривета\n".encode(),
+                        "recovered terminal word and next glyph reach exact PTY bytes")
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertIsNone(self.harness.process.poll())
+        self.assertEqual(self.keyboard_locks(), 2)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        for key in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_vte_case_then_layout_uses_current_physical_key_levels(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        daemon = (self.harness.process.pid, process_start_time(self.harness.process.pid))
+        self.harness.type_word("ghbdtn")
+        self.send_chord((KEY_LEFTCTRL,))
+        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
+                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "GHBDTN",
+                        "terminal case correction changes the visible physical levels")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "2"
+                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "ПРИВЕТ",
+                        "layout correction after case change preserves the actual uppercase word")
+        self.assertFalse(received.exists(), "case and layout corrections do not submit terminal input")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.keyboard_locks(), 0)
+        self.harness.type_word("f")
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == "ПРИВЕТа\n".encode(),
+                        "case, layout and the following glyph reach exact PTY bytes")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+        self.assertEqual((self.harness.process.pid, process_start_time(daemon[0])), daemon)
+        self.assertIsNone(self.harness.process.poll())
+        for code in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(code))
 
     def test_vte_repeated_layout_case_and_undo_preserve_visible_history(self) -> None:
         terminal, received = self.prepare_vte_line_editor()
@@ -9215,6 +10751,93 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "actual terminal reader receives the complete replacement")
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
                         == "startup clipboard baseline", "counted terminal paste restores clipboard")
+
+    def type_before_delayed_correction(self, source: str) -> pathlib.Path:
+        hold = pathlib.Path("/run/punto-e2e-hold-word-result")
+        reached = pathlib.Path("/run/punto-e2e-word-result-held")
+        for marker in (hold, reached):
+            self.addCleanup(marker.unlink, missing_ok=True)
+        hold.touch(mode=0o600)
+        self.harness.type_word(source)
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(reached.exists, "accepted analysis awaiting dispatch")
+        self.harness.type_word("zz")
+        return hold
+
+    def prepare_vte_multiword_correction(self, source: str, corrected: str):
+        terminal, received = self.prepare_vte_line_editor()
+        hold = self.type_before_delayed_correction(source)
+        self.pump_until(lambda: source + " zz" in terminal.get_text_format(Vte.Format.TEXT),
+                        "the next word arrived after observation")
+        hold.unlink()
+        self.wait_word_dispatches(1, "automatic correction before live tail")
+        self.assertIn(corrected + " zz", terminal.get_text_format(Vte.Format.TEXT))
+        return terminal, received
+
+    def prepare_vte_multiword_inverse(self):
+        terminal, received = self.prepare_vte_multiword_correction("ghbdtn", "привет")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.wait_word_dispatches(2, "inverse retains live tail")
+        self.assertIn("ghbdtn zz", terminal.get_text_format(Vte.Format.TEXT))
+        return terminal, received
+
+    def test_vte_tail_after_multiword_inverse(self) -> None:
+        _, received = self.prepare_vte_multiword_inverse()
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(3, "manual correction of tail after inverse")
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == "ghbdtn яя\n".encode(),
+                        "only the tail changed")
+
+    def test_vte_reopen_after_multiword_inverse(self) -> None:
+        terminal, received = self.prepare_vte_multiword_inverse()
+        self.check_vte_reopen(terminal, received, "ghbdtn", "привет", 3)
+
+    def test_vte_reopen_after_multiword_case_correction(self) -> None:
+        terminal, received = self.prepare_vte_multiword_correction("HEllo", "Hello")
+        self.check_vte_reopen(terminal, received, "Hello", "Руддщ", 2)
+
+    def check_vte_reopen(self, terminal, received, before: str, after: str, count: int) -> None:
+        for _ in range(3):
+            self.harness.send_key(KEY_BACKSPACE)
+        self.pump_until(lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == before,
+                        "reopened predecessor after a multiword edit")
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_word_dispatches(count, "manual correction of the previous word")
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == (after + "\n").encode(),
+                        "the reopened predecessor changed")
+
+    def test_vte_selection_undo_cannot_erase_unconfirmed_insert(self) -> None:
+        self.check_vte_selection_undo(retired=True)
+
+    def test_vte_selection_undo_during_clipboard_retirement(self) -> None:
+        self.check_vte_selection_undo(retired=False)
+
+    def check_vte_selection_undo(self, retired: bool) -> None:
+        terminal, received = self.prepare_vte_line_editor("ghbdtn")
+        self.harness.type_word("prefix")
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: "prefix" in terminal.get_text_format(Vte.Format.TEXT), "live input")
+        self.select_vte_source_word(terminal, "ghbdtn", 0)
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.wait_word_dispatches(1, "insert selection")
+        self.pump_until(lambda: "prefix привет" in terminal.get_text_format(Vte.Format.TEXT),
+                        "inserted after a boundary")
+        if retired:
+            self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD) ==
+                            "startup clipboard baseline", "paste retired")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_for(.15)
+        self.assertEqual(self.output_count(KEY_Z), 0)
+        self.assertEqual(self.output_count(KEY_BACKSPACE), 0)
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == "prefix привет\n".encode(),
+                        "unverified selection paste is never erased or suspended")
 
     def test_vte_automatic_inverse_then_manual_uses_current_history(self) -> None:
         terminal, received = self.prepare_vte_line_editor()
@@ -10593,6 +12216,55 @@ class AccessibleContextGtkE2E(EventLoopGtkE2E):
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
         for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
+
+    def test_accessible_word_start_is_bounded_to_a_verified_selection(self):
+        helper = self.real_layout_bridge or self.helper_layout_bridge
+        def observe(token):
+            return self.accessible_call("ObserveWord", GLib.Variant("(sutsiis)", (
+                helper.bound_helper, os.getpid(), GLib.get_monotonic_time() + 300_000,
+                token, -1, -1, "")), "(ustssottuiiiiissy)")
+        word = "тест"
+        for prefix, expected in (("", 1), ("a ", 1), ("я\t", 1), ("\u00a0", 1),
+                                 ("🙂", 0), ("a-", 0), ("пре", 0)):
+            with self.subTest(prefix=prefix):
+                self.entry.set_text(prefix + word)
+                self.entry.select_region(len(prefix), -1)
+                token = self.ready_editor(os.getpid())[15]
+                reply = observe(token)
+                self.assertEqual(reply[0], 0)
+                self.assertEqual(reply[12:], (len(prefix), len(prefix) + len(word),
+                                 hashlib.sha256(word.encode()).hexdigest(), token, expected))
+        for invalid in ("", "wrong-token"):
+            self.assertNotEqual(observe(invalid)[0], 0)
+        self.entry.set_position(-1)
+        self.assertNotEqual(observe(token)[0], 0)
+
+    def test_accessible_editable_terminal_origin_only_allows_echo_proof(self):
+        from gi.repository import Atk
+        self.entry.set_text("prompt ghbdtn")
+        self.entry.set_position(-1)
+        self.ready_editor(os.getpid())
+        accessible = self.entry.get_accessible()
+        accessible.set_role(Atk.Role.TERMINAL)
+        self.assertTrue(accessible.ref_state_set().contains_state(Atk.StateType.EDITABLE))
+        helper = self.real_layout_bridge or self.helper_layout_bridge
+        origin = self.accessible_call("ObserveEditorOrigin", GLib.Variant("(suts)", (
+            helper.bound_helper, os.getpid(), GLib.get_monotonic_time() + 300_000, "")),
+            "(ustssottuiiiiiss)")
+        self.assertEqual(origin[0], 0)
+        self.assertEqual(origin[9:15], (-1, -1, -1, -1, -1, ""))
+        self.assertNotEqual(self.observe_editor(origin[15])[0], 0)
+        def confirm(token: str):
+            return self.accessible_call("ConfirmTerminalWord", GLib.Variant("(sutsiis)", (
+                helper.bound_helper, os.getpid(), GLib.get_monotonic_time() + 300_000,
+                token, 0, 6, hashlib.sha256(b"ghbdtn").hexdigest())),
+                "(ustssottuiiiiiss)")
+
+        self.assertNotEqual(confirm("")[0], 0)
+        self.assertNotEqual(confirm("0" * 64)[0], 0)
+        proof = confirm(origin[15])
+        self.assertEqual(proof[0], 0)
+        self.assertEqual(proof[15], origin[15])
 
     def test_accessible_origin_has_no_range_authority(self):
         self.entry.set_text("before ghbdtn after")

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -26,6 +27,7 @@
 #include "punto/concurrent_queue.hpp"
 #include "punto/config.hpp"
 #include "punto/dictionary.hpp"
+#include "punto/key_entry_text.hpp"
 #include "punto/layout_analyzer.hpp"
 #include "punto/scancode_map.hpp"
 #include "punto/smart_bypass.hpp"
@@ -392,9 +394,18 @@ private:
             while (!analysis_span.empty() &&
                    dict_result == DictResult::Unknown) {
               const auto last = analysis_span.back().code;
+              const auto tail = key_entries_to_visible_text_checked(
+                  analysis_span.last(1), task.layout_at_boundary);
+              const bool symbol = tail && count_letters(*tail).second == 0 &&
+                                  std::none_of(tail->begin(), tail->end(),
+                                               [](unsigned char byte) {
+                                                 return std::isdigit(byte) ||
+                                                        std::isspace(byte) ||
+                                                        std::iscntrl(byte);
+                                               });
               if (last != KEY_DOT && last != KEY_COMMA &&
                   last != KEY_SEMICOLON && last != KEY_APOSTROPHE &&
-                  last != KEY_SLASH && last != KEY_MINUS)
+                  last != KEY_SLASH && last != KEY_MINUS && !symbol)
                 break;
               analysis_span = analysis_span.first(analysis_span.size() - 1);
               dict_result = dict_->lookup(analysis_span);

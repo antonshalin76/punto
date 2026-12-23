@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include "punto/types.hpp"
+
 namespace punto {
 
 class X11Session;
@@ -19,8 +21,10 @@ class DesktopLayoutClient;
 struct SelectionData;
 
 enum class WordEditOperation {
-  // Exact expected range, used by automatic correction and undo.
+  // Automatic corrections must also start at a native word boundary.
   Word,
+  // Undo may restore an explicit selection inside a word.
+  Inverse,
   // GUI range comes from the application; terminals use admitted typing
   // history.
   CurrentWordLayout,
@@ -29,6 +33,11 @@ enum class WordEditOperation {
   SelectionCase,
   SelectionTranslit,
   NativeUndo,
+};
+
+struct WordEditPosition {
+  std::string object;
+  std::int64_t caret;
 };
 
 struct WordEditRequest {
@@ -44,6 +53,15 @@ struct WordEditRequest {
   std::uint64_t text_input_sequence = 0;
   std::optional<std::chrono::steady_clock::time_point> held_tab_deadline;
   std::string expected_editor_token = {};
+  // Optional raw history; usable only when it reproduces the complete source.
+  std::vector<KeyEntry> source_keys = {};
+  std::optional<WordEditPosition> expected_position = {};
+  struct AutoHistory {
+    std::vector<KeyEntry> keys;
+    std::optional<std::string> visible;
+    bool manually_edited;
+  };
+  std::optional<AutoHistory> before_auto = {};
 };
 
 enum class WordEditStatus {
@@ -82,6 +100,10 @@ struct WordEditOutcome {
   int observed_layout = -1;
   // Static check-group label only; never editor or clipboard content.
   std::string_view rejection_stage = "invalid_request";
+  // Complete next history, proved against the actual XKB keys and locks.
+  std::vector<KeyEntry> replacement_keys;
+  // A focused entry can contain duplicate words and multiple paragraphs.
+  std::optional<WordEditPosition> replacement_position;
 };
 
 // Bounded X11 executor. Dispatched means the server accepted the

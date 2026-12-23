@@ -149,6 +149,7 @@ private:
   void process_pending_word_edit();
   void process_held_tab();
   void release_held_tab();
+  void finish_uncorrected_tab();
   void dispatch_read_frame();
   void flush_unfinished_read_frame();
   bool wait_and_buffer(std::chrono::steady_clock::time_point deadline);
@@ -270,6 +271,7 @@ private:
     std::optional<X11Session::KeyboardObservation> history_context =
         std::nullopt;
     std::string editor_token = {};
+    bool retained_editor_origin = false;
   };
   std::optional<RawWordCandidate> raw_word_candidate_;
   std::deque<RawWordCandidate> queued_word_candidates_;
@@ -282,6 +284,7 @@ private:
     std::optional<std::string> visible = std::nullopt;
     std::optional<std::uint64_t> task_id = std::nullopt;
     std::optional<std::string> correction = std::nullopt;
+    std::vector<KeyEntry> correction_keys = {};
     int target_layout = -1;
     int source_layout = -1;
     std::uint64_t session_generation = 0;
@@ -295,12 +298,16 @@ private:
     std::string editor_token = {};
     std::vector<KeyEntry> preceding_word = {};
     bool manually_edited = false;
+    std::vector<KeyEntry> source_keys = {};
+    bool source_caps = false;
   };
   std::deque<TrackedWord> word_history_;
   std::size_t max_word_history_size_ = 0;
   std::uint64_t next_word_id_ = 0;
   std::optional<std::string> active_word_visible_;
   bool active_word_manually_edited_ = false;
+  enum class RetainedWordOrigin { None, Recheck, Checked };
+  RetainedWordOrigin retained_word_origin_ = RetainedWordOrigin::None;
   std::optional<X11Session::KeyboardObservation> keyboard_observation_;
   std::optional<X11Session::KeyboardObservation> input_history_observation_;
   std::string input_history_editor_token_;
@@ -310,6 +317,7 @@ private:
   std::optional<WordEditRequest> pending_word_edit_;
   bool pending_is_undo_ = false;
   std::optional<WordEditRequest> undo_request_;
+  bool terminal_insert_only_ = false;
   std::chrono::steady_clock::time_point undo_applied_at_{};
   std::uint64_t user_input_sequence_ = 0;
   // Scheduling fence only. It never authorizes a selection or text mutation.

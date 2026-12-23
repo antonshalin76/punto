@@ -9,11 +9,19 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <span>
+#include <string>
 
 #include "punto/types.hpp"
 
 namespace punto {
+
+struct WordContext {
+  std::optional<std::string> visible;
+  std::string editor_token;
+  bool manually_edited = false;
+};
 
 /**
  * @brief Буфер для хранения текущего и последнего слова
@@ -50,12 +58,22 @@ public:
    */
   bool pop_char() noexcept;
 
+  // Reopen the previous word only after its last recorded space is removed.
+  bool pop_space() noexcept;
+
   /**
    * @brief Фиксирует текущее слово как "последнее" и очищает текущий буфер
    *
    * Вызывается при нажатии пробела, таба или успешной инверсии.
    */
-  void commit_word() noexcept;
+  void commit_word(WordContext context = {}) noexcept;
+
+  // A delayed correction may replace the preceding word under a live tail.
+  void set_last_word(std::span<const KeyEntry> entries,
+                     WordContext context) noexcept;
+  [[nodiscard]] const WordContext &last_context() const noexcept {
+    return last_context_;
+  }
 
   /**
    * @brief Полный сброс обоих буферов (при Enter или навигации)
@@ -66,6 +84,8 @@ public:
    * @brief Сброс только текущего слова (при модификаторах + клавиша)
    */
   void reset_current() noexcept;
+
+  bool replace_active_word(std::span<const KeyEntry> entries) noexcept;
 
   // =========================================================================
   // Trailing whitespace
@@ -106,12 +126,17 @@ public:
   /// Длина trailing whitespace
   [[nodiscard]] std::size_t trailing_length() const noexcept;
 
+  [[nodiscard]] bool has_stored_separator() const noexcept {
+    return trailing_len_ != 0;
+  }
+
   /// Флаг переполнения текущего слова — слово было отброшено до разделителя
   [[nodiscard]] bool current_overflowed() const noexcept;
 
 private:
   WordBuffer current_buf_{};
   WordBuffer last_buf_{};
+  WordContext last_context_;
   TrailingBuffer trailing_buf_{};
 
   std::size_t current_len_ = 0;

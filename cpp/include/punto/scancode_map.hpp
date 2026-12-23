@@ -95,6 +95,18 @@ inline constexpr std::array<char, 256> kScancodeToChar = [] {
   return map;
 }();
 
+[[nodiscard]] constexpr bool is_keypad_numeric(std::uint16_t code) noexcept {
+  return (code >= KEY_KP7 && code <= KEY_KP9) ||
+         (code >= KEY_KP4 && code <= KEY_KP6) ||
+         (code >= KEY_KP1 && code <= KEY_KP3) || code == KEY_KP0 ||
+         code == KEY_KPDOT;
+}
+
+[[nodiscard]] constexpr bool is_keypad_text_key(std::uint16_t code) noexcept {
+  return is_keypad_numeric(code) || code == KEY_KPSLASH ||
+         code == KEY_KPASTERISK || code == KEY_KPMINUS || code == KEY_KPPLUS;
+}
+
 /// Проверка, является ли скан-код "буквенной" клавишей
 [[nodiscard]] constexpr bool is_letter_key(std::uint16_t code) noexcept {
   return code < kScancodeToChar.size() && kScancodeToChar[code] != '\0';

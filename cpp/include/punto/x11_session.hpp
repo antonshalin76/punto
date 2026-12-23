@@ -158,6 +158,7 @@ public:
     std::int16_t pointer_y = 0;
     std::uint16_t pointer_buttons = 0;
     bool live_current = false;
+    std::uint8_t num_lock_mask = 0;
   };
 
   using ProbeFunction = std::function<x11_detail::ProbeResult()>;

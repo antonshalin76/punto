@@ -38,7 +38,7 @@ namespace {
 
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
 extern "C" void punto_e2e_after_x11_session_commit(const char *session_id);
-extern "C" bool punto_e2e_hold_contextual_result();
+extern "C" bool punto_e2e_hold_word_result(bool contextual);
 #endif
 
 constexpr std::uint64_t kTaskIdFenceStride = 1024;
@@ -1420,6 +1420,19 @@ void EventLoop::release_held_tab() {
   }
 }
 
+void EventLoop::finish_uncorrected_tab() {
+  // Only a native range in this same editor can prove that Tab was literal.
+  // Keep its physical keys for Pause, never for deferred autocorrection.
+  auto origin = std::move(input_history_editor_token_);
+  reset_async_state();
+  if (origin.empty() || buffer_.trailing().empty() ||
+      buffer_.trailing().back() != KEY_TAB) {
+    buffer_.reset_all();
+    return;
+  }
+  input_history_editor_token_ = std::move(origin);
+}
+
 void EventLoop::note_input_event_accepted(const input_event &event) {
   if (!input_read_frame_started_) {
     const auto accepted_at = std::chrono::steady_clock::now();
@@ -1589,11 +1602,17 @@ void EventLoop::handle_event(const input_event &ev) {
   }
   if (!is_release && !is_repeat && code == KEY_Z && modifiers_.any_ctrl() &&
       !modifiers_.any_shift() && !modifiers_.any_alt() &&
-      !modifiers_.any_meta() && undo_request_ &&
+      !modifiers_.any_meta() && (undo_request_ || terminal_insert_only_) &&
       user_input_sequence_ == undo_input_sequence_ &&
       std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow &&
-      word_editor_ && !word_editor_->has_pending_paste()) {
-    queue_undo(false);
+      word_editor_ &&
+      (terminal_insert_only_ || !word_editor_->has_pending_paste() ||
+       (undo_request_ && !undo_request_->expected_editor_token.empty()))) {
+    // A terminal paste receipt proves delivery, not insertion at a known
+    // caret. Never turn this undo into blind Backspaces or native SIGTSTP.
+    if (undo_request_)
+      queue_undo(false);
+    terminal_insert_only_ = false;
     swallow_z_until_release_ = true;
     return;
   }
@@ -1603,6 +1622,7 @@ void EventLoop::handle_event(const input_event &ev) {
   }
 
   ++user_input_sequence_;
+  terminal_insert_only_ = false;
   undo_request_.reset();
   undo_exclusion_key_.clear();
   pending_learning_word_.clear();
@@ -1640,27 +1660,42 @@ void EventLoop::handle_event(const input_event &ev) {
   }
 
   if (code == KEY_BACKSPACE) {
+    const bool removed_char = buffer_.pop_char();
     auto visible = std::move(active_word_visible_);
     auto origin = std::move(input_history_editor_token_);
-    const bool manually_edited = active_word_manually_edited_;
-    const bool removed = buffer_.pop_char();
+    bool manually_edited = active_word_manually_edited_;
+    const bool returned_to_spaces =
+        removed_char && buffer_.trailing_length() > 0;
+    const auto retained_origin =
+        returned_to_spaces ? RetainedWordOrigin::None : retained_word_origin_;
+    // pop_space consumes the preceding word and its context together.
+    if (!removed_char || returned_to_spaces) {
+      const auto &previous = buffer_.last_context();
+      visible = previous.visible;
+      if (!previous.editor_token.empty())
+        origin = previous.editor_token;
+      manually_edited = previous.manually_edited;
+    }
+    const bool removed_space =
+        !removed_char && input_history_observation_ && buffer_.pop_space();
     finalize_queued_words();
     clear_word_history();
-    if (!removed || buffer_.current_word().empty()) {
-      // Removing a separator invalidates the last-word suffix coordinates.
+    if (!removed_space && !returned_to_spaces &&
+        (!removed_char || buffer_.current_word().empty())) {
       buffer_.reset_all();
     } else {
       input_history_editor_token_ = std::move(origin);
-      if (visible && !visible->empty()) {
+      if (removed_char && !returned_to_spaces && visible && !visible->empty()) {
         std::size_t last = visible->size() - 1;
         while (last > 0 && (static_cast<unsigned char>((*visible)[last]) &
                             0xc0U) == 0x80U) {
           --last;
         }
         visible->resize(last);
-        active_word_visible_ = std::move(visible);
-        active_word_manually_edited_ = manually_edited;
       }
+      active_word_visible_ = std::move(visible);
+      active_word_manually_edited_ = manually_edited;
+      retained_word_origin_ = retained_origin;
     }
     emit_passthrough_event(ev);
     return;
@@ -1672,20 +1707,38 @@ void EventLoop::handle_event(const input_event &ev) {
   }
 
   if (code == KEY_SPACE || code == KEY_TAB) {
-    if (code == KEY_TAB && (read_frame_passthrough_ || !defer_frame_output_)) {
-      reset_async_state();
-      buffer_.reset_all();
-      emit_passthrough_event(ev);
-      return;
-    }
     const auto full_word = buffer_.current_word();
 
     // Physical input is committed before all analysis bookkeeping and never
     // waits on X11 or configuration I/O.
     emit_passthrough_event(ev);
-    buffer_.commit_word();
+    const bool passthrough_tab =
+        code == KEY_TAB && (read_frame_passthrough_ || !defer_frame_output_);
+    if (passthrough_tab && (read_frame_passthrough_ || modifiers_.any_shift() ||
+                            full_word.empty())) {
+      buffer_.reset_all();
+      finish_uncorrected_tab();
+      return;
+    }
+    // Backspace cancels pending analyses, not the preceding physical word.
+    std::vector<KeyEntry> preceding;
+    const auto &left = buffer_.last_context();
+    if (code == KEY_SPACE && full_word.size() == 1 &&
+        !active_word_manually_edited_ && !input_history_editor_token_.empty() &&
+        buffer_.has_stored_separator() && buffer_.last_length() >= 2 &&
+        !left.manually_edited &&
+        left.editor_token == input_history_editor_token_) {
+      const auto keys = buffer_.last_word();
+      preceding.assign(keys.begin(), keys.end());
+    }
+    buffer_.commit_word({active_word_visible_, input_history_editor_token_,
+                         active_word_manually_edited_});
     if (!buffer_.push_trailing(code)) {
       reset_async_state();
+    }
+    if (passthrough_tab) {
+      finish_uncorrected_tab();
+      return;
     }
     if (full_word.empty()) {
       if (!word_history_.empty()) {
@@ -1700,17 +1753,6 @@ void EventLoop::handle_event(const input_event &ev) {
 
     const auto word_id = ++next_word_id_;
     const std::string trailing = code == KEY_SPACE ? " " : "\t";
-    std::vector<KeyEntry> preceding;
-    if (code == KEY_SPACE && full_word.size() == 1 &&
-        !active_word_manually_edited_ && !input_history_editor_token_.empty() &&
-        !word_history_.empty()) {
-      const auto &left = word_history_.back();
-      if (left.word.size() >= 2 && !left.manually_edited &&
-          left.editor_token == input_history_editor_token_ &&
-          !left.trailing.empty() &&
-          left.trailing.find_first_not_of(' ') == std::string::npos)
-        preceding = left.word;
-    }
     word_history_.push_back(TrackedWord{
         word_id, std::vector<KeyEntry>{full_word.begin(), full_word.end()},
         trailing, active_word_visible_});
@@ -1758,27 +1800,33 @@ void EventLoop::handle_event(const input_event &ev) {
     return;
   }
 
-  if (code == KEY_DOT || code == KEY_COMMA || code == KEY_SEMICOLON ||
-      code == KEY_APOSTROPHE || code == KEY_SLASH || code == KEY_MINUS) {
-    if (buffer_.current_word().empty())
-      capture_typing_context();
-    emit_passthrough_event(ev);
+  const bool punctuation = code == KEY_DOT || code == KEY_COMMA ||
+                           code == KEY_SEMICOLON || code == KEY_APOSTROPHE ||
+                           code == KEY_SLASH || code == KEY_MINUS;
+  if ((punctuation || is_letter_key(code)) &&
+      (buffer_.current_word().empty() ||
+       retained_word_origin_ == RetainedWordOrigin::Recheck)) {
+    capture_typing_context();
     if (buffer_.current_word().empty()) {
       active_word_visible_ = input_history_observation_
                                  ? std::optional{std::string{}}
                                  : std::nullopt;
       active_word_manually_edited_ = false;
+      retained_word_origin_ = RetainedWordOrigin::None;
     }
+  }
+
+  if (punctuation) {
+    emit_passthrough_event(ev);
     const bool was_overflowed = buffer_.current_overflowed();
     if (!buffer_.push_char(code, modifiers_.any_shift()) && !was_overflowed) {
       reset_async_state();
     }
     if (active_word_visible_) {
-      const KeyEntry key = normalize_caps(
-          {code, modifiers_.any_shift()}, current_layout_,
+      const KeyEntry key{code, modifiers_.any_shift()};
+      const auto text = key_entries_to_visible_text_checked(
+          std::span{&key, 1}, current_layout_,
           keyboard_observation_ && (keyboard_observation_->locked_mods & 2U));
-      const auto text = key_entries_to_visible_text_checked(std::span{&key, 1},
-                                                            current_layout_);
       if (text)
         *active_word_visible_ += *text;
       else
@@ -1795,12 +1843,15 @@ void EventLoop::handle_event(const input_event &ev) {
   }
 
   if (is_letter_key(code)) {
-    if (buffer_.current_word().empty()) {
-      capture_typing_context();
-      active_word_visible_ = input_history_observation_
-                                 ? std::optional{std::string{}}
-                                 : std::nullopt;
-      active_word_manually_edited_ = false;
+    if (is_keypad_numeric(code) &&
+        (modifiers_.any_shift() || !input_history_observation_ ||
+         !keyboard_observation_ || keyboard_observation_->num_lock_mask == 0 ||
+         (keyboard_observation_->locked_mods &
+          keyboard_observation_->num_lock_mask) == 0)) {
+      buffer_.reset_all();
+      reset_async_state();
+      emit_passthrough_event(ev);
+      return;
     }
     const bool was_overflowed = buffer_.current_overflowed();
     if (!buffer_.push_char(code, modifiers_.any_shift()) && !was_overflowed) {
@@ -1809,29 +1860,14 @@ void EventLoop::handle_event(const input_event &ev) {
     if (active_word_visible_) {
       const bool caps =
           keyboard_observation_ && (keyboard_observation_->locked_mods & 2U);
-      const KeyEntry key =
-          normalize_caps({code, modifiers_.any_shift()}, current_layout_, caps);
-      const auto text = key_entries_to_visible_text_checked(std::span{&key, 1},
-                                                            current_layout_);
+      const KeyEntry key{code, modifiers_.any_shift()};
+      const auto text = key_entries_to_visible_text_checked(
+          std::span{&key, 1}, current_layout_, caps);
       if (text)
         *active_word_visible_ += *text;
       else
         active_word_visible_.reset();
     }
-    emit_passthrough_event(ev);
-    return;
-  }
-
-  if (is_navigation_key(code)) {
-    buffer_.reset_all();
-    reset_async_state();
-    emit_passthrough_event(ev);
-    return;
-  }
-
-  if (is_function_key(code)) {
-    buffer_.reset_all();
-    reset_async_state();
     emit_passthrough_event(ev);
     return;
   }
@@ -1882,6 +1918,7 @@ void EventLoop::reset_async_state(bool bump_task_barrier) {
 #endif
   pending_word_edit_.reset();
   pending_is_undo_ = false;
+  terminal_insert_only_ = false;
   undo_request_.reset();
   undo_exclusion_key_.clear();
   pending_learning_word_.clear();
@@ -1923,6 +1960,7 @@ void EventLoop::clear_word_history() {
   word_history_.clear();
   active_word_visible_.reset();
   active_word_manually_edited_ = false;
+  retained_word_origin_ = RetainedWordOrigin::None;
   input_history_editor_token_.clear();
 }
 
@@ -2447,8 +2485,8 @@ void EventLoop::process_ready_results() {
        ready != ready_results_.end();
        ready = ready_results_.find(next_apply_task_id_)) {
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-    if (ready->second.requires_editor && ready->second.analysis_len == 1 &&
-        punto_e2e_hold_contextual_result())
+    if (punto_e2e_hold_word_result(ready->second.requires_editor &&
+                                   ready->second.analysis_len == 1))
       break;
 #endif
     queue_auto_word_edit(ready->second);
@@ -2517,6 +2555,9 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
     return;
   using Kind = RawWordCandidate::Kind;
   const auto word = buffer_.get_active_word();
+  const bool word_action = action == HotkeyAction::InvertLayoutWord ||
+                           action == HotkeyAction::InvertCaseWord;
+  const auto retained_origin = retained_word_origin_;
   std::string trailing;
   if (buffer_.current_word().empty()) {
     for (const ScanCode code : buffer_.trailing()) {
@@ -2529,11 +2570,10 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
   const auto history_context = input_history_observation_;
   const auto editor_token = input_history_editor_token_;
   const bool manually_edited = active_word_manually_edited_;
-  const bool preserve_active_word = !buffer_.current_word().empty() &&
-                                    (action == HotkeyAction::InvertLayoutWord ||
-                                     action == HotkeyAction::InvertCaseWord);
-  if (buffer_.current_word().empty() && !word_history_.empty()) {
-    visible = word_history_.back().visible;
+  const bool preserve_active_word =
+      !buffer_.current_word().empty() && word_action;
+  if (buffer_.current_word().empty() && !buffer_.last_word().empty()) {
+    visible = buffer_.last_context().visible;
   }
   // Queue replacement cancels pending analysis, not the completed editor edit.
   reset_async_state();
@@ -2541,6 +2581,7 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
     input_history_editor_token_ = editor_token;
     active_word_visible_ = visible;
     active_word_manually_edited_ = manually_edited;
+    retained_word_origin_ = retained_origin;
   }
   const Kind kind =
       action == HotkeyAction::InvertLayoutSelection ? Kind::SelectionLayout
@@ -2561,6 +2602,8 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
   if (!word.empty()) {
     raw_word_candidate_->history_context = history_context;
     raw_word_candidate_->editor_token = editor_token;
+    raw_word_candidate_->retained_editor_origin =
+        retained_origin != RetainedWordOrigin::None;
   }
 }
 
@@ -2576,6 +2619,7 @@ void EventLoop::finish_word_candidate(
       (observation->group == 0 || observation->group == 1) &&
       candidate.config == std::atomic_load(&config_) && !config_load_pending_;
   const int layout = fresh ? observation->group : candidate.diagnostic_layout;
+  std::vector<KeyEntry> source_keys = candidate.word;
   if (fresh && (observation->locked_mods & 2U)) {
     for (auto &key : candidate.word) {
       key = normalize_caps(key, layout, true);
@@ -2640,7 +2684,9 @@ void EventLoop::finish_word_candidate(
         candidate.kind == RawWordCandidate::Kind::ManualCase;
     const auto &history = candidate.history_context;
     const bool terminal_history =
-        history && same_typing_context(*history, *observation);
+        history && same_typing_context(*history, *observation) &&
+        history->locked_mods == observation->locked_mods &&
+        history->num_lock_mask == observation->num_lock_mask;
     pending_word_edit_ =
         WordEditRequest{source.value_or("") + candidate.trailing,
                         {},
@@ -2654,8 +2700,14 @@ void EventLoop::finish_word_candidate(
                         terminal_history,
                         0,
                         std::nullopt};
-    if (terminal_history)
+    if (terminal_history || candidate.retained_editor_origin)
       pending_word_edit_->expected_editor_token = candidate.editor_token;
+    if (terminal_history) {
+      for (const char character : candidate.trailing)
+        source_keys.emplace_back(character == '\t' ? KEY_TAB : KEY_SPACE,
+                                 false);
+      pending_word_edit_->source_keys = std::move(source_keys);
+    }
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     std::cerr << "[punto-e2e] manual_prepared id=" << candidate.request_id
               << "\n";
@@ -2678,6 +2730,13 @@ void EventLoop::finish_word_candidate(
               ? candidate.visible
               : key_entries_to_visible_text_checked(candidate.word, layout);
       record->word = candidate.word;
+      record->source_keys = std::move(source_keys);
+      if (std::next(record) == word_history_.end() &&
+          buffer_.has_stored_separator() && !buffer_.last_context().visible)
+        buffer_.set_last_word(
+            buffer_.last_word(),
+            {record->visible, candidate.editor_token, record->manually_edited});
+      record->source_caps = (observation->locked_mods & 2U) != 0;
       record->source_layout = layout;
       record->session_generation = observation->session_generation;
       record->focus_window = observation->focus_window;
@@ -2766,11 +2825,15 @@ void EventLoop::finish_word_candidate(
 }
 
 void EventLoop::capture_typing_context() {
+  const bool rechecking = !buffer_.current_word().empty() &&
+                          retained_word_origin_ == RetainedWordOrigin::Recheck;
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   std::cerr << "[punto-e2e] origin_capture_entry sequence="
             << user_input_sequence_
             << " present=" << !input_history_editor_token_.empty() << '\n';
 #endif
+  const auto previous_observation = input_history_observation_;
+  auto previous_origin = std::move(input_history_editor_token_);
   input_history_observation_.reset();
   input_history_editor_token_.clear();
   const bool session_valid = x11_session_->is_valid();
@@ -2779,8 +2842,14 @@ void EventLoop::capture_typing_context() {
             << user_input_sequence_ << " session_valid=" << session_valid
             << " config_pending=" << config_load_pending_ << '\n';
 #endif
-  if (!session_valid || config_load_pending_)
+  if (!session_valid || config_load_pending_) {
+    if (rechecking) {
+      reset_async_state();
+      buffer_.reset_all();
+    }
+    buffer_.reset_trailing();
     return;
+  }
   // Observe before forwarding the first character. Slow desktop providers get
   // a bounded admission window; an unproved origin never authorizes a GUI edit.
   const auto deadline =
@@ -2811,9 +2880,28 @@ void EventLoop::capture_typing_context() {
       started = x11_session_->start_background_keyboard_observation(id);
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
-  if (origin && !word_history_.empty() &&
-      word_history_.back().editor_token != *origin)
+  if (rechecking) {
+    if (origin && observation && *origin == previous_origin &&
+        previous_observation &&
+        same_typing_context(*previous_observation, *observation) &&
+        previous_observation->locked_mods == observation->locked_mods &&
+        previous_observation->num_lock_mask == observation->num_lock_mask) {
+      retained_word_origin_ = RetainedWordOrigin::Checked;
+    } else {
+      // Never append to stale physical keys. A fresh hotkey can still
+      // verify the entire visible word after the provider recovers.
+      reset_async_state();
+      buffer_.reset_all();
+    }
+  } else if (origin && !word_history_.empty() &&
+             word_history_.back().editor_token != *origin) {
     reset_async_state();
+    buffer_.reset_all();
+  }
+  if (!previous_observation || !observation ||
+      !same_typing_context(*previous_observation, *observation) ||
+      (origin ? *origin != previous_origin : !previous_origin.empty()))
+    buffer_.reset_trailing();
   input_history_observation_ = std::move(observation);
   if (origin)
     input_history_editor_token_ = *origin;
@@ -2860,10 +2948,15 @@ void EventLoop::process_word_observation(bool input_idle) {
         (observation->group == 0 || observation->group == 1)) {
       last_keyboard_observation_at_ = std::chrono::steady_clock::now();
       if (input_history_observation_ &&
-          !same_typing_context(*input_history_observation_, *observation)) {
+          (!same_typing_context(*input_history_observation_, *observation) ||
+           input_history_observation_->locked_mods !=
+               observation->locked_mods ||
+           input_history_observation_->num_lock_mask !=
+               observation->num_lock_mask)) {
         clear_word_history();
         buffer_.reset_all();
         input_history_observation_.reset();
+        terminal_insert_only_ = false;
         undo_request_.reset();
         undo_exclusion_key_.clear();
         if (learning_gesture_ != LearningGesture::None)
@@ -2947,25 +3040,39 @@ void EventLoop::queue_auto_word_edit(const WordResult &result) {
     candidate.correction_eligible = false;
     return;
   }
-  if (result.analysis_len == 0 || result.analysis_len > candidate.word.size()) {
+  if (result.analysis_len == 0 || result.analysis_len > candidate.word.size() ||
+      candidate.source_keys.size() != candidate.word.size()) {
     return;
   }
   const int target_layout = result.need_switch ? 1 - result.layout_at_boundary
                                                : result.layout_at_boundary;
   const auto expected = key_entries_to_visible_text_checked(
-      candidate.word, result.layout_at_boundary);
-  const auto analyzed =
-      std::span<const KeyEntry>{candidate.word}.first(result.analysis_len);
-  const auto suffix = key_entries_to_visible_text_checked(
-      std::span<const KeyEntry>{candidate.word}.subspan(result.analysis_len),
-      result.layout_at_boundary);
-  const auto replacement = key_entries_to_visible_text_checked(
-      result.correction ? std::span<const KeyEntry>{*result.correction}
-                        : analyzed,
-      target_layout);
+      candidate.source_keys, result.layout_at_boundary, candidate.source_caps);
+  const auto physical = std::span<const KeyEntry>{candidate.source_keys};
+  const auto suffix =
+      key_entries_to_visible_text_checked(physical.subspan(result.analysis_len),
+                                          target_layout, candidate.source_caps);
+  const auto replacement = result.correction
+                               ? key_entries_to_visible_text_checked(
+                                     *result.correction, target_layout)
+                               : key_entries_to_visible_text_checked(
+                                     physical.first(result.analysis_len),
+                                     target_layout, candidate.source_caps);
   if (expected && replacement && suffix &&
       *expected != *replacement + *suffix) {
     candidate.correction = *replacement + *suffix;
+    // The analysis prefix uses logical case. Store physical Shift levels for
+    // the corrected word independently of the layout of any following text.
+    if (result.correction) {
+      for (auto key : *result.correction)
+        candidate.correction_keys.push_back(
+            normalize_caps(key, target_layout, candidate.source_caps));
+      const auto ending = physical.subspan(result.analysis_len);
+      candidate.correction_keys.insert(candidate.correction_keys.end(),
+                                       ending.begin(), ending.end());
+    } else {
+      candidate.correction_keys = candidate.source_keys;
+    }
     candidate.target_layout = target_layout;
   }
 }
@@ -3011,15 +3118,13 @@ void EventLoop::process_held_tab() {
               << " correction=" << word->correction.has_value()
               << " visible=" << word->visible.has_value() << '\n';
     release_held_tab();
-    reset_async_state();
-    buffer_.reset_all();
+    finish_uncorrected_tab();
     return;
   }
   if (!undo_detector_ || !undo_detector_->ready() ||
       undo_detector_->is_excluded(word_exclusion_key(word->word))) {
     release_held_tab();
-    reset_async_state();
-    buffer_.reset_all();
+    finish_uncorrected_tab();
     return;
   }
   WordEditRequest request;
@@ -3055,6 +3160,8 @@ void EventLoop::process_held_tab() {
     // revokes the opaque token before this counted inverse is admitted.
     undo_request_->expected += '\t';
     undo_request_->replacement += '\t';
+    if (undo_request_->expected_position)
+      ++undo_request_->expected_position->caret;
   }
 }
 
@@ -3087,24 +3194,32 @@ void EventLoop::complete_word_edit(const WordEditRequest &request,
   if (sound_manager_ && current_layout_ != layout_before_edit)
     sound_manager_->play_for_layout(current_layout_);
   if (!undo) {
+    undo_applied_at_ = std::chrono::steady_clock::now();
+    undo_input_sequence_ = user_input_sequence_;
+    terminal_insert_only_ = outcome.terminal_insert;
+    if (terminal_insert_only_) {
+      undo_request_.reset();
+      undo_exclusion_key_.clear();
+      return;
+    }
     undo_request_ = WordEditRequest{outcome.replacement,
-                                    outcome.terminal_insert ? std::string{}
-                                                            : outcome.original,
+                                    outcome.original,
                                     outcome.source_layout,
                                     outcome.target_layout,
                                     outcome.session_generation,
-                                    WordEditOperation::Word,
+                                    WordEditOperation::Inverse,
                                     outcome.focused_window,
                                     request.source_locked_mods,
                                     true,
                                     0,
                                     std::nullopt,
-                                    outcome.editor_token};
-    undo_applied_at_ = std::chrono::steady_clock::now();
-    undo_input_sequence_ = user_input_sequence_;
-    undo_exclusion_key_ = task_id && !outcome.editor_token.empty()
-                              ? exclusion_key
-                              : std::string{};
+                                    outcome.editor_token,
+                                    outcome.replacement_keys,
+                                    outcome.replacement_position};
+    undo_exclusion_key_ =
+        task_id && !outcome.terminal_history && !outcome.editor_token.empty()
+            ? exclusion_key
+            : std::string{};
   }
 }
 
@@ -3117,10 +3232,10 @@ void EventLoop::process_pending_word_edit() {
     return;
   }
   if (!word_editor_ || word_editor_->busy() ||
-      (!pending_learning_word_.empty() && word_editor_->has_pending_paste()) ||
-      pause_down_ || modifiers_.any_ctrl() || modifiers_.any_shift() ||
-      modifiers_.any_alt() || modifiers_.any_meta() || held_keys_.any() ||
-      input_frame_size_ != 0 || !input_frame_accepts_.empty() ||
+      (pending_is_undo_ && word_editor_->has_pending_paste()) || pause_down_ ||
+      modifiers_.any_ctrl() || modifiers_.any_shift() || modifiers_.any_alt() ||
+      modifiers_.any_meta() || held_keys_.any() || input_frame_size_ != 0 ||
+      !input_frame_accepts_.empty() ||
       stop_requested_.load(std::memory_order_relaxed) ||
       std::chrono::steady_clock::now() - last_key_event_at_ <
           std::chrono::milliseconds{6}) {
@@ -3159,6 +3274,8 @@ void EventLoop::process_pending_word_edit() {
       return;
     }
     std::string expected, replacement;
+    std::vector<KeyEntry> source_keys;
+    bool complete_source = true;
     const auto &correction = candidate->correction;
     if (!correction)
       return;
@@ -3174,6 +3291,12 @@ void EventLoop::process_pending_word_edit() {
       expected += *visible + word->trailing;
       replacement +=
           (word == candidate ? *correction : *visible) + word->trailing;
+      complete_source &= word->source_keys.size() == word->word.size();
+      source_keys.insert(source_keys.end(), word->source_keys.begin(),
+                         word->source_keys.end());
+      for (const char separator : word->trailing)
+        source_keys.emplace_back(separator == '\t' ? KEY_TAB : KEY_SPACE,
+                                 false);
       allow_terminal = allow_terminal && word->allow_terminal;
       if (word != candidate && word->source_layout >= 0)
         final_layout = word->source_layout;
@@ -3184,6 +3307,8 @@ void EventLoop::process_pending_word_edit() {
         return;
       expected += *visible;
       replacement += *visible;
+      const auto tail = buffer_.current_word();
+      source_keys.insert(source_keys.end(), tail.begin(), tail.end());
       allow_terminal =
           allow_terminal && input_history_observation_ &&
           same_typing_context(*input_history_observation_,
@@ -3192,20 +3317,24 @@ void EventLoop::process_pending_word_edit() {
               candidate->session_generation &&
           input_history_observation_->focus_window == candidate->focus_window;
     }
-    pending_word_edit_ = WordEditRequest{std::move(expected),
-                                         std::move(replacement),
-                                         final_layout,
-                                         keyboard_observation_->group,
-                                         candidate->session_generation,
-                                         WordEditOperation::Word,
-                                         candidate->focus_window,
-                                         keyboard_observation_->locked_mods,
-                                         allow_terminal,
-                                         0,
-                                         std::nullopt,
-                                         candidate->editor_token};
+    pending_word_edit_ = WordEditRequest{
+        std::move(expected),
+        std::move(replacement),
+        final_layout,
+        keyboard_observation_->group,
+        candidate->session_generation,
+        WordEditOperation::Word,
+        candidate->focus_window,
+        keyboard_observation_->locked_mods,
+        allow_terminal,
+        0,
+        std::nullopt,
+        candidate->editor_token,
+        complete_source ? std::move(source_keys) : std::vector<KeyEntry>{}};
     corrected_word = candidate->id;
   }
+  if (!pending_word_edit_)
+    return;
   WordEditRequest request = std::move(*pending_word_edit_);
   pending_word_edit_.reset();
   request.text_input_sequence = text_input_sequence_;
@@ -3213,8 +3342,7 @@ void EventLoop::process_pending_word_edit() {
   pending_is_undo_ = false;
   const auto learned_word = std::move(pending_learning_word_);
   pending_learning_word_.clear();
-  if (!learned_word.empty() &&
-      std::chrono::steady_clock::now() - undo_applied_at_ > kUndoWindow)
+  if (undo && std::chrono::steady_clock::now() - undo_applied_at_ > kUndoWindow)
     return;
   macro_active_ = true;
   const auto macro_started_at = std::chrono::steady_clock::now();
@@ -3243,34 +3371,95 @@ void EventLoop::process_pending_word_edit() {
                              0,
                              std::nullopt};
     fallback.expected_editor_token = request.expected_editor_token;
+    fallback.expected_position = request.expected_position;
     outcome = word_editor_->execute(fallback);
     exact_inverse = false;
   }
   macro_active_ = false;
-  std::optional<std::uint64_t> corrected_task;
-  if (corrected_word) {
-    const auto record = std::find_if(
-        word_history_.begin(), word_history_.end(),
-        [&](const auto &word) { return word.id == *corrected_word; });
-    if (record != word_history_.end())
-      corrected_task = record->task_id;
-  }
+  const auto record =
+      corrected_word ? std::find_if(word_history_.begin(), word_history_.end(),
+                                    [&](const auto &word) {
+                                      return word.id == *corrected_word;
+                                    })
+                     : word_history_.end();
+  const auto corrected_task =
+      record != word_history_.end() ? record->task_id : std::nullopt;
   complete_word_edit(request, outcome, undo, corrected_task,
                      corrected_original_key, exact_inverse, learned_word);
-  if (outcome.status == WordEditStatus::Dispatched) {
-    if (corrected_word) {
-      auto record = std::find_if(
-          word_history_.begin(), word_history_.end(),
-          [&](const auto &word) { return word.id == *corrected_word; });
-      if (record != word_history_.end()) {
-        record->visible = std::move(record->correction);
-        record->source_layout = record->target_layout;
-        record->correction.reset();
-        record->correction_eligible = false;
-      }
-    } else if (outcome.terminal_history ||
-               (!undo && request.operation == WordEditOperation::Word)) {
-      if (undo && outcome.terminal_history)
+  if (outcome.status == WordEditStatus::Dispatched &&
+      record != word_history_.end()) {
+    // Apply AUTO to its own word, never to the live tail. Only the newest
+    // record owns the predecessor retained by the physical input buffer.
+    const bool latest = std::next(record) == word_history_.end() &&
+                        buffer_.has_stored_separator();
+    const auto &previous = buffer_.last_context();
+    if (undo_request_ && buffer_.has_stored_separator() &&
+        !buffer_.last_word().empty() && !outcome.editor_token.empty() &&
+        previous.editor_token == outcome.editor_token &&
+        outcome.original == request.expected) {
+      const auto keys = buffer_.last_word();
+      undo_request_->before_auto =
+          WordEditRequest::AutoHistory{{keys.begin(), keys.end()},
+                                       previous.visible,
+                                       latest || previous.manually_edited};
+    }
+    record->visible = std::move(record->correction);
+    record->source_keys = std::move(record->correction_keys);
+    if (outcome.replacement != request.replacement) {
+      record->visible = outcome.replacement.substr(
+          0, outcome.replacement.find_first_of(" \t"));
+      if (outcome.replacement_keys.size() >= record->source_keys.size())
+        std::copy_n(outcome.replacement_keys.begin(),
+                    record->source_keys.size(), record->source_keys.begin());
+    }
+    record->source_layout = record->target_layout;
+    record->correction.reset();
+    record->correction_eligible = false;
+    if (key_entries_to_visible_text_checked(
+            record->source_keys, record->source_layout, record->source_caps) !=
+        record->visible)
+      record->source_keys.clear();
+    if (latest)
+      buffer_.set_last_word(
+          record->source_keys,
+          {record->visible, record->editor_token, record->manually_edited});
+  } else if (outcome.status == WordEditStatus::Dispatched && undo &&
+             exact_inverse && request.before_auto &&
+             outcome.editor_token == request.expected_editor_token &&
+             !outcome.editor_token.empty() && buffer_.has_stored_separator()) {
+    // AUTO can span several words. Only the committed slot can change.
+    // Input invalidates pending undo, so the separators and live tail still
+    // belong to this exact edit. Native undo cannot provide this guarantee.
+    const auto &saved = *request.before_auto;
+    buffer_.set_last_word(saved.keys, {saved.visible, outcome.editor_token,
+                                       saved.manually_edited});
+    word_history_.clear();
+    input_history_editor_token_ = outcome.editor_token;
+    retained_word_origin_ = buffer_.current_word().empty()
+                                ? RetainedWordOrigin::None
+                                : RetainedWordOrigin::Recheck;
+  } else if (outcome.status == WordEditStatus::Dispatched) {
+    const auto word_size = buffer_.get_active_word().size();
+    const auto trailing = buffer_.current_word().empty()
+                              ? buffer_.trailing()
+                              : std::span<const ScanCode>{};
+    const bool preserve_physical_history =
+        word_size != 0 &&
+        outcome.replacement_keys.size() == word_size + trailing.size() &&
+        std::equal(trailing.begin(), trailing.end(),
+                   outcome.replacement_keys.data() + word_size,
+                   [](ScanCode code, const KeyEntry &key) {
+                     return key.code == code && !key.shifted;
+                   }) &&
+        buffer_.replace_active_word(
+            std::span{outcome.replacement_keys}.first(word_size));
+    const bool retain_history =
+        preserve_physical_history ||
+        (outcome.terminal_history &&
+         request.operation != WordEditOperation::CurrentWordCase);
+    if (retain_history ||
+        (!undo && request.operation == WordEditOperation::Word)) {
+      if (undo)
         clear_word_history();
       std::string visible = outcome.replacement;
       const auto trailing =
@@ -3290,6 +3479,15 @@ void EventLoop::process_pending_word_edit() {
       }
       active_word_visible_ = std::move(visible);
       active_word_manually_edited_ = true;
+      if (retain_history) {
+        input_history_editor_token_ = outcome.editor_token;
+        if (trailing && !buffer_.last_word().empty())
+          buffer_.set_last_word(
+              buffer_.last_word(),
+              {active_word_visible_, outcome.editor_token, true});
+        if (!buffer_.current_word().empty() && !outcome.editor_token.empty())
+          retained_word_origin_ = RetainedWordOrigin::Recheck;
+      }
     } else {
       clear_word_history();
       buffer_.reset_all();
@@ -3314,6 +3512,7 @@ void EventLoop::process_pending_word_edit() {
     }
     if (outcome.status != WordEditStatus::Rejected) {
       clear_word_history();
+      terminal_insert_only_ = false;
       undo_request_.reset();
       buffer_.reset_all();
     }
@@ -3791,6 +3990,7 @@ void EventLoop::poll_config_load_completion() {
     // during this load while discarding any remaining editor candidate.
     finalize_queued_words();
     clear_word_history();
+    terminal_insert_only_ = false;
     undo_request_.reset();
     undo_exclusion_key_.clear();
     pending_learning_word_.clear();

@@ -395,7 +395,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         "first native browser correction")
-        self.pump_until(lambda: self.dispatches() == 1, "first dispatch receipt")
+        self.wait_word_dispatches(1, "first dispatch receipt")
         self.assertEqual(self.selection_text(gtk.Gdk.SELECTION_PRIMARY), "ghbdtn")
 
     def assert_pause_rejected(self, *, preflight=False,
@@ -476,8 +476,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == [replacement, 6, 6],
                         "new manual preparation after fresh physical text")
-        self.pump_until(lambda: self.dispatches() == dispatches + 1,
-                        "one fresh recovery dispatch")
+        self.wait_word_dispatches(dispatches + 1, "one fresh recovery dispatch")
         self.assertEqual(self.keyboard_group(), target_group)
         self.assertEqual(self.desktop_source_role(), target_group)
         self.harness.type_word("a")
@@ -537,7 +536,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
                         "second native browser correction with retained PRIMARY")
-        self.pump_until(lambda: self.dispatches() == 2, "second dispatch receipt")
+        self.wait_word_dispatches(2, "second dispatch receipt")
 
     def assert_paragraph_clipboard_restored(self, clipboard):
         self.pump_until(lambda: self.external_clipboard_target("UTF8_STRING") == clipboard[2],
@@ -586,8 +585,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[-1] > serial and
                         self.browser_state()[:3] == [replacement, caret, caret],
                         "rich editor transforms only the selected range")
-        self.pump_until(lambda: self.dispatches() == 1,
-                        "rich editor completed selection dispatch")
+        self.wait_word_dispatches(1, "rich editor completed selection dispatch")
         self.assertEqual(self.keyboard_group(), target_group)
         self.assertEqual(self.desktop_source_role(), target_group)
         restored_clipboard = clipboard
@@ -673,7 +671,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
                         "caret at the end of the last word")
         self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
-        self.pump_until(lambda: self.dispatches() == 1, "single replacement at the end")
+        self.wait_word_dispatches(1, "single replacement at the end")
         self.pump_until(lambda: self.browser_state()[-2] > 0, "page moved the caret")
         self.wait_for_fresh_dom(self.browser_state()[-1], "final paragraph contents")
         result = original.removesuffix("after") + "AFTER"
@@ -709,12 +707,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[-1] > serial and
                         self.browser_state()[:3] == ["before привет ", 14, 14],
                         "rich paragraph automatically corrects only the typed word")
-        self.pump_until(lambda: self.dispatches() == 1, "rich paragraph automatic dispatch")
+        self.wait_word_dispatches(1, "rich paragraph automatic dispatch")
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         if undo:
             self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
-            self.pump_until(lambda: self.dispatches() == 2, "Punto inverse after paste")
+            self.wait_word_dispatches(2, "Punto inverse after paste")
             self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
                             "same paragraph restored")
             self.assertEqual(self.keyboard_group(), 0)
@@ -801,7 +799,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     "before привет after\n" + line)
         self.pump_until(lambda: self.browser_state()[:3] == [expected, start + 6, start + 6],
                         "fresh rich descendant selection recovers without daemon restart")
-        self.pump_until(lambda: self.dispatches() == 1, "fresh descendant selection dispatched")
+        self.wait_word_dispatches(1, "fresh descendant selection dispatched")
         self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
@@ -839,14 +837,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
                         "safe selection refusal preserves ordinary word reversal")
-        self.pump_until(lambda: self.dispatches() == 2, "word reversal dispatched")
+        self.wait_word_dispatches(2, "word reversal dispatched")
         self.xdo("key", "ctrl+a")
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 0, 6],
                         "fresh real selection after refusal and word recovery")
         self.send_chord((gtk.KEY_LEFTSHIFT,))
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         "fresh selection remains eligible without restart")
-        self.pump_until(lambda: self.dispatches() == 3, "fresh selection dispatched")
+        self.wait_word_dispatches(3, "fresh selection dispatched")
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] == ["привета", 7, 7],
                         "next ordinary symbol follows the selected target layout")
@@ -862,7 +860,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.send_chord((gtk.KEY_LEFTCTRL,))
         self.pump_until(lambda: self.browser_state()[:3] == ["HellO", 5, 5],
                         "first field case correction")
-        self.pump_until(lambda: self.dispatches() == 1, "first field dispatch")
+        self.wait_word_dispatches(1, "first field dispatch")
         # Move the real browser's focus without telling the daemon to clear its
         # window-scoped history. Both DOM controls belong to the same X11 window.
         if physical_tab:
@@ -878,7 +876,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:7] ==
                         ["HellO", 5, 5, "wORld", 5, 5, "b"],
                         "only second field's current word corrected")
-        self.pump_until(lambda: self.dispatches() == 2, "second field dispatch")
+        self.wait_word_dispatches(2, "second field dispatch")
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:7] ==
                         ["HellO", 5, 5, "wORldf", 6, 6, "b"],
@@ -916,7 +914,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] ==
                         [expected, position, position],
                         "exact application-word case range")
-        self.pump_until(lambda: self.dispatches() == 1, "current word dispatched")
+        self.wait_word_dispatches(1, "current word dispatched")
         self.harness.type_word("f")
         following = expected[:position] + "f" + expected[position:]
         self.pump_until(lambda: self.browser_state()[:3] ==
@@ -963,7 +961,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == [expected, caret, caret],
                         "actual source determines the conversion direction")
-        self.pump_until(lambda: self.dispatches() == 1, "actual-source dispatch")
+        self.wait_word_dispatches(1, "actual-source dispatch")
         self.assertEqual(self.keyboard_group(), target_group)
         self.assertEqual(self.desktop_source_role(), target_group)
         self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
@@ -972,7 +970,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.harness.send_key(gtk.KEY_PAUSE)
             self.pump_until(lambda: self.browser_state()[:3] == [source, caret, caret],
                             "second Pause reverses the whole compound token")
-            self.pump_until(lambda: self.dispatches() == 2, "compound token roundtrip dispatch")
+            self.wait_word_dispatches(2, "compound token roundtrip dispatch")
             self.assertEqual(self.keyboard_group(), desktop_group)
             self.assertEqual(self.desktop_source_role(), desktop_group)
             expected, target_group = source, desktop_group
@@ -1029,7 +1027,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: (state := self.browser_state())[-1] > serial
                         and state[:3] == ["знаешь? ", 8, 8],
                         "fresh DOM proves AUTO translated the ending after Space")
-        self.pump_until(lambda: self.dispatches() == 1, "browser AUTO ending dispatch")
+        self.wait_word_dispatches(1, "browser AUTO ending dispatch")
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         self.assertEqual(self.keyboard_locks(), 16)
@@ -1068,7 +1066,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.pump_until(lambda: (state := self.browser_state())[-1] > serial
                             and state[:3] == [expected, 2, 2],
                             "fresh DOM proves keypad origin survives both layout directions")
-            self.pump_until(lambda: self.dispatches() == count, "browser keypad roundtrip dispatch")
+            self.wait_word_dispatches(count, "browser keypad roundtrip dispatch")
             self.assertEqual(self.keyboard_group(), group)
             self.assertEqual(self.desktop_source_role(), group)
             self.assertEqual(self.keyboard_locks(), 16)
@@ -1082,7 +1080,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: (state := self.browser_state())[-1] > serial
                         and state[:3] == [extended, 3, 3],
                         "fresh browser token retains keypad origin while extending history")
-        self.pump_until(lambda: self.dispatches() == 3, "extended browser provenance dispatch")
+        self.wait_word_dispatches(3, "extended browser provenance dispatch")
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         self.assertEqual(self.keyboard_locks(), 16)
@@ -1128,7 +1126,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.send_chord((gtk.KEY_LEFTSHIFT,))
         self.pump_until(lambda: self.browser_state()[:3] == ["<,", 2, 2],
                         "canonical physical Shift derives from selected text and current Caps Lock")
-        self.pump_until(lambda: self.dispatches() == 1, "Caps selection operation dispatched")
+        self.wait_word_dispatches(1, "Caps selection operation dispatched")
         self.assertEqual(self.keyboard_group(), 0)
         self.assertEqual(self.keyboard_locks(), 2)
         self.harness.type_word("f")
@@ -1162,7 +1160,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.send_chord((gtk.KEY_LEFTSHIFT,))
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         "valid fresh selection recovers without restart")
-        self.pump_until(lambda: self.dispatches() == 1, "valid recovery dispatched")
+        self.wait_word_dispatches(1, "valid recovery dispatched")
         self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
         for key in (gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
@@ -1191,7 +1189,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] ==
                         [replacement, len(replacement), len(replacement)],
                         "long selected source uses guarded Unicode paste")
-        self.pump_until(lambda: self.dispatches() == 1, "large selected operation dispatched")
+        self.wait_word_dispatches(1, "large selected operation dispatched")
         self.pump_until(lambda: self.external_clipboard_target("UTF8_STRING") == clipboard[2],
                         "large selected operation restores clipboard text")
         restored = self.plain_clipboard_snapshot()
@@ -1226,7 +1224,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         "immediate fresh retry without typing or manual layout change")
-        self.pump_until(lambda: self.dispatches() == 1, "fresh retry dispatched once")
+        self.wait_word_dispatches(1, "fresh retry dispatched once")
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         self.harness.type_word("f")
@@ -1267,8 +1265,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.harness.send_key(gtk.KEY_PAUSE)
             self.pump_until(lambda expected=expected: self.browser_state()[:3] ==
                             [expected, 7, 7], "literal tab remains text on each correction")
-            self.pump_until(lambda count=count: self.dispatches() == count,
-                            "fresh repeated literal-tab operation")
+            self.wait_word_dispatches(count, "fresh repeated literal-tab operation")
             self.assertEqual(self.browser_state()[6], "a")
             self.assertEqual(self.browser_state()[9], [0, 0])
             try:
@@ -1565,7 +1562,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.send_chord((gtk.KEY_LEFTALT,))
         self.pump_until(lambda: self.browser_state()[:3] == [expected, 128, 128],
                         "complete long selection case replay")
-        self.pump_until(lambda: self.dispatches() == 1, "selection dispatched")
+        self.wait_word_dispatches(1, "selection dispatched")
         self.assertLess(time.monotonic() - started, 4.0)
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] ==
@@ -1605,7 +1602,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.send_chord((gtk.KEY_LEFTALT,))
         self.pump_until(lambda: self.browser_state()[:3] == ["HellO.", 6, 6],
                         "fresh selection succeeds without restarting Punto")
-        self.pump_until(lambda: self.dispatches() == 1, "fresh recovery dispatched once")
+        self.wait_word_dispatches(1, "fresh recovery dispatched once")
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] == ["HellO.f", 7, 7],
                         "next key follows the recovered caret")
@@ -1656,7 +1653,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                         "source correction and empty next browser field")
         self.pump_until(lambda: self.output_count(gtk.KEY_TAB, 0) == 1,
                         "original browser Tab release")
-        self.pump_until(lambda: self.dispatches() == 1, "automatic Tab dispatch")
+        self.wait_word_dispatches(1, "automatic Tab dispatch")
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[3:7] == ["а", 1, 1, "b"],
                         "next key uses Russian in destination field")
@@ -1668,7 +1665,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:7] ==
                         ["привет", 6, 6, "hello", 5, 5, "b"],
                         "fresh correction cannot reuse source-field history")
-        self.pump_until(lambda: self.dispatches() == 2, "fresh field dispatch")
+        self.wait_word_dispatches(2, "fresh field dispatch")
         serial = self.browser_state()[-1]
         self.wait_for_fresh_dom(serial, "fresh DOM after destination correction")
         self.assertEqual(self.browser_state()[9], [1, 1],
@@ -1723,9 +1720,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     lambda text=text: self.browser_state()[:3] == [text, 6, 6],
                     f"browser correction {dispatch}",
                 )
-                self.pump_until(lambda dispatch=dispatch:
-                                self.dispatches() == dispatch,
-                                f"dispatch receipt {dispatch}")
+                self.wait_word_dispatches(dispatch, f"dispatch receipt {dispatch}")
                 self.assertEqual(self.keyboard_group(), group)
                 desktop_group = (self.real_layout_bridge.role
                                  if self.real_layout_bridge is not None
@@ -1757,7 +1752,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         "fresh manual preparation with cached PRIMARY")
-        self.pump_until(lambda: self.dispatches() == 5, "fifth fresh dispatch")
+        self.wait_word_dispatches(5, "fifth fresh dispatch")
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         self.harness.type_word("a")
@@ -1847,10 +1842,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 [expected, 6, 6],
                 f"soak correction {index + 1}",
             )
-            self.pump_until(
-                lambda index=index: self.dispatches() == index + 1,
-                f"soak dispatch {index + 1}",
-            )
+            self.wait_word_dispatches(index + 1, f"soak dispatch {index + 1}")
             if index in (24, 49, 74):
                 self.stats_fields()
                 self.pump_for(0.02)
@@ -1997,14 +1989,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
                         f"second correction before {marker_name}")
-        self.pump_until(lambda: self.dispatches() == 2,
-                        f"second dispatch before {marker_name}")
+        self.wait_word_dispatches(2, f"second dispatch before {marker_name}")
         self.assertFalse(marker.exists(), f"{marker_name} was not reached")
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         f"third correction after {marker_name}")
-        self.pump_until(lambda: self.dispatches() == 3,
-                        f"third dispatch after {marker_name}")
+        self.wait_word_dispatches(3, f"third dispatch after {marker_name}")
 
     def test_post_dispatch_deadline_before_context_preserves_new_receipt(self):
         self.assert_post_dispatch_deadline_preserves_new_receipt(
@@ -2045,8 +2035,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         markers["punto-e2e-release-after-word-dispatch"].touch(mode=0o600)
         dispatch = 2 if after_retained else 1
         text = "ghbdtn" if after_retained else "привет"
-        self.pump_until(lambda: self.dispatches() == dispatch,
-                        "successful dispatch completes after context change")
+        self.wait_word_dispatches(dispatch, "successful dispatch completes after context change")
         self.pump_until(lambda: self.browser_state()[:3] == [text, 6, 6],
                         "successful replay is visible after context change")
         restore()
@@ -3565,7 +3554,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.send_chord((gtk.KEY_LEFTSHIFT,))
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         "fresh selection succeeds after layout-time collapse")
-        self.pump_until(lambda: self.dispatches() == 1, "fresh selected operation dispatched")
+        self.wait_word_dispatches(1, "fresh selected operation dispatched")
         self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
         for key in (gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
@@ -3592,7 +3581,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.send_chord((gtk.KEY_LEFTSHIFT,))
         self.pump_until(lambda: self.browser_state()[:3] == ["hello suffix", 5, 5],
                         "browser subset correction survives desktop reassertion")
-        self.pump_until(lambda: self.dispatches() == 1, "complete browser subset dispatch")
+        self.wait_word_dispatches(1, "complete browser subset dispatch")
         self.wait_for_fresh_dom(self.browser_state()[-1], "fresh corrected subset receipt")
         self.assertEqual(self.desktop_source_role(), 0)
         self.assertEqual(self.keyboard_group(), 0)
@@ -3637,8 +3626,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[3:7] ==
                         ["привет", 6, 6, "b"],
                         "plain clipboard selection replacement")
-        self.pump_until(lambda: self.dispatches() == 1,
-                        "plain clipboard complete dispatch")
+        self.wait_word_dispatches(1, "plain clipboard complete dispatch")
         self.assertEqual(self.desktop_source_role(), 1)
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD),
@@ -3671,8 +3659,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[3:7] ==
                         ["привет", 6, 6, "b"],
                         "browser selection correction with rich clipboard")
-        self.pump_until(lambda: self.dispatches() == 1,
-                        "rich clipboard selection final layout dispatch")
+        self.wait_word_dispatches(1, "rich clipboard selection final layout dispatch")
         self.assertEqual(self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD),
                          "ghbdtn")
         self.assertEqual(self.rich_clipboard_snapshot(), clipboard_before)
@@ -3688,8 +3675,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[3:7] ==
                         ["привет hello", 12, 12, "b"],
                         "next correction admitted by exact rich replay receipt")
-        self.pump_until(lambda: self.dispatches() == 2,
-                        "second dispatch after rich replay")
+        self.wait_word_dispatches(2, "second dispatch after rich replay")
         self.send_chord((gtk.KEY_LEFTCTRL,), gtk.KEY_Z)
         self.pump_until(lambda: self.browser_state()[3:7] ==
                         ["привет руддщ", 12, 12, "b"],
@@ -3721,8 +3707,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[3:7] ==
                         ["фa suffix", 1, 1, "b"],
                         "rich replay changed only the original duplicate")
-        self.pump_until(lambda: self.dispatches() == 1,
-                        "rich duplicate complete dispatch")
+        self.wait_word_dispatches(1, "rich duplicate complete dispatch")
         self.assertEqual(self.rich_clipboard_snapshot(), clipboard_before)
 
     def prepare_rich_browser_selection(self, source="ghbdtn", source_group=0):
@@ -3841,7 +3826,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_SPACE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет ", 7, 7],
                         "automatic browser correction before explicit learning")
-        self.pump_until(lambda: self.dispatches() == 1, "automatic receipt settled")
+        self.wait_word_dispatches(1, "automatic receipt settled")
         clipboard = self.plain_clipboard_snapshot()
         serial = self.browser_state()[-1]
         self.send_explicit_learning_gesture()
@@ -3871,7 +3856,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_SPACE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет ", 7, 7],
                         "automatic source before browser child change")
-        self.pump_until(lambda: self.dispatches() == 1, "automatic source receipt")
+        self.wait_word_dispatches(1, "automatic source receipt")
         self.harness.send_events([
             (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
             (gtk.EV_KEY, gtk.KEY_LEFTSHIFT, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
@@ -3929,7 +3914,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_SPACE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет ", 7, 7],
                         "old browser automatic correction establishes history")
-        self.pump_until(lambda: self.dispatches() == 1, "old browser dispatch")
+        self.wait_word_dispatches(1, "old browser dispatch")
         self.assertGreater(int(self.stats_fields()[1]["history_words"]), 0)
 
         for physical, source, corrected, group, following in (
@@ -3975,8 +3960,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.pump_until(lambda: self.browser_state()[:3] ==
                             [expected, len(expected), len(expected)],
                             "first replacement automatic correction")
-            self.pump_until(lambda: self.dispatches() == dispatches + 1,
-                            "replacement dispatch completes once")
+            self.wait_word_dispatches(dispatches + 1, "replacement dispatch completes once")
             self.assertIn("present=1", "\n".join(
                 line for line in self.full_diagnostic()[diagnostic_start:].splitlines()
                 if "origin_capture_result" in line))
@@ -4045,8 +4029,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             lambda: self.browser_state()[:3] == ["привет ", 7, 7],
             "first automatic correction before retry budget control",
         )
-        self.pump_until(lambda: self.dispatches() == 1,
-                        "first automatic dispatch completed before retry fault")
+        self.wait_word_dispatches(1, "first automatic dispatch completed before retry fault")
         marker = pathlib.Path("/run/punto-e2e-fail-word-keymap")
         marker.unlink(missing_ok=True)
         self.addCleanup(marker.unlink, missing_ok=True)
@@ -4286,13 +4269,13 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
                         "manual correction after control/config reset")
-        self.pump_until(lambda: self.dispatches() == 2, "fresh range after reset")
+        self.wait_word_dispatches(2, "fresh range after reset")
         if command != b"RELOAD\n":
             self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
                         "another fresh manual correction after reset")
-        self.pump_until(lambda: self.dispatches() == 3, "third fresh range")
+        self.wait_word_dispatches(3, "third fresh range")
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.selection_text(gtk.Gdk.SELECTION_PRIMARY), "ghbdtn")
         self.harness.type_word("f")

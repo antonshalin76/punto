@@ -2572,6 +2572,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const auto finish_layout = [&] {
     return ensure_layout(outcome.target_layout);
   };
+  const auto settle_layout_client = [&] {
+    // Client propagation must not consume the editor verification interval.
+    // renew_budget still caps both phases at the original macro deadline.
+    return renew_budget(kExtendedLayoutClientSettle + kMacroBudget) &&
+           wait(Clock::now() + kExtendedLayoutClientSettle);
+  };
   // A shell expansion or a changed input context can leave a different word
   // at the cursor. Check the visible boundary twice before counted erasure.
   std::optional<AccessibleObservation> terminal_origin;
@@ -2932,9 +2938,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     deadline += fixture_pause;
     hard_deadline += fixture_pause;
 #endif
-    if (!finish_layout() || !renew_budget(kMacroBudget) ||
-        !wait(Clock::now() + kExtendedLayoutClientSettle) ||
-        !context_matches() || !editor_matches()) {
+    if (!finish_layout() || !settle_layout_client() || !context_matches() ||
+        !editor_matches()) {
       return;
     }
     if (erase_count != 0) {
@@ -3155,9 +3160,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           break;
         }
       }
-      if (replayed && (!renew_budget(kMacroBudget) ||
-                       !wait(Clock::now() + kExtendedLayoutClientSettle) ||
-                       !stable_context_matches())) {
+      if (replayed && (!settle_layout_client() || !stable_context_matches())) {
         replayed = false;
       }
       if (!replayed) {

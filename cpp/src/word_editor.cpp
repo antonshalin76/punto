@@ -1277,13 +1277,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return outcome;
   }
   std::optional<std::uint64_t> published_paste_generation;
-  // Publication owns rollback too; this runs after bounded layout cleanup.
+  // Cleanup gates restoration. Only pump() times the grace period from
+  // delivery and subsequent requests; restarting it here delays the next edit.
   ScopeExit paste_lifetime{[&] {
     if (published_paste_generation && pending_ &&
         pending_->generation == *published_paste_generation) {
       pending_->restore_admitted = true;
-      pending_->receipt_quiet_deadline.reset();
-      pending_->receipt_restore_deadline.reset();
     }
   }};
   auto deadline = std::min(Clock::now() + kMacroBudget, hard_deadline);

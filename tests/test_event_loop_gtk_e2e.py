@@ -1769,7 +1769,6 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def assert_no_correction_history_is_bounded(self, limit: int) -> None:
         self.prepare_word_editor()
-        self.wait_analysis_ready()
         analyzed = int(self.stats_fields()[1]["analyzed"])
         word_count = 64
         for index in range(word_count):
@@ -1831,7 +1830,6 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def assert_raw_candidate_queue_is_bounded(self, limit: int) -> None:
         self.prepare_word_editor()
-        self.wait_analysis_ready()
         ready, release = self.arm_keyboard_observation(hold=True)
         source_words = ["ghbdtn"] + ["hello"] * 7 + ["ghbdtn"]
         self.harness.type_word(source_words[0])
@@ -2904,10 +2902,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertFalse(any(name == "Pause" for _, name, _ in self.key_events))
 
     def prepare_word_editor(self) -> None:
-        self.pump_until(
-            lambda: self.stats_fields()[1]["config_pending"] == "0",
-            "initial config commit",
-        )
+        self.wait_analysis_ready()
         subprocess.run(
             ["setxkbmap", "-display", self.x11.display, "-layout", "us,ru"],
             check=True,

@@ -741,11 +741,25 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn", 13, 13],
                         "rich paragraph receives physical wrong-layout word")
         serial = self.browser_state()[-1]
+        diagnostic_offset = len(self.full_diagnostic())
         self.harness.send_key(gtk.KEY_SPACE)
         self.pump_until(lambda: self.browser_state()[-1] > serial and
                         self.browser_state()[:3] == ["before привет ", 14, 14],
                         "rich paragraph automatically corrects only the typed word")
         self.wait_word_dispatches(1, "rich paragraph automatic dispatch")
+        paste_validations = [
+            line for line in self.full_diagnostic()[diagnostic_offset:].splitlines()
+            if line.startswith("[punto-e2e] paste_source_validation ")
+        ]
+        self.assertEqual(
+            paste_validations,
+            [
+                "[punto-e2e] paste_source_validation stage=selection_confirmation",
+                "[punto-e2e] paste_source_validation stage=paste_source_before_publication",
+                "[punto-e2e] paste_source_validation stage=paste_submission",
+            ],
+            "non-erase paste skips duplicate full source validation after receipt arm",
+        )
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         if undo:
@@ -1456,7 +1470,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             markers["punto-e2e-drop-rollback-timestamp"].touch(mode=0o600)
         if boundary == "before-paste-receipt":
             self.set_selection(gtk.Gdk.SELECTION_PRIMARY, "foreign PRIMARY")
-        elif boundary == "after-paste-receipt":
+        elif boundary == "after-paste-receipt" and not foreign_clipboard:
             self.xdo("mousemove", str(pointer[0] + 40), str(pointer[1]))
         release.touch(mode=0o600)
         self.pump_until(lambda: self.word_edit_attempts() > attempts,

@@ -7,9 +7,11 @@
 
 #include <xcb/xcb.h>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <initializer_list>
 #include <memory>
@@ -23,6 +25,16 @@
 #include "punto/x11_session.hpp"
 
 namespace punto {
+
+namespace x11_detail {
+// SendEvent always reads the full wire event, including SelectionNotify padding.
+inline auto selection_notify_bytes(const xcb_selection_notify_event_t &event) {
+  std::array<char, sizeof(xcb_send_event_request_t::event)> bytes{};
+  static_assert(sizeof(event) <= bytes.size());
+  std::memcpy(bytes.data(), &event, sizeof(event));
+  return bytes;
+}
+} // namespace x11_detail
 
 enum class Selection {
   Primary,

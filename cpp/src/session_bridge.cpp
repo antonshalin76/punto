@@ -1646,16 +1646,18 @@ bool SessionBridge::advance_observer(ObserverCall &call, GVariant *reply) {
 void SessionBridge::handle_method(GDBusConnection *connection,
                                   const gchar *method, GVariant *parameters,
                                   GDBusMethodInvocation *invocation) {
-  g_printerr("punto-session-bridge: peer-method %s\n",
-             method == nullptr ? "unknown" : method);
   const auto found = connections_.find(connection);
+  const bool preparation = g_strcmp0(method, "PrepareEditorOrigin") == 0;
+  if (!preparation || found == connections_.end()) {
+    g_printerr("punto-session-bridge: peer-method %s\n",
+               method == nullptr ? "unknown" : method);
+  }
   if (found == connections_.end()) {
     g_dbus_method_invocation_return_dbus_error(
         invocation, "org.punto.Switcher.Error.Unauthorized",
         "unauthorized peer");
     return;
   }
-  const bool preparation = g_strcmp0(method, "PrepareEditorOrigin") == 0;
   const bool origin_only =
       preparation || g_strcmp0(method, "ObserveEditorOrigin") == 0;
   const bool selection = g_strcmp0(method, "ObserveSelection") == 0;

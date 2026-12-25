@@ -432,6 +432,10 @@ void __wrap_xcb_disconnect(xcb_connection_t *connection) {
 }
 xcb_generic_event_t *__real_xcb_poll_for_event(xcb_connection_t *);
 xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *connection) {
+  if (connection == nullptr) {
+    std::fprintf(stderr, "unexpected poll on a closed XCB connection\n");
+    std::abort();
+  }
   if (connection == identity_fault::connection &&
       identity_fault::inject_error) {
     identity_fault::inject_error = false;
@@ -689,6 +693,19 @@ struct ClipboardManagerTestAccess {
     state.owns = true;
     state.publication_sequence = publication;
     return ClipboardManager::event_precedes_publication(state, event);
+  }
+
+  static xcb_atom_t read_property(const ClipboardManager &manager) {
+    return manager.atom_read_property_;
+  }
+
+  static std::optional<xcb_generic_event_t>
+  interrupted_query(ClipboardManager &manager, bool incr) {
+    return manager.wait_for_query_event(
+        manager.window_, XCB_ATOM_PRIMARY, manager.atom_utf8_string_,
+        manager.atom_read_property_,
+        incr ? XCB_PROPERTY_NOTIFY : XCB_SELECTION_NOTIFY,
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{300});
   }
 
   static bool reconnect(ClipboardManager &manager, xcb_connection_t *connection,
@@ -965,7 +982,7 @@ void serve_one_text_request(
                             ? static_cast<xcb_atom_t>(XCB_ATOM_NONE)
                             : property;
       xcb_send_event(owner, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
-                     reinterpret_cast<const char *>(&notify));
+                     punto::x11_detail::selection_notify_bytes(notify).data());
       expect(xcb_flush(owner) > 0, "serve external text request");
       return;
     }
@@ -1036,7 +1053,7 @@ void serve_timestamp_and_text(xcb_connection_t *owner,
     notify.target = request.target;
     notify.property = property;
     xcb_send_event(owner, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
-                   reinterpret_cast<const char *>(&notify));
+                   punto::x11_detail::selection_notify_bytes(notify).data());
     expect(xcb_flush(owner) > 0, "serve timestamp/text request");
     ++served;
   }
@@ -1069,7 +1086,7 @@ void reject_one_timestamp_request(xcb_connection_t *owner) {
     notify.target = request.target;
     notify.property = XCB_ATOM_NONE;
     xcb_send_event(owner, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
-                   reinterpret_cast<const char *>(&notify));
+                   punto::x11_detail::selection_notify_bytes(notify).data());
     expect(xcb_flush(owner) > 0, "reject unsupported TIMESTAMP request");
     return;
   }
@@ -1116,7 +1133,7 @@ void serve_text_and_targets(xcb_connection_t *owner, std::string_view text,
     notify.target = request.target;
     notify.property = property;
     xcb_send_event(owner, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
-                   reinterpret_cast<const char *>(&notify));
+                   punto::x11_detail::selection_notify_bytes(notify).data());
     expect(xcb_flush(owner) > 0, "serve external target contract");
     ++served;
   }
@@ -1589,7 +1606,7 @@ bool reply_to_text_request(xcb_connection_t *owner,
   notify.property = request.property;
   const auto notification = xcb_send_event_checked(
       owner, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
-      reinterpret_cast<const char *>(&notify));
+      punto::x11_detail::selection_notify_bytes(notify).data());
   auto notify_error = xcb_ptr(xcb_request_check(owner, notification));
   if (allow_expired && property_error && notify_error &&
       property_error->error_code == XCB_WINDOW &&
@@ -2438,7 +2455,7 @@ void test_live_oversize_incr_offer_refuses_and_recovers() {
           notify.property = request.property;
           xcb_send_event(producer.value, 0, request.requestor,
                          XCB_EVENT_MASK_NO_EVENT,
-                         reinterpret_cast<const char *>(&notify));
+                         punto::x11_detail::selection_notify_bytes(notify).data());
           (void)xcb_flush(producer.value);
           responded.store(true, std::memory_order_release);
           return;
@@ -5210,20 +5227,55 @@ void test_observational_owner_timeout_preserves_publisher() {
 void test_dead_requestor_preserves_publisher() {
   using namespace std::chrono_literals;
   using Access = punto::ClipboardManagerTestAccess;
+  using Corruption = peer_response_fault::Corruption;
+  enum class Drive { Pump, DirectQuery, IncrQuery };
+  struct Case {
+    const char *label;
+    const char *target;
+    Drive drive;
+    Corruption corruption;
+  };
+  constexpr Case cases[] = {
+      {"UTF8_STRING", "UTF8_STRING", Drive::Pump, Corruption::None},
+      {"TARGETS", "TARGETS", Drive::Pump, Corruption::None},
+      {"TIMESTAMP", "TIMESTAMP", Drive::Pump, Corruption::None},
+      {"UNSUPPORTED", "UNSUPPORTED", Drive::Pump, Corruption::None},
+      {"INCR_HEADER", "INCR_HEADER", Drive::Pump, Corruption::None},
+      {"INCR_CHUNK", "INCR_CHUNK", Drive::Pump, Corruption::None},
+      {"WRONG_RESOURCE", "UTF8_STRING", Drive::Pump, Corruption::Resource},
+      {"WRONG_OPCODE", "UTF8_STRING", Drive::Pump, Corruption::Opcode},
+      {"WRONG_SEQUENCE", "UTF8_STRING", Drive::Pump, Corruption::Sequence},
+      {"WRONG_CODE", "UTF8_STRING", Drive::Pump, Corruption::Code},
+      {"QUERY_GONE_UTF8", "UTF8_STRING", Drive::DirectQuery, Corruption::None},
+      {"QUERY_GONE_INCR_CHUNK", "INCR_CHUNK", Drive::DirectQuery,
+       Corruption::None},
+      {"QUERY_DIRECT_WRONG_RESOURCE", "UTF8_STRING", Drive::DirectQuery,
+       Corruption::Resource},
+      {"QUERY_DIRECT_WRONG_OPCODE", "UTF8_STRING", Drive::DirectQuery,
+       Corruption::Opcode},
+      {"QUERY_DIRECT_WRONG_SEQUENCE", "UTF8_STRING", Drive::DirectQuery,
+       Corruption::Sequence},
+      {"QUERY_DIRECT_WRONG_CODE", "UTF8_STRING", Drive::DirectQuery,
+       Corruption::Code},
+      {"QUERY_DIRECT_INCR_CHUNK_FATAL", "INCR_CHUNK", Drive::DirectQuery,
+       Corruption::Code},
+      {"QUERY_INCR_WRONG_CODE", "UTF8_STRING", Drive::IncrQuery,
+       Corruption::Code},
+      {"QUERY_INCR_CHUNK_FATAL", "INCR_CHUNK", Drive::IncrQuery,
+       Corruption::Code},
+  };
   NestedXServer server = start_nested_xvfb();
-  for (const auto target_name :
-       {"UTF8_STRING", "TARGETS", "TIMESTAMP", "UNSUPPORTED", "INCR_HEADER",
-        "INCR_CHUNK", "WRONG_RESOURCE", "WRONG_OPCODE", "WRONG_SEQUENCE",
-        "WRONG_CODE"}) {
+  for (const auto &test_case : cases) {
     auto manager = raw_manager(server.display.c_str(), 2);
     auto peer = connect_to(server.display.c_str());
     const auto window = create_window(peer.value, peer.screen);
     const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
     const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
     const auto property = intern_atom(peer.value, "PUNTO_DEAD_REQUESTOR");
-    const std::string_view name{target_name};
+    const std::string_view label{test_case.label};
+    const std::string_view name{test_case.target};
     const bool incremental = name.starts_with("INCR_");
-    const bool corrupted = name.starts_with("WRONG_");
+    const bool corrupted = test_case.corruption != Corruption::None;
     const auto target =
         incremental || corrupted ? utf8 : intern_atom(peer.value, name);
     expect(manager->set_text(punto::Selection::Clipboard, "baseline") ==
@@ -5279,42 +5331,119 @@ void test_dead_requestor_preserves_publisher() {
         peer.value, xcb_destroy_window_checked(peer.value, window)));
     expect(!destroy_error,
            "server confirms requestor destruction before response");
+    const auto read_property = Access::read_property(*manager);
+    if (test_case.drive == Drive::DirectQuery) {
+      xcb_selection_notify_event_t sentinel{};
+      sentinel.response_type = XCB_SELECTION_NOTIFY;
+      sentinel.time = XCB_CURRENT_TIME;
+      sentinel.requestor = publisher;
+      sentinel.selection = XCB_ATOM_PRIMARY;
+      sentinel.target = utf8;
+      sentinel.property = read_property;
+      auto sentinel_error = xcb_ptr(xcb_request_check(
+          peer.value, xcb_send_event_checked(
+                          peer.value, 0, publisher, XCB_EVENT_MASK_NO_EVENT,
+                          punto::x11_detail::selection_notify_bytes(sentinel).data())));
+      expect(!sentinel_error,
+             "real queued SelectionNotify sentinel follows dead peer");
+    }
     peer_response_fault::connection = connection;
     peer_response_fault::requestor = window;
     peer_response_fault::actual_bad_windows = 0;
-    using Corruption = peer_response_fault::Corruption;
-    peer_response_fault::corruption =
-        name == "WRONG_RESOURCE"   ? Corruption::Resource
-        : name == "WRONG_OPCODE"   ? Corruption::Opcode
-        : name == "WRONG_SEQUENCE" ? Corruption::Sequence
-        : name == "WRONG_CODE"     ? Corruption::Code
-                                   : Corruption::None;
+    peer_response_fault::corruption = test_case.corruption;
     const auto close_state = Access::close_state(*manager);
     StderrCapture diagnostics;
-    (void)manager->pump_events();
+    std::optional<xcb_generic_event_t> query_result;
+    if (test_case.drive == Drive::Pump) {
+      (void)manager->pump_events();
+    } else {
+      query_result = Access::interrupted_query(
+          *manager, test_case.drive == Drive::IncrQuery);
+    }
     const auto close_record = diagnostics.finish();
     const auto errors = peer_response_fault::actual_bad_windows;
     peer_response_fault::connection = nullptr;
     peer_response_fault::corruption = Corruption::None;
     expect(errors > 0,
            "actual server BadWindow is consumed, not a mocked disappearance");
-    std::cout << "dead-requestor target=" << name << " actual_errors=" << errors
-              << '\n';
     if (corrupted) {
+      expect(test_case.drive == Drive::Pump || !query_result.has_value(),
+             "fatal peer error during nested query returns no answer");
       expect(
-          !manager->is_open(),
+          !manager->is_open() && Access::connection(*manager) == nullptr,
           "unattributed response error cannot preserve publication authority");
+      expect(manager->selection_generation(punto::Selection::Clipboard) !=
+                     generation &&
+                 !manager->owns_generation(punto::Selection::Clipboard,
+                                           generation) &&
+                 manager->paste_receipt_status(*receipt) !=
+                     punto::PasteReceiptStatus::Delivered,
+             "fatal peer error invalidates old publication and receipt "
+             "authority");
       expect_close_diagnostic(close_record, true, close_state,
                               "complete_peer_requests");
-      std::cout << "close-diagnostic target=" << name << ' ' << close_record;
+      {
+        StderrCapture duplicate;
+        manager->close();
+        expect(duplicate.finish().empty(),
+               "already fail-closed manager emits no duplicate diagnostic");
+      }
+      auto reopened = connect_to(server.display.c_str());
+      expect(Access::reconnect(*manager, reopened.value, reopened.screen),
+             "same manager reconnects after peer fatal");
+      expect(!manager->owns_generation(punto::Selection::Clipboard,
+                                       generation) &&
+                 manager->paste_receipt_status(*receipt) !=
+                     punto::PasteReceiptStatus::Delivered,
+             "reconnected manager never resurrects old authority");
+      const auto fresh_source = create_window(peer.value, peer.screen);
+      auto claim_error = xcb_ptr(xcb_request_check(
+          peer.value, xcb_set_selection_owner_checked(
+                          peer.value, fresh_source, XCB_ATOM_PRIMARY,
+                          XCB_CURRENT_TIME)));
+      expect(!claim_error && xcb_flush(peer.value) > 0,
+             "publish fresh PRIMARY source after reconnect");
+      std::thread responder{
+          [&] { serve_one_text_request(peer.value, "reconnected-read"); }};
+      const auto recovered =
+          manager->get_text_with_owner(punto::Selection::Primary);
+      responder.join();
+      expect(recovered && recovered->text == "reconnected-read",
+             "same manager reads fresh PRIMARY payload after reconnect");
+      auto clear_error = xcb_ptr(xcb_request_check(
+          peer.value, xcb_set_selection_owner_checked(
+                          peer.value, XCB_WINDOW_NONE, XCB_ATOM_PRIMARY,
+                          XCB_CURRENT_TIME)));
+      expect(!clear_error, "clear PRIMARY after reconnect verification");
+      const auto reopened_state = Access::close_state(*manager);
       const auto witness_states = witness_close_states(*manager);
       StderrCapture repeated;
+      const auto close_line = std::source_location::current().line() + 1;
       manager->close();
+      const auto close_reopened = repeated.finish();
+      expect_close_diagnostic(close_reopened, false, reopened_state,
+                              "test_dead_requestor_preserves_publisher",
+                              close_line);
+      StderrCapture witness_cleanup;
       manager.reset();
-      const auto cleanup_record = repeated.finish();
+      const auto cleanup_record = witness_cleanup.finish();
       expect_witness_close_diagnostics(cleanup_record, witness_states);
+      std::cout << "dead-requestor target=" << label
+                << " actual_errors=" << errors << " reconnected_read=ok\n";
+      std::cout << "close-diagnostic target=" << label << ' ' << close_record;
       xcb_disconnect(peer.value);
       continue;
+    }
+    if (test_case.drive == Drive::DirectQuery) {
+      expect(query_result.has_value() &&
+                 (query_result->response_type & 0x7fU) == XCB_SELECTION_NOTIFY,
+             "same inner query wait completes after benign dead peer");
+      xcb_selection_notify_event_t matched{};
+      std::memcpy(&matched, &*query_result, sizeof(matched));
+      expect(matched.requestor == publisher &&
+                 matched.selection == XCB_ATOM_PRIMARY &&
+                 matched.target == utf8 && matched.property == read_property,
+             "inner query wait returns the queued matching SelectionNotify");
     }
     expect(close_record.find("[punto] Clipboard close ") == std::string::npos,
            "attributed dead peer produces no publisher-close diagnostic");
@@ -5361,6 +5490,11 @@ void test_dead_requestor_preserves_publisher() {
     (void)manager->pump_events();
     expect(manager->is_open(),
            "no unconsumed checked error closes the recovered publisher");
+    std::cout << "dead-requestor target=" << label
+              << " actual_errors=" << errors
+              << (test_case.drive == Drive::DirectQuery
+                      ? " query_completed=1\n"
+                      : "\n");
     xcb_disconnect(peer.value);
   }
 }
@@ -6035,7 +6169,7 @@ void test_raw_snapshot_never_probes_action_targets() {
         }
         xcb_send_event(peer.value, 0, request.requestor,
                        XCB_EVENT_MASK_NO_EVENT,
-                       reinterpret_cast<const char *>(&notify));
+                       punto::x11_detail::selection_notify_bytes(notify).data());
         expect(xcb_flush(peer.value) > 0, "real action fixture response");
       }
     } catch (...) {

@@ -2682,11 +2682,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                                             bool describe_rejection = false,
                                             bool allow_refresh = true) {
     const auto reject = [&](const char *stage) {
+      const bool context_stage =
+          std::string_view{stage} == "selection_source_context_before" ||
+          std::string_view{stage} == "selection_source_context_after";
       if (describe_rejection) {
         outcome.rejection_stage = stage;
-        if (std::string_view{stage} != "selection_source_context_before" &&
-            std::string_view{stage} != "selection_source_context_after")
+        if (!context_stage)
           report_context_failure(stage);
+      } else if (!context_stage) {
+        std::fprintf(stderr, "[punto] selection admission stage=%s\n", stage);
       }
       return false;
     };
@@ -2784,6 +2788,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     bool source_pinned = false;
     const auto source_matches = [&] {
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+      std::fprintf(stderr, "[punto-e2e] paste_source_validation stage=%.*s\n",
+                   static_cast<int>(outcome.rejection_stage.size()),
+                   outcome.rejection_stage.data());
+#endif
       return confirmed
                  ? selection_source_matches(*confirmed, false, !source_pinned)
                  : context_matches() && editor_matches();
@@ -2857,7 +2866,13 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     punto_e2e_after_paste_receipt_arm();
 #endif
     outcome.rejection_stage = "paste_context_before_dispatch";
-    if (!source_matches() || !owns_pending()) {
+    const bool context_ready =
+        erase_count == 0 && confirmed
+            ? clipboard_time() && context_matches() &&
+                  clipboard_->selection_identity_matches(Selection::Primary,
+                                                         *confirmed, deadline)
+            : source_matches();
+    if (!context_ready || !owns_pending()) {
       cancel_unsent_receipt();
       return;
     }

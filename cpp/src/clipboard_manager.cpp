@@ -985,7 +985,7 @@ bool ClipboardManager::handle_selection_request(
     }
     const auto cookie = xcb_send_event_checked(
         connection_, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
-        reinterpret_cast<const char *>(&notify));
+        x11_detail::selection_notify_bytes(notify).data());
     return complete_peer_requests(request.requestor, {{cookie, XCB_SEND_EVENT}},
                                   response_deadline) ==
            PeerCompletion::Delivered;
@@ -1022,7 +1022,7 @@ bool ClipboardManager::handle_selection_request(
     notify.property = property;
     const auto notify_cookie = xcb_send_event_checked(
         connection_, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
-        reinterpret_cast<const char *>(&notify));
+        x11_detail::selection_notify_bytes(notify).data());
     return complete_peer_requests(
         request.requestor,
         {{cookie, XCB_CHANGE_PROPERTY}, {notify_cookie, XCB_SEND_EVENT}},
@@ -1538,7 +1538,8 @@ std::size_t ClipboardManager::pump_events_until(
   const auto deadline = std::min(
       operation_deadline, std::chrono::steady_clock::now() + kPumpTimeBudget);
   std::size_t processed = 0;
-  while (event_budget_available() && processed < kPumpEventBudget &&
+  while (connection_healthy() && event_budget_available() &&
+         processed < kPumpEventBudget &&
          std::chrono::steady_clock::now() < deadline) {
     auto event = xcb_ptr(xcb_poll_for_event(connection_));
     if (!event) {
@@ -1635,6 +1636,18 @@ bool ClipboardManager::process_event(
     const xcb_generic_event_t &event,
     std::chrono::steady_clock::time_point selection_request_deadline,
     RequestScan requests) {
+  const auto connection_lost = [&] {
+    if (connection_healthy()) {
+      return false;
+    }
+    if (connection_ != nullptr) {
+      fail_closed();
+    }
+    return true;
+  };
+  if (connection_lost()) {
+    return true;
+  }
   const std::uint8_t type =
       static_cast<std::uint8_t>(event.response_type & 0x7fU);
   if (type == 0) {
@@ -1659,6 +1672,7 @@ bool ClipboardManager::process_event(
         if (type == XCB_SELECTION_REQUEST)
           (void)handle_selection_request(*request, event.full_sequence,
                                          selection_request_deadline, false);
+        (void)connection_lost();
         return true;
       }
       const auto selection =
@@ -1687,7 +1701,7 @@ bool ClipboardManager::process_event(
         event.full_sequence,
         std::min(selection_request_deadline,
                  std::chrono::steady_clock::now() + timeout_));
-    return requests == RequestScan::Yield;
+    return connection_lost() || requests == RequestScan::Yield;
   }
   if (type == XCB_DESTROY_NOTIFY) {
     const auto &destroy =
@@ -1717,14 +1731,15 @@ bool ClipboardManager::process_event(
              type == xfixes_event_base_ + XCB_XFIXES_SELECTION_NOTIFY) {
     handle_owner_change(event);
   }
-  return false;
+  return connection_lost();
 }
 
 bool ClipboardManager::drain_queued_events_to_fence(
     std::chrono::steady_clock::time_point deadline, RequestScan requests,
     xcb_generic_event_t **guarded_request) {
   std::size_t processed = 0;
-  while (event_budget_available() && processed < kPumpEventBudget &&
+  while (connection_healthy() && event_budget_available() &&
+         processed < kPumpEventBudget &&
          std::chrono::steady_clock::now() < deadline) {
     // wait_for_reply() has already read through the fence reply. Only consume
     // events XCB queued before that boundary; newer socket traffic belongs to
@@ -1802,7 +1817,8 @@ std::optional<xcb_generic_event_t> ClipboardManager::wait_for_query_event(
   while (connection_healthy() && event_budget_available() &&
          std::chrono::steady_clock::now() < deadline) {
     std::size_t batch = 0;
-    while (event_budget_available() && batch < kPumpEventBudget &&
+    while (connection_healthy() && event_budget_available() &&
+           batch < kPumpEventBudget &&
            std::chrono::steady_clock::now() < deadline) {
       auto event = xcb_ptr(xcb_poll_for_event(connection_));
       if (!event) {
@@ -1824,8 +1840,13 @@ std::optional<xcb_generic_event_t> ClipboardManager::wait_for_query_event(
           return *event;
       }
       if (type == XCB_SELECTION_REQUEST || type == XCB_PROPERTY_NOTIFY) {
-        if (process_event(*event, deadline, RequestScan::FinishQueuedHistory))
+        if (process_event(*event, deadline, RequestScan::FinishQueuedHistory) ||
+            !connection_healthy()) {
+          if (!connection_healthy() && connection_ != nullptr) {
+            fail_closed();
+          }
           return std::nullopt;
+        }
       } else if (type == XCB_SELECTION_CLEAR) {
         handle_selection_clear(
             *reinterpret_cast<const xcb_selection_clear_event_t *>(event.get()),

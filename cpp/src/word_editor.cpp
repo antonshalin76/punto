@@ -2678,18 +2678,19 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     g_free(hash);
     return exact ? std::optional{observed.range} : std::nullopt;
   };
+  enum class SelectionCheck { Poll, Describe, Paste };
   const auto selection_source_matches = [&](SelectionRead &source,
-                                            bool describe_rejection = false,
+                                            SelectionCheck check,
                                             bool allow_refresh = true) {
     const auto reject = [&](const char *stage) {
       const bool context_stage =
           std::string_view{stage} == "selection_source_context_before" ||
           std::string_view{stage} == "selection_source_context_after";
-      if (describe_rejection) {
+      if (check == SelectionCheck::Describe) {
         outcome.rejection_stage = stage;
         if (!context_stage)
           report_context_failure(stage);
-      } else if (!context_stage) {
+      } else if (check == SelectionCheck::Paste && !context_stage) {
         std::fprintf(stderr, "[punto] selection admission stage=%s\n", stage);
       }
       return false;
@@ -2794,7 +2795,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                    outcome.rejection_stage.data());
 #endif
       return confirmed
-                 ? selection_source_matches(*confirmed, false, !source_pinned)
+                 ? selection_source_matches(*confirmed, SelectionCheck::Paste,
+                                            !source_pinned)
                  : context_matches() && editor_matches();
     };
     if (!source_matches()) {
@@ -3087,7 +3089,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         auto observed =
             clipboard_->get_text_with_owner(Selection::Primary, deadline);
         if (observed && !same_selection(expected, *observed) &&
-            selection_source_matches(expected)) {
+            selection_source_matches(expected, SelectionCheck::Poll)) {
           observed = expected;
         }
         const bool authorized = observed && same_selection(expected, *observed);
@@ -3158,7 +3160,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           break;
         }
         if (!replacement_started &&
-            !selection_source_matches(*confirmed, true)) {
+            !selection_source_matches(*confirmed, SelectionCheck::Describe)) {
           replayed = false;
           break;
         }
@@ -3940,7 +3942,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       }
     }
     if (!replacement_started &&
-        !selection_source_matches(prepared_receipt->selection, true)) {
+        !selection_source_matches(prepared_receipt->selection,
+                                  SelectionCheck::Describe)) {
       outcome.rejection_stage = "word_source_before_replay";
       (void)cleanup_and_retain(prepared_receipt, true, hard_deadline);
       replacement_replayed = false;

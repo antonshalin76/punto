@@ -3211,7 +3211,15 @@ void EventLoop::complete_word_edit(const WordEditRequest &request,
     undo_applied_at_ = std::chrono::steady_clock::now();
     undo_input_sequence_ = user_input_sequence_;
     terminal_insert_only_ = outcome.terminal_insert;
-    if (terminal_insert_only_) {
+    const bool valid_gui_position =
+        outcome.replacement_position &&
+        !outcome.replacement_position->object.empty() &&
+        outcome.replacement_position->object != "/" &&
+        outcome.replacement_position->caret >= 0 &&
+        outcome.replacement_position->caret <=
+            std::numeric_limits<std::int32_t>::max();
+    if (terminal_insert_only_ ||
+        (!outcome.terminal_history && !valid_gui_position)) {
       undo_request_.reset();
       undo_exclusion_key_.clear();
       return;

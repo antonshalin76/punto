@@ -219,6 +219,7 @@
       <arg name="range_sha256" type="s" direction="out"/>
       <arg name="token" type="s" direction="out"/>
       <arg name="character_count" type="i" direction="out"/>
+      <arg name="initial_caret" type="i" direction="out"/>
     </method>
     <method name="ObserveWord">
       <arg name="helper_instance" type="s" direction="in"/>

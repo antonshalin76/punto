@@ -4655,7 +4655,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.keyboard_group(), 0)
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), 'startup clipboard baseline')
 
-    def test_auto_waits_for_caret_after_a_preceding_word(self) -> None:
+    def assert_auto_waits_for_caret_after_preceding_word(self, lag_limit: int) -> None:
         import gi
         gi.require_version("Atk", "1.0")
         from gi.repository import Atk
@@ -4669,8 +4669,9 @@ class EventLoopGtkE2E(unittest.TestCase):
                     if widget is None:
                         return -1
                     if (widget.get_text() == "left ghbdtn " and widget.get_position() == 12
-                            and not widget.get_selection_bounds() and widget.lag_reads < 2):
-                        # One complete AT-SPI snapshot reports the position before Space.
+                            and not widget.get_selection_bounds()
+                            and widget.lag_reads < widget.lag_limit):
+                        # Lagged AT-SPI reads report the position before Space.
                         widget.lag_reads += 1
                         return 11
                     return widget.get_position()
@@ -4683,6 +4684,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.remove(self.entry)
         self.entry = type(self)._delayed_caret_entry()
         self.entry.lag_reads = 0
+        self.entry.lag_limit = lag_limit
         self.window.add(self.entry)
         self.window.show_all()
         self.entry.grab_focus()
@@ -4694,9 +4696,15 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.entry.get_text() == "left ghbdtn", "second word")
         self.harness.send_key(KEY_SPACE)
         self.wait_word_dispatches(1, "settled second word correction")
-        self.assertEqual(self.entry.lag_reads, 2)
+        self.assertEqual(self.entry.lag_reads, lag_limit)
         self.assertEqual(self.entry.get_text(), "left привет ")
         self.assertEqual(self.entry.get_position(), 12)
+
+    def test_auto_waits_for_caret_after_a_preceding_word(self) -> None:
+        self.assert_auto_waits_for_caret_after_preceding_word(2)
+
+    def test_auto_waits_for_single_read_caret_after_a_preceding_word(self) -> None:
+        self.assert_auto_waits_for_caret_after_preceding_word(1)
 
     def test_auto_refuses_flat_typing_position_retry_caret_move(self) -> None:
         import gi
@@ -4750,6 +4758,96 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_text(), "before ghbdtn ghbdtn ")
         self.assertEqual(self.entry.get_position(), 21)
         self.assertEqual(self.keyboard_group(), 0)
+        self.harness.type_word("test")
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(lambda: self.entry.get_text().endswith("test "),
+                        "fresh input accepted after the stale request")
+        self.pump_until(
+            lambda: self.stats_fields()[1]["analysis_outstanding"] == "0",
+            "analysis drained after stale refusal",
+        )
+        self.pump_for(0.15)
+        self.assertEqual(self.entry.get_text(), "before ghbdtn ghbdtn test ")
+        self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 0)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertIn("retry_policy=0", self.harness.diagnostic())
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "subsequent fresh valid AUTO succeeds")
+        self.assertEqual(self.entry.get_text(), "before ghbdtn ghbdtn test привет ")
+        self.assertEqual(self.entry.get_position(), 33)
+        self.assertEqual(self.keyboard_group(), 1)
+
+    def assert_refuses_range_or_selection_move_during_read(self, explicit: bool) -> None:
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        if not hasattr(type(self), "_moving_range_entry"):
+            class MovingRangeAccessible(Gtk.EntryAccessible, Atk.Text):
+                __gtype_name__ = "PuntoMovingRangeAccessible"
+
+                def do_get_text(self, start, end):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return ""
+                    text = widget.get_text()
+                    if (text == "ghbdtn ghbdtn" and widget.get_position() == 6 and
+                            widget.armed and not widget.moved):
+                        widget.moved = True
+                        if widget.explicit:
+                            widget.select_region(7, 13)
+                        else:
+                            widget.set_position(-1)
+                    return text[start:end] if end >= 0 else text[start:]
+
+            class MovingRangeEntry(Gtk.Entry):
+                __gtype_name__ = "PuntoMovingRangeEntry"
+
+            MovingRangeEntry.set_accessible_type(MovingRangeAccessible)
+            type(self)._moving_range_entry = MovingRangeEntry
+
+        self.window.remove(self.entry)
+        self.entry = type(self)._moving_range_entry()
+        self.entry.moved = False
+        self.entry.armed = False
+        self.entry.explicit = explicit
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "moving range editor focus")
+        self.prepare_word_editor()
+        self.entry.set_text("ghbdtn ghbdtn")
+        if explicit:
+            self.entry.select_region(0, 6)
+            self.pump_until(
+                lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                "first selection ready",
+            )
+        else:
+            self.entry.set_position(6)
+        self.pump_for(0.04)
+        self.entry.armed = True
+        self.send_chord((KEY_LEFTSHIFT,) if explicit else ())
+        self.pump_until(
+            lambda: int(self.stats_fields()[1]["word_dispatches"]) > 0
+            or "Word edit dispatch status=0" in self.harness.diagnostic(),
+            "range/selection move during read refused",
+        )
+        self.assertTrue(self.entry.moved)
+        self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 0)
+        self.assertEqual(self.entry.get_text(), "ghbdtn ghbdtn")
+        self.assertEqual(self.keyboard_group(), 0)
+        if explicit:
+            self.assertEqual(self.entry.get_selection_bounds(), (7, 13))
+        else:
+            self.assertEqual(self.entry.get_position(), 13)
+
+    def test_manual_refuses_flat_range_move_during_read(self) -> None:
+        self.assert_refuses_range_or_selection_move_during_read(False)
+
+    def test_explicit_selection_refuses_move_during_read(self) -> None:
+        self.assert_refuses_range_or_selection_move_during_read(True)
 
     def test_auto_allows_flat_typing_position_retry_with_unchanged_position(self) -> None:
         import gi

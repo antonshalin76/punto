@@ -1643,8 +1643,24 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const bool track_typing_position =
       kind == ActiveWindowKind::Gui &&
       (request.operation == WordEditOperation::Word || tracked_manual);
+  const auto physical_trailing_space_settled =
+      [&](const AccessibleObservation &observed, std::int32_t from_caret,
+          std::int32_t from_count) {
+        return request.operation == WordEditOperation::Word && expected &&
+               expected->size() > 1 && request.expected.ends_with(' ') &&
+               request.source_keys.size() == expected->size() &&
+               request.source_keys.back().code == KEY_SPACE &&
+               observed.character_count >= 0 && from_count >= 0 &&
+               observed.selection_start == observed.caret &&
+               observed.selection_end == observed.caret &&
+               observed.caret == observed.character_count &&
+               observed.caret - from_caret == 1 &&
+               observed.character_count == from_count;
+      };
+  bool trailing_space_settled = false;
   const auto reject_stale_inverse = [&] {
     outcome.rejection_stage = "inverse_editor_changed";
+    outcome.retry_policy = WordEditRetryPolicy::Never;
     outcome.allow_native_undo_fallback = false;
     return outcome;
   };
@@ -1652,11 +1668,13 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage = "editor_context";
     if ((counted || native_undo) && request.expected_editor_token.empty()) {
       outcome.rejection_stage = "editor_origin_missing";
+      outcome.retry_policy = WordEditRetryPolicy::Never;
       return outcome;
     }
     if ((inverse || native_undo) &&
         !valid_expected_position(request.expected_position)) {
       outcome.rejection_stage = "inverse_position_missing";
+      outcome.retry_policy = WordEditRetryPolicy::Never;
       return outcome;
     }
     editor_pid = application_pid(connection, *initial_focus, deadline);
@@ -1688,14 +1706,27 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
               std::chrono::duration_cast<std::chrono::microseconds>(deadline -
                                                                     now)
                   .count()));
-      if (inverse &&
-          (observed.status == AccessibleStatus::Stale || !lease->valid())) {
-        return reject_stale_inverse();
+      if (observed.status == AccessibleStatus::Stale ||
+          observed.status == AccessibleStatus::Unknown || !lease->valid()) {
+        outcome.retry_policy = WordEditRetryPolicy::Never;
+        if (inverse) {
+          return reject_stale_inverse();
+        }
       }
       return outcome;
     }
     if (!position_matches(observed)) {
       return reject_stale_inverse();
+    }
+    if (track_typing_position && observed.initial_caret != observed.caret) {
+      if (!physical_trailing_space_settled(observed, observed.initial_caret,
+                                           observed.character_count)) {
+        outcome.rejection_stage = current_word ? "current_word_caret_not_ready"
+                                               : "auto_caret_not_ready";
+        outcome.retry_policy = WordEditRetryPolicy::Never;
+        return outcome;
+      }
+      trailing_space_settled = true;
     }
     outcome.editor_token = observed.token;
     initial_editor = std::move(observed);
@@ -3983,13 +4014,19 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const auto caret_delta = ready.caret - initial_editor->caret;
     const auto count_delta =
         ready.character_count - initial_editor->character_count;
+    const bool internal_settle = ready.initial_caret != ready.caret;
+    const bool internal_settle_valid =
+        !internal_settle ||
+        (!trailing_space_settled &&
+         ready.initial_caret >= initial_editor->caret &&
+         physical_trailing_space_settled(ready, ready.initial_caret,
+                                         ready.character_count));
     // A widget may expose the typed final space before its caret crosses it.
     const bool settled_separator =
-        !current_word && typed > 1 && request.expected.ends_with(' ') &&
-        request.source_keys.size() == selection_strokes &&
-        request.source_keys.back().code == KEY_SPACE && caret_delta == 1 &&
-        count_delta == 0 && ready.caret == ready.character_count;
-    if (!same_editor_identity(ready) ||
+        !trailing_space_settled &&
+        physical_trailing_space_settled(ready, initial_editor->caret,
+                                        initial_editor->character_count);
+    if (!same_editor_identity(ready) || !internal_settle_valid ||
         ready.selection_start != ready.selection_end ||
         ready.character_count < 0 || initial_editor->character_count < 0 ||
         (!current_word && ready.caret < typed) || caret_delta < 0 ||
@@ -4057,7 +4094,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           ready.range.sha256 != initial_editor->range.sha256 ||
           ready.range.identity != initial_editor->range.identity ||
           (track_typing_position &&
-           ready.character_count != initial_editor->character_count)) {
+           (ready.character_count != initial_editor->character_count ||
+            ready.initial_caret != ready.caret))) {
         log_selection_refusal("context", 0);
         if (inverse) {
           return reject_stale_inverse();

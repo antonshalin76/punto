@@ -850,10 +850,10 @@ def peer_rebind_and_body_check(socket_path: str, helper_id: str,
         reply = c1.call_sync(
             None, PEER_PATH, PEER_IFACE, "ObserveTypingPosition",
             GLib.Variant("(sutsiis)", args),
-            GLib.VariantType("(ustssottuiiiiissi)"),
+            GLib.VariantType("(ustssottuiiiiissii)"),
             Gio.DBusCallFlags.NONE, 300, None).unpack()
         if (reply[0] != expected or reply[1] != helper_id or
-                reply[14] or reply[15] or reply[16] != -1):
+                reply[14] or reply[15] or reply[16] != -1 or reply[17] != -1):
             raise RuntimeError(f"ObserveTypingPosition mismatch for {args!r}: {reply!r}")
     try:
         c1.call_sync(

@@ -476,7 +476,8 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
   const bool typing_position_read =
       call.scope != AccessibleScope::TypingPosition ||
       (read > 0 &&
-       sd_bus_message_read(message, "i", &value.character_count) > 0);
+       sd_bus_message_read(message, "ii", &value.character_count,
+                           &value.initial_caret) > 0);
   if (read > 0 && identity_read && selection_position_read && word_start_read &&
       typing_position_read && sd_bus_message_at_end(message, 1) > 0 &&
       status <= 4 && helper && registry && provider && object && sha && token &&
@@ -716,6 +717,12 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       (value.range.start >= 0 && value.range.end >= value.range.start &&
        value.range.end - value.range.start <= kAccessibleRangeCharacters &&
        lower_hex(value.range.sha256, 64));
+  const bool typing_position_initial_valid =
+      value.initial_caret == value.caret ||
+      (value.initial_caret == value.caret - 1 &&
+       value.caret == value.character_count && value.caret > 0 &&
+       value.selection_start == value.caret &&
+       value.selection_end == value.caret);
   if (value.provider_pid != provider_pid || value.bus_epoch == 0 ||
       value.focus_generation == 0 ||
       value.observed_us < monotonic_us(started) ||
@@ -753,6 +760,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
         value.caret > value.character_count || value.selection_start < 0 ||
         value.selection_end < value.selection_start ||
         value.selection_end > value.character_count ||
+        !typing_position_initial_valid ||
         (value.range.end >= 0 && value.range.end > value.character_count))) ||
       (!expected_token.empty() && expected_token != value.token) ||
       (expected_range &&

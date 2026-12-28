@@ -59,7 +59,7 @@ struct AccessibleObservation {
   std::uint32_t provider_pid = 0;
   std::string registry_owner, provider, object = "/", token;
   std::int32_t caret = -1, selection_start = -1, selection_end = -1;
-  std::int32_t character_count = -1;
+  std::int32_t character_count = -1, initial_caret = -1;
   std::string selection_object = "/";
   std::int32_t selection_start_offset = -1;
   AccessibleRange range;

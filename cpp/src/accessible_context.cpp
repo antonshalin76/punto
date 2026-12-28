@@ -89,11 +89,11 @@ GVariant *AccessibleObservation::wire(std::string_view helper,
         token.c_str(), static_cast<guchar>(range.at_word_start));
   if (scope == AccessibleScope::TypingPosition)
     return g_variant_new(
-        "(ustssottuiiiiissi)", static_cast<guint>(status), identity.c_str(),
+        "(ustssottuiiiiissii)", static_cast<guint>(status), identity.c_str(),
         bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
         focus_generation, observed_us, provider_pid, caret, selection_start,
         selection_end, range.start, range.end, range.sha256.c_str(),
-        token.c_str(), character_count);
+        token.c_str(), character_count, initial_caret);
   return g_variant_new("(ustssottuiiiiiss)", static_cast<guint>(status),
                        identity.c_str(), bus_epoch, registry_owner.c_str(),
                        provider.c_str(), object.c_str(), focus_generation,
@@ -170,8 +170,38 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   std::vector<NativePart> native_parts;
   std::string word_block;
   Meta block_parent;
+  std::optional<Meta> pinned_meta;
+  std::optional<Meta> settled_typing_meta;
+  std::string pinned_path;
+  std::optional<bool> pinned_native_selection;
+  std::vector<Meta> pinned_native_part_meta;
   gint native_begin = 0, native_end = 0;
   std::size_t native_bytes = 0;
+  bool single_step_typing_settle(const Meta &from, const Meta &to) const {
+    return request.scope == AccessibleScope::TypingPosition &&
+           !request.expected_range && from.selections == 0 &&
+           to.selections == 0 && from.count > 0 && to.count == from.count &&
+           from.caret == from.count - 1 && from.start == from.caret &&
+           from.end == from.caret && to.caret == to.count &&
+           to.start == to.caret && to.end == to.caret;
+  }
+  bool pinned_flat_nonempty_range() const {
+    return request.scope == AccessibleScope::Range && !request.expected_range &&
+           word_block.empty() && pinned_meta &&
+           pinned_path == observation.object &&
+           pinned_meta->selections == 1 && pinned_meta->start >= 0 &&
+           pinned_meta->end > pinned_meta->start &&
+           pinned_meta->end - pinned_meta->start <= kAccessibleRangeCharacters;
+  }
+  bool transient_flat_range_meta(const Meta &candidate) const {
+    return pinned_flat_nonempty_range() && pinned_meta &&
+           candidate.selections == 1 &&
+           candidate.caret == pinned_meta->caret &&
+           candidate.count == pinned_meta->count &&
+           candidate.end == pinned_meta->end && candidate.start >= 0 &&
+           candidate.start < candidate.end &&
+           candidate.end - candidate.start <= kAccessibleRangeCharacters;
+  }
 #if defined(PUNTO_SESSION_BRIDGE_APP_E2E)
   const char *last_rpc = "none";
   unsigned rpc_count = 0;
@@ -964,18 +994,28 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   }
   void read_range(Meta before) {
     ++range_attempts;
-    if (range_attempts > 1 &&
-        ((request.scope == AccessibleScope::Range && !word_block.empty() &&
-          !request.expected_range) ||
-         request.scope == AccessibleScope::TypingPosition) &&
-        (before.caret != observation.caret ||
-         before.start != observation.selection_start ||
-         before.end != observation.selection_end ||
-         (request.scope == AccessibleScope::TypingPosition &&
-          before.count != observation.character_count) ||
-         before.selections != 0)) {
-      finish(AccessibleStatus::Stale);
-      return;
+    const auto &path = word_block.empty() ? observation.object : word_block;
+    const bool pin_scope = request.scope == AccessibleScope::Range ||
+                           request.scope == AccessibleScope::Selection ||
+                           request.scope == AccessibleScope::TypingPosition;
+    if (pin_scope && pinned_meta) {
+      if (pinned_path != path ||
+          (request.scope == AccessibleScope::TypingPosition &&
+           before.selections != 0)) {
+        finish(AccessibleStatus::Stale);
+        return;
+      }
+      const Meta &expected_meta =
+          settled_typing_meta ? *settled_typing_meta : *pinned_meta;
+      if (!(before == expected_meta)) {
+        if (!settled_typing_meta &&
+            single_step_typing_settle(*pinned_meta, before)) {
+          settled_typing_meta = before;
+        } else if (!transient_flat_range_meta(before)) {
+          finish(AccessibleStatus::Stale);
+          return;
+        }
+      }
     }
     const bool word = request.scope == AccessibleScope::Word;
     const bool terminal = request.scope == AccessibleScope::Terminal;
@@ -1023,6 +1063,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       wait_for_document(true);
       return;
     }
+    if (pin_scope && !pinned_meta) {
+      pinned_meta = before;
+      pinned_path = path;
+    }
     observation.range = AccessibleRange{};
     observation.selection_object = "/";
     observation.selection_start_offset = -1;
@@ -1032,6 +1076,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     observation.selection_end = before.end;
     observation.character_count =
         request.scope == AccessibleScope::TypingPosition ? before.count : -1;
+    observation.initial_caret =
+        request.scope == AccessibleScope::TypingPosition && pinned_meta
+            ? pinned_meta->caret
+            : -1;
     if (before.end - before.start > kAccessibleRangeCharacters) {
       if (!word_block.empty() || request.expected_range ||
           request.scope == AccessibleScope::Selection) {
@@ -1042,7 +1090,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       // returned.
       metadata([self, before](Meta after) {
         if (!(before == after)) {
-          self->reobserve_range();
+          self->finish(AccessibleStatus::Stale);
           return;
         }
         self->matches(true);
@@ -1055,7 +1103,6 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                             : inserted_body  ? request.expected_range->start
                             : include_prefix ? before.start - 1
                                              : before.start;
-    const auto &path = word_block.empty() ? observation.object : word_block;
     call(
         state->bus, observation.provider, path.c_str(), kText, "GetText",
         g_variant_new("(ii)", read_start, before.end), "(s)",
@@ -1071,11 +1118,20 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
             self->finish(AccessibleStatus::Unknown);
             return;
           }
-          if (self->request.scope == AccessibleScope::Selection &&
-              std::string_view{text}.find("\xef\xbf\xbc") !=
-                  std::string_view::npos) {
-            self->read_native_selection(before);
-            return;
+          if (self->request.scope == AccessibleScope::Selection) {
+            const bool has_embedded =
+                std::string_view{text}.find("\xef\xbf\xbc") !=
+                std::string_view::npos;
+            if (self->pinned_native_selection &&
+                *self->pinned_native_selection != has_embedded) {
+              self->finish(AccessibleStatus::Stale);
+              return;
+            }
+            self->pinned_native_selection = has_embedded;
+            if (has_embedded) {
+              self->read_native_selection(before);
+              return;
+            }
           }
           const auto *selected = include_prefix ? g_utf8_next_char(text) : text;
           const auto selected_bytes =
@@ -1122,7 +1178,21 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           self->metadata(
               [self, before](Meta after) {
                 if (!(before == after)) {
-                  self->reobserve_range();
+                  if (!self->settled_typing_meta && self->pinned_meta &&
+                      *self->pinned_meta == before &&
+                      self->single_step_typing_settle(before, after)) {
+                    self->settled_typing_meta = after;
+                    self->reobserve_range();
+                  } else if (self->transient_flat_range_meta(after)) {
+                    self->reobserve_range();
+                  } else {
+                    self->finish(AccessibleStatus::Stale);
+                  }
+                  return;
+                }
+                if (self->pinned_flat_nonempty_range() && self->pinned_meta &&
+                    !(after == *self->pinned_meta)) {
+                  self->finish(AccessibleStatus::Stale);
                   return;
                 }
                 if (self->word_block.empty()) {
@@ -1152,12 +1222,22 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     call(state->bus, observation.provider, observation.object.c_str(),
          kDocument, "GetTextSelections", nullptr, "(a((so)i(so)ib))",
          [self, before](GVariant *value) {
-           if (self->native_endpoints)
-             g_variant_unref(self->native_endpoints);
-           self->native_endpoints = g_variant_get_child_value(value, 0);
-           if (g_variant_n_children(self->native_endpoints) != 1) {
-             self->finish(AccessibleStatus::Unavailable);
-             return;
+           auto *endpoints = g_variant_get_child_value(value, 0);
+           if (self->native_endpoints) {
+             const bool same =
+                 g_variant_equal(endpoints, self->native_endpoints);
+             g_variant_unref(endpoints);
+             if (!same) {
+               self->finish(AccessibleStatus::Stale);
+               return;
+             }
+           } else {
+             if (g_variant_n_children(endpoints) != 1) {
+               g_variant_unref(endpoints);
+               self->finish(AccessibleStatus::Unavailable);
+               return;
+             }
+             self->native_endpoints = endpoints;
            }
            const gchar *first_provider = nullptr, *last_provider = nullptr;
            const gchar *first = nullptr, *last = nullptr;
@@ -1178,9 +1258,18 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                self->observation.object.c_str(), kAccessible, "GetChildren",
                nullptr, "(a(so))",
                [self, before, first_path, last_path](GVariant *children) {
-                 if (self->native_children)
-                   g_variant_unref(self->native_children);
-                 self->native_children = g_variant_get_child_value(children, 0);
+                 auto *next_children = g_variant_get_child_value(children, 0);
+                 if (self->native_children) {
+                   const bool same =
+                       g_variant_equal(next_children, self->native_children);
+                   g_variant_unref(next_children);
+                   if (!same) {
+                     self->finish(AccessibleStatus::Stale);
+                     return;
+                   }
+                 } else {
+                   self->native_children = next_children;
+                 }
                  const auto count = g_variant_n_children(self->native_children);
                  if (count == 0 || count > 128) {
                    self->finish(AccessibleStatus::Unavailable);
@@ -1240,6 +1329,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            // A flat entry can have one static text child for its newline.
            // STATIC (116) shares the entry's offsets and owns no paragraph.
            if (role == 116 && !self->word_block.empty()) {
+             if (self->pinned_meta) {
+               self->finish(AccessibleStatus::Stale);
+               return;
+             }
              self->word_block.clear();
              self->state->range_objects.clear();
              self->read_range(before);
@@ -1280,6 +1373,15 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                            self->read_range(meta);
                          return;
                        }
+                       if (index < self->pinned_native_part_meta.size()) {
+                         if (!(meta == self->pinned_native_part_meta[index])) {
+                           self->finish(AccessibleStatus::Stale);
+                           return;
+                         }
+                       } else if (index ==
+                                  self->pinned_native_part_meta.size()) {
+                         self->pinned_native_part_meta.push_back(meta);
+                       }
                        auto &part = self->native_parts[index];
                        part.begin = index == 0 ? self->native_begin : 0;
                        part.end = index + 1 == self->native_parts.size()
@@ -1314,7 +1416,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                              self->metadata(
                                  [self, before, index, meta](Meta after) {
                                    if (!(meta == after)) {
-                                     self->reobserve_range();
+                                     self->finish(AccessibleStatus::Stale);
                                      return;
                                    }
                                    self->read_native_part(before, index + 1);
@@ -1336,7 +1438,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            const bool same = g_variant_equal(endpoints, self->native_endpoints);
            g_variant_unref(endpoints);
            if (!same) {
-             self->reobserve_range();
+             self->finish(AccessibleStatus::Stale);
              return;
            }
            self->call(
@@ -1395,7 +1497,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                  }
                  self->metadata([self, before](Meta after) {
                    if (!(before == after)) {
-                     self->reobserve_range();
+                     self->finish(AccessibleStatus::Stale);
                      return;
                    }
                    self->matches(true);
@@ -1413,8 +1515,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         block_parent.selections == 0 && range_attempts <= 3;
     const bool flat_retry =
         word_block.empty() &&
+        (pinned_flat_nonempty_range() || range_attempts <= 3) &&
         (request.scope != AccessibleScope::TypingPosition ||
-         (!request.expected_range && range_attempts <= 3));
+         !request.expected_range);
     if ((flat_retry || same_block) &&
         request.scope != AccessibleScope::Word &&
         request.scope != AccessibleScope::Terminal &&
@@ -1457,6 +1560,15 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         (request.scope != AccessibleScope::Child &&
          range != state->range_generation) ||
         !state->ready) {
+      finish(AccessibleStatus::Stale);
+      return;
+    }
+    if (pinned_flat_nonempty_range() && pinned_meta &&
+        (observation.caret != pinned_meta->caret ||
+         observation.selection_start != pinned_meta->start ||
+         observation.selection_end != pinned_meta->end ||
+         observation.range.start != pinned_meta->start ||
+         observation.range.end != pinned_meta->end)) {
       finish(AccessibleStatus::Stale);
       return;
     }

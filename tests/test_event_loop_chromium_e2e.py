@@ -608,7 +608,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         return restored
 
     def assert_contenteditable_selection(self, expected, modifiers, target_group,
-                                         initial_group=0, *, selected=True):
+                                         initial_group=0, *, selected=True,
+                                         native_undo=False):
         prefix, source, suffix = self.contenteditable_source
         original = prefix + source + suffix
         self.set_desktop_layout(initial_group)
@@ -648,6 +649,27 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.wait_word_dispatches(1, "rich editor completed selection dispatch")
         self.assertEqual(self.keyboard_group(), target_group)
         self.assertEqual(self.desktop_source_role(), target_group)
+        if native_undo:
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+            self.pump_until(
+                lambda: self.output_count(gtk.KEY_Z, 0) == 1,
+                "physical Ctrl+Z passes through after multiline selection",
+            )
+            self.assertEqual(self.output_count(gtk.KEY_Z, 1), 1)
+            self.pump_until(
+                lambda: self.browser_state()[0] == original,
+                "Chromium native undo restores multiline paragraphs",
+            )
+            self.assertEqual(self.word_edit_attempts(), 1)
+            self.assertEqual(self.dispatches(), 1)
+            self.assert_paragraph_clipboard_restored(clipboard)
+            for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_LEFTSHIFT, gtk.KEY_RIGHTSHIFT,
+                        gtk.KEY_LEFTCTRL, gtk.KEY_RIGHTCTRL,
+                        gtk.KEY_LEFTALT, gtk.KEY_RIGHTALT):
+                self.assertFalse(self.key_is_down(key), f"key {key} remains pressed")
+            self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+            self.assertIsNone(self.harness.process.poll())
+            return
         restored_clipboard = clipboard
         if self.contenteditable_paragraphs and (not selected or "\n" in source):
             restored_clipboard = self.assert_paragraph_clipboard_restored(clipboard)
@@ -700,6 +722,11 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assert_contenteditable_selection(
             "в каких прложениях\nсейчас не работает выделение и хоткеи ",
             (gtk.KEY_LEFTSHIFT,), 1)
+
+    def test_contenteditable_paragraph_selection_layout_multiline_native_undo(self):
+        self.assert_contenteditable_selection(
+            "в каких прложениях\nсейчас не работает выделение и хоткеи ",
+            (gtk.KEY_LEFTSHIFT,), 1, native_undo=True)
 
     def test_contenteditable_paragraph_selection_case_multiline_phrase(self):
         self.assert_contenteditable_selection(

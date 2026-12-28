@@ -3808,28 +3808,71 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                           hard_deadline - kDesktopLayoutCleanupBudget)) {
     return outcome;
   }
+  const auto log_selection_refusal = [&](const char *phase,
+                                         std::size_t stroke) {
+    const auto now = Clock::now();
+    std::fprintf(
+        stderr,
+        "[punto] Selection preparation refused phase=%s stroke=%zu "
+        "context_failure=%u prepared=%d cancelled=%d connection_open=%d "
+        "elapsed_us=%lld remaining_us=%lld\n",
+        phase, stroke, static_cast<unsigned>(stable_context_failure),
+        selection_write_queued, cancelled, connection.is_open(),
+        static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::microseconds>(now - started)
+                .count()),
+        static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline -
+                                                                  now)
+                .count()));
+  };
   const auto selection_strokes =
       current_word ? std::size_t{1} : expected->size();
   bool manual_caret_advanced = false;
   const bool tracked_manual = current_word && !request.expected.empty() &&
                               !request.expected_editor_token.empty();
-  if ((request.operation == WordEditOperation::Word || tracked_manual) &&
+  const bool tracked_readiness =
+      (request.operation == WordEditOperation::Word || tracked_manual) &&
       initial_editor &&
-      initial_editor->selection_start == initial_editor->selection_end) {
+      initial_editor->selection_start == initial_editor->selection_end;
+  if (tracked_readiness) {
     // A renderer can publish an entire burst of typing at once. Before any
     // selection, both caret samples must lie in the same proposed span.
+    outcome.rejection_stage =
+        current_word ? "current_word_caret_not_ready" : "auto_caret_not_ready";
+    const auto settle = started + kSelectionClientSettle;
+    if (Clock::now() < settle && !wait(settle))
+      return outcome;
+  }
+  // Check context and child identity (detecting paragraph_word) before the
+  // settled Range admission so one Range proof authorizes stroke 0 whenever no
+  // later blocking setup runs.
+  outcome.rejection_stage = "selection_prepare";
+  if (!context_matches() || !editor_matches()) {
+    log_selection_refusal("context", 0);
+    return outcome;
+  }
+  const auto same_editor_identity = [&](const AccessibleObservation &ready) {
+    return ready.status == AccessibleStatus::Observed && lease->valid() &&
+           ready.bus_epoch == initial_editor->bus_epoch &&
+           ready.focus_generation == initial_editor->focus_generation &&
+           ready.registry_owner == initial_editor->registry_owner &&
+           ready.provider_pid == initial_editor->provider_pid &&
+           ready.provider == initial_editor->provider &&
+           ready.token == initial_editor->token &&
+           ready.object == initial_editor->object && ready.range.start >= 0;
+  };
+  bool first_stroke_position_authorized = false;
+  if (tracked_readiness) {
     outcome.rejection_stage =
         current_word ? "current_word_caret_not_ready" : "auto_caret_not_ready";
     const auto typed = static_cast<std::int32_t>(
         current_word ? utf8_codepoint_count(request.expected)
                      : selection_strokes);
-    const auto settle = started + kSelectionClientSettle;
-    if (Clock::now() < settle && !wait(settle))
-      return outcome;
     auto ready = desktop_layout_->observe_editor(
-        lease->info(), *editor_pid, deadline, wait_, initial_editor->token);
-    if (ready.status != AccessibleStatus::Observed ||
-        ready.object != initial_editor->object ||
+        lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
+        std::nullopt, AccessibleScope::Range);
+    if (!same_editor_identity(ready) ||
         ready.selection_start != ready.selection_end ||
         (!current_word && ready.caret < typed) ||
         ready.caret < initial_editor->caret ||
@@ -3838,6 +3881,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     manual_caret_advanced =
         current_word && ready.caret != initial_editor->caret;
     initial_editor = std::move(ready);
+    first_stroke_position_authorized = true;
+    outcome.rejection_stage = "selection_prepare";
   }
   // Some editors capitalize a paragraph's first word as Space is inserted.
   // Permit only that single change to a fully tracked layout conversion.
@@ -3858,67 +3903,50 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     capitalized_source =
         invert_case(first) + request.expected.substr(first.size());
   }
-  const auto log_selection_refusal = [&](const char *phase,
-                                         std::size_t stroke) {
-    const auto now = Clock::now();
-    std::fprintf(
-        stderr,
-        "[punto] Selection preparation refused phase=%s stroke=%zu "
-        "context_failure=%u prepared=%d cancelled=%d connection_open=%d "
-        "elapsed_us=%lld remaining_us=%lld\n",
-        phase, stroke, static_cast<unsigned>(stable_context_failure),
-        selection_write_queued, cancelled, connection.is_open(),
-        static_cast<long long>(
-            std::chrono::duration_cast<std::chrono::microseconds>(now - started)
-                .count()),
-        static_cast<long long>(
-            std::chrono::duration_cast<std::chrono::microseconds>(deadline -
-                                                                  now)
-                .count()));
-  };
+  if (paragraph_word && xinput_opcode == 0 && !held_tab_paste &&
+      (!inverse || request.expected_position) &&
+      (current_word ||
+       (!paste_word && request.expected.size() >= 2 &&
+        request.expected.ends_with(' ') && request.replacement.size() >= 2 &&
+        request.replacement.ends_with(' ')))) {
+    outcome.rejection_stage = "xinput";
+    if (!prepare_xinput()) {
+      return outcome;
+    }
+    outcome.rejection_stage = "selection_prepare";
+    first_stroke_position_authorized = false;
+  }
+  if (initial_editor) {
+    if (!first_stroke_position_authorized) {
+      // Authorize the first GUI stroke at the settled position regardless of
+      // when the input extensions were initialized.
+      const auto ready = desktop_layout_->observe_editor(
+          lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
+          std::nullopt, AccessibleScope::Range);
+      if (!same_editor_identity(ready) ||
+          ready.caret != initial_editor->caret ||
+          ready.selection_start != initial_editor->selection_start ||
+          ready.selection_end != initial_editor->selection_end ||
+          ready.range.start != initial_editor->range.start ||
+          ready.range.end != initial_editor->range.end ||
+          ready.range.sha256 != initial_editor->range.sha256 ||
+          ready.range.identity != initial_editor->range.identity) {
+        log_selection_refusal("context", 0);
+        return outcome;
+      }
+    }
+    if (!lease->valid() || !context_matches()) {
+      log_selection_refusal("context", 0);
+      return outcome;
+    }
+  }
   for (std::size_t i = 0; i < selection_strokes; ++i) {
-    if (!context_matches() || !editor_matches()) {
+    if (i > 0 && (!context_matches() || !editor_matches())) {
       log_selection_refusal("context", i);
       if (selection_write_queued) {
         (void)cleanup_prepared_selection(false);
       }
       return outcome;
-    }
-    if (i == 0 && paragraph_word && xinput_opcode == 0 && !held_tab_paste &&
-        (!inverse || request.expected_position) &&
-        (current_word ||
-         (!paste_word && request.expected.size() >= 2 &&
-          request.expected.ends_with(' ') && request.replacement.size() >= 2 &&
-          request.replacement.ends_with(' ')))) {
-      outcome.rejection_stage = "xinput";
-      if (!prepare_xinput()) {
-        return outcome;
-      }
-      outcome.rejection_stage = "selection_prepare";
-      // Focus spans paragraphs. Authorize this stroke against the settled
-      // caret after the last blocking setup, before it can create a selection.
-      const auto ready = desktop_layout_->observe_editor(
-          lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-          std::nullopt, AccessibleScope::Range);
-      if (ready.status != AccessibleStatus::Observed || !lease->valid() ||
-          ready.bus_epoch != initial_editor->bus_epoch ||
-          ready.focus_generation != initial_editor->focus_generation ||
-          ready.registry_owner != initial_editor->registry_owner ||
-          ready.provider_pid != initial_editor->provider_pid ||
-          ready.provider != initial_editor->provider ||
-          ready.token != initial_editor->token ||
-          ready.object != initial_editor->object ||
-          ready.caret != initial_editor->caret ||
-          ready.selection_start != initial_editor->selection_start ||
-          ready.selection_end != initial_editor->selection_end ||
-          ready.range.start < 0 ||
-          ready.range.start != initial_editor->range.start ||
-          ready.range.end != initial_editor->range.end ||
-          ready.range.sha256 != initial_editor->range.sha256 ||
-          !context_matches()) {
-        log_selection_refusal("context", i);
-        return outcome;
-      }
     }
     bool stroke_queued = false;
     const bool accepted =

@@ -112,7 +112,9 @@ class WordEditor {
 public:
   using WaitFunction =
       std::function<bool(std::chrono::steady_clock::time_point)>;
-  explicit WordEditor(X11Session &session, WaitFunction wait = {});
+  using InputIdleFunction = std::function<bool()>;
+  explicit WordEditor(X11Session &session, WaitFunction wait = {},
+                      InputIdleFunction input_idle = {});
   ~WordEditor();
   [[nodiscard]] WordEditOutcome execute(const WordEditRequest &request);
   void pump();
@@ -133,6 +135,7 @@ private:
   struct RevokedWordContext;
   X11Session &session_;
   WaitFunction wait_;
+  InputIdleFunction input_idle_;
   std::unique_ptr<ClipboardManager> clipboard_;
   std::unique_ptr<DesktopLayoutClient> desktop_layout_;
   std::unique_ptr<PendingPaste> pending_;

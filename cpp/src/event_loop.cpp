@@ -830,9 +830,20 @@ int EventLoop::run() {
   auto rebuild_x11_deps = [&]() {
     reset_async_state();
     buffer_.reset_all();
-    word_editor_ =
-        std::make_unique<WordEditor>(*x11_session_, [this](auto deadline) {
-          return wait_and_buffer(deadline);
+    word_editor_ = std::make_unique<WordEditor>(
+        *x11_session_,
+        [this](auto deadline) { return wait_and_buffer(deadline); },
+        [this]() {
+          if (stop_requested_.load(std::memory_order_relaxed) ||
+              macro_input_eof_ ||
+              (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()) ||
+              !pending_events_.empty() || input_frame_size_ != 0 ||
+              !read_frame_events_.empty() || held_keys_.any() || pause_down_ ||
+              modifiers_.any_ctrl() || modifiers_.any_shift() ||
+              modifiers_.any_alt() || modifiers_.any_meta())
+            return false;
+          pollfd input{STDIN_FILENO, POLLIN, 0};
+          return ::poll(&input, 1, 0) == 0;
         });
     sound_manager_ =
         std::make_unique<SoundManager>(*x11_session_, config_->sound);

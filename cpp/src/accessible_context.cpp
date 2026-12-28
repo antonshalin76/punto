@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,7 @@ constexpr char kCollection[] = "org.a11y.atspi.Collection";
 constexpr char kDocument[] = "org.a11y.atspi.Document";
 constexpr char kProperties[] = "org.freedesktop.DBus.Properties";
 constexpr std::size_t kReplyBytes = 8192;
+constexpr guint64 kPreparationSuppressionUs = 1000000;
 guint64 now() { return static_cast<guint64>(g_get_monotonic_time()); }
 std::string digest(const void *data, gsize size) {
   gchar *value = g_compute_checksum_for_data(
@@ -91,11 +93,20 @@ struct AccessibleContext::State : std::enable_shared_from_this<State> {
   guint cache_subscription = 0, owner_subscription = 0;
   guint64 epoch = 0, focus_generation = 1, range_generation = 1;
   bool ready = false;
+  std::unordered_map<std::string, guint> provider_pids;
+  guint prepared_pid = 0;
+  guint64 prepared_epoch = 0, prepared_focus_generation = 0, prepared_until = 0;
   std::weak_ptr<Job> active;
   State(GDBusConnection *value, std::string id, guint user)
       : session(G_DBUS_CONNECTION(g_object_ref(value))), helper(std::move(id)),
         uid(user) {}
   ~State();
+  void clear_prepared() {
+    prepared_pid = 0;
+    prepared_epoch = 0;
+    prepared_focus_generation = 0;
+    prepared_until = 0;
+  }
   void reset();
   void invalidate_editor();
   void drop_bus();
@@ -196,6 +207,14 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     observation.status = status;
     if (status != AccessibleStatus::Observed)
       observation = AccessibleObservation{status};
+    if (request.preparation && status == AccessibleStatus::Observed &&
+        state->ready && epoch == state->epoch &&
+        focus == state->focus_generation) {
+      state->prepared_pid = request.provider_pid;
+      state->prepared_epoch = epoch;
+      state->prepared_focus_generation = focus;
+      state->prepared_until = now() + kPreparationSuppressionUs;
+    }
     if (!state->ready)
       state->drop_bus();
     state->active.reset();
@@ -380,44 +399,74 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
              self->applications.emplace_back(provider, object);
            }
            g_variant_unref(children);
+           if (self->epoch == self->state->epoch && self->state->ready) {
+             std::set<std::string_view> roster;
+             for (const auto &app : self->applications)
+               roster.insert(app.first);
+             std::erase_if(self->state->provider_pids, [&](const auto &entry) {
+               return !roster.contains(entry.first);
+             });
+           }
+           self->find_application();
+         });
+  }
+  void verify_application_user(
+      const std::pair<std::string, std::string> &application) {
+    auto self = shared_from_this();
+    call(state->bus, kDBus, kDBusPath, kDBus, "GetConnectionUnixUser",
+         g_variant_new("(s)", application.first.c_str()), "(u)",
+         [self, application](GVariant *owner) {
+           guint uid = 0;
+           g_variant_get(owner, "(u)", &uid);
+           if (uid != self->state->uid) {
+             self->finish(AccessibleStatus::Unavailable);
+             return;
+           }
+           self->providers.push_back(application);
            self->find_application();
          });
   }
   void find_application() {
     auto self = shared_from_this();
-    if (application_index == applications.size()) {
-      if (providers.empty()) {
-        finish(AccessibleStatus::Unavailable);
+    while (application_index < applications.size()) {
+      if (epoch != state->epoch || !state->ready) {
+        finish(AccessibleStatus::Stale);
         return;
       }
-      provider_interfaces.resize(providers.size());
-      matches(false);
+      const auto application = applications[application_index++];
+      const auto cached = state->provider_pids.find(application.first);
+      if (cached != state->provider_pids.end()) {
+        if (cached->second == request.provider_pid) {
+          verify_application_user(application);
+          return;
+        }
+        continue;
+      }
+      call(state->bus, kDBus, kDBusPath, kDBus, "GetConnectionUnixProcessID",
+           g_variant_new("(s)", application.first.c_str()), "(u)",
+           [self, application](GVariant *value) {
+             guint pid = 0;
+             g_variant_get(value, "(u)", &pid);
+             if (self->epoch != self->state->epoch || !self->state->ready) {
+               self->finish(AccessibleStatus::Stale);
+               return;
+             }
+             if (pid > 0 && g_dbus_is_unique_name(application.first.c_str()))
+               self->state->provider_pids[application.first] = pid;
+             if (pid == self->request.provider_pid) {
+               self->verify_application_user(application);
+               return;
+             }
+             self->find_application();
+           });
       return;
     }
-    const auto application = applications[application_index++];
-    call(state->bus, kDBus, kDBusPath, kDBus, "GetConnectionUnixProcessID",
-         g_variant_new("(s)", application.first.c_str()), "(u)",
-         [self, application](GVariant *value) {
-           guint pid = 0;
-           g_variant_get(value, "(u)", &pid);
-           if (pid == self->request.provider_pid) {
-             self->call(self->state->bus, kDBus, kDBusPath, kDBus,
-                        "GetConnectionUnixUser",
-                        g_variant_new("(s)", application.first.c_str()), "(u)",
-                        [self, application](GVariant *owner) {
-                          guint uid = 0;
-                          g_variant_get(owner, "(u)", &uid);
-                          if (uid != self->state->uid) {
-                            self->finish(AccessibleStatus::Unavailable);
-                            return;
-                          }
-                          self->providers.push_back(application);
-                          self->find_application();
-                        });
-             return;
-           }
-           self->find_application();
-         });
+    if (providers.empty()) {
+      finish(AccessibleStatus::Unavailable);
+      return;
+    }
+    provider_interfaces.resize(providers.size());
+    matches(false);
   }
   bool terminal_search = false;
   void matches(bool final) {
@@ -657,7 +706,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                         self->metadata([self, role](Meta meta) {
                           if (role == 79 && meta.count > 0 &&
                               (self->request.scope == AccessibleScope::Word ||
-                               self->request.scope == AccessibleScope::Range))
+                               self->request.scope == AccessibleScope::Range ||
+                               self->request.scope ==
+                                   AccessibleScope::InsertedBody))
                             self->read_entry(meta);
                           else
                             self->read_range(meta);
@@ -893,6 +944,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     }
     const bool word = request.scope == AccessibleScope::Word;
     const bool terminal = request.scope == AccessibleScope::Terminal;
+    const bool inserted_body = request.scope == AccessibleScope::InsertedBody;
     if (terminal &&
         (!request.expected_range || request.expected_range->start != 0 ||
          request.expected_range->end <= 0 ||
@@ -901,6 +953,22 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
          before.caret <= request.expected_range->end || epoch != state->epoch ||
          focus != state->focus_generation || range != state->range_generation ||
          !state->ready || request.expected_token != editor_token())) {
+      finish(AccessibleStatus::Stale);
+      return;
+    }
+    if (inserted_body &&
+        (!request.expected_range || request.expected_range->start < 0 ||
+         request.expected_range->end <= request.expected_range->start ||
+         request.expected_range->end - request.expected_range->start >
+             kAccessibleWordSelectionCharacters ||
+         request.expected_range->sha256.empty() || before.selections != 0 ||
+         before.start != before.caret || before.end != before.caret ||
+         before.caret != before.count ||
+         before.caret != request.expected_range->end ||
+         epoch != state->epoch || focus != state->focus_generation ||
+         range != state->range_generation || !state->ready ||
+         request.expected_token.empty() ||
+         request.expected_token != editor_token())) {
       finish(AccessibleStatus::Stale);
       return;
     }
@@ -945,19 +1013,21 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     const bool include_prefix = terminal || (word && before.start > 0);
     const gint read_start = terminal
                                 ? before.caret - request.expected_range->end - 1
+                            : inserted_body  ? request.expected_range->start
                             : include_prefix ? before.start - 1
                                              : before.start;
     const auto &path = word_block.empty() ? observation.object : word_block;
     call(
         state->bus, observation.provider, path.c_str(), kText, "GetText",
         g_variant_new("(ii)", read_start, before.end), "(s)",
-        [self, before, word, terminal, include_prefix,
+        [self, before, word, terminal, inserted_body, include_prefix,
          read_start](GVariant *value) {
           const gchar *text = nullptr;
           g_variant_get(value, "(&s)", &text);
           const gsize bytes = std::char_traits<char>::length(text);
           if (bytes > kAccessibleRangeBytes ||
-              ((word || terminal) && !g_utf8_validate(text, -1, nullptr)) ||
+              ((word || terminal || inserted_body) &&
+               !g_utf8_validate(text, -1, nullptr)) ||
               g_utf8_strlen(text, -1) != before.end - read_start) {
             self->finish(AccessibleStatus::Unknown);
             return;
@@ -977,6 +1047,14 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
             // or hashes for mismatched text leave the session helper.
             if (!g_unichar_isspace(g_utf8_get_char(text)) ||
                 hash != self->request.expected_range->sha256) {
+              self->finish(AccessibleStatus::Stale);
+              return;
+            }
+            self->observation.range = *self->request.expected_range;
+          } else if (inserted_body) {
+            // Only confirm the caller's bounded body span; never expose
+            // mismatched digests or adjacent text.
+            if (hash != self->request.expected_range->sha256) {
               self->finish(AccessibleStatus::Stale);
               return;
             }
@@ -1278,8 +1356,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                             block_parent.selections == 0 && range_attempts <= 3;
     if ((word_block.empty() || same_block) &&
         request.scope != AccessibleScope::Word &&
-        request.scope != AccessibleScope::Terminal && epoch == state->epoch &&
-        focus == state->focus_generation && state->ready) {
+        request.scope != AccessibleScope::Terminal &&
+        request.scope != AccessibleScope::InsertedBody &&
+        epoch == state->epoch && focus == state->focus_generation &&
+        state->ready) {
       // Let queued caret/selection signals settle within the original deadline
       // and this Job's authority; never retry an editor mutation.
       range = state->range_generation;
@@ -1351,6 +1431,7 @@ void AccessibleContext::State::reset() {
   invalidate_editor();
 }
 void AccessibleContext::State::invalidate_editor() {
+  clear_prepared();
   ++focus_generation;
   ++range_generation;
   watched_provider.clear();
@@ -1361,6 +1442,8 @@ void AccessibleContext::State::invalidate_editor() {
 }
 void AccessibleContext::State::drop_bus() {
   ready = false;
+  clear_prepared();
+  provider_pids.clear();
   if (!bus)
     return;
   for (guint subscription :
@@ -1399,9 +1482,13 @@ void AccessibleContext::State::event(GDBusConnection *connection,
              ? g_str_equal(name, "org.a11y.Bus")
              : (name == state->registry || g_str_equal(name, kRegistry))))
       state->reset();
-    else if (old_owner[0] && connection == state->bus &&
-             name == state->watched_provider)
-      state->invalidate_editor();
+    else if (old_owner[0] && connection == state->bus) {
+      state->provider_pids.erase(old_owner);
+      if (name != old_owner)
+        state->provider_pids.erase(name);
+      if (name == state->watched_provider)
+        state->invalidate_editor();
+    }
     return;
   }
   if (g_str_equal(member, "StateChanged")) {
@@ -1490,11 +1577,18 @@ AccessibleContext::AccessibleContext(GDBusConnection *session,
 AccessibleContext::~AccessibleContext() { cancel(); }
 void AccessibleContext::cancel() { state_->reset(); }
 void AccessibleContext::cancel_observation() {
+  state_->clear_prepared();
   if (auto job = state_->active.lock())
     job->finish(AccessibleStatus::Stale);
 }
 void AccessibleContext::observe(AccessibleRequest request,
                                 Completion completion) {
+  if (now() >= request.deadline_us) {
+    completion(AccessibleObservation{AccessibleStatus::Expired});
+    return;
+  }
+  if (!request.preparation)
+    state_->clear_prepared();
   if (auto active = state_->active.lock()) {
     if (!active->request.preparation || request.preparation) {
       completion(AccessibleObservation{AccessibleStatus::Unavailable});
@@ -1502,6 +1596,15 @@ void AccessibleContext::observe(AccessibleRequest request,
     }
     // Optional preparation must yield the slot to a real observation.
     active->finish(AccessibleStatus::Stale);
+  }
+  if (request.preparation && state_->ready && state_->bus &&
+      !g_dbus_connection_is_closed(state_->bus) &&
+      state_->prepared_until != 0 && now() < state_->prepared_until &&
+      state_->prepared_pid == request.provider_pid &&
+      state_->prepared_epoch == state_->epoch &&
+      state_->prepared_focus_generation == state_->focus_generation) {
+    completion(AccessibleObservation{AccessibleStatus::Unavailable});
+    return;
   }
   auto job = std::make_shared<State::Job>(state_, std::move(request),
                                           std::move(completion));

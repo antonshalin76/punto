@@ -456,15 +456,25 @@ private:
   decode_text_property(const PropertyBytes &property, xcb_atom_t expected_type,
                        xcb_atom_t incr_atom);
   [[nodiscard]] std::size_t maximum_payload_bytes() const noexcept;
+  enum class PublishPhase {
+    SetPayload,
+    RestoreGeneration,
+    RestoreUncertain,
+    SetText,
+    SetTextIfOwner,
+    RestoreSelection,
+  };
   [[nodiscard]] bool
   publish_selection(Selection sel, std::optional<std::string_view> text,
                     xcb_timestamp_t timestamp,
                     std::chrono::steady_clock::time_point deadline,
+                    PublishPhase phase,
                     const SelectionRead *expected = nullptr);
   [[nodiscard]] bool
   publish_payload(Selection sel, SelectionPayload payload,
                   xcb_timestamp_t timestamp,
                   std::chrono::steady_clock::time_point deadline,
+                  PublishPhase phase,
                   const SelectionRead *expected = nullptr,
                   PayloadPublication *publication = nullptr);
   [[nodiscard]] bool restore_payload(Selection sel, std::uint64_t generation,

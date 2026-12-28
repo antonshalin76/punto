@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -94,6 +95,7 @@ constexpr xcb_keycode_t kLeft = KEY_LEFT + 8;
 constexpr xcb_keycode_t kRight = KEY_RIGHT + 8;
 constexpr xcb_keycode_t kBackspace = KEY_BACKSPACE + 8;
 constexpr xcb_keycode_t kTab = KEY_TAB + 8;
+constexpr xcb_keycode_t kSpace = KEY_SPACE + 8;
 constexpr xcb_keycode_t kControl = KEY_LEFTCTRL + 8;
 constexpr xcb_keycode_t kPaste = KEY_V + 8;
 constexpr xcb_keycode_t kTerminalPaste = KEY_INSERT + 8;
@@ -1013,8 +1015,10 @@ struct WordEditor::RevokedWordContext {
   std::pair<std::string, std::string> editor_child;
 };
 
-WordEditor::WordEditor(X11Session &session, WaitFunction wait)
+WordEditor::WordEditor(X11Session &session, WaitFunction wait,
+                       InputIdleFunction input_idle)
     : session_(session), wait_(std::move(wait)),
+      input_idle_(std::move(input_idle)),
       desktop_layout_(std::make_unique<DesktopLayoutClient>()) {}
 
 WordEditor::~WordEditor() = default;
@@ -2954,9 +2958,155 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     deadline += fixture_pause;
     hard_deadline += fixture_pause;
 #endif
-    if (!finish_layout() || !settle_layout_client() || !context_matches() ||
-        !editor_matches()) {
+    if (!finish_layout() || !settle_layout_client() || !context_matches()) {
       return;
+    }
+    const auto trimmed_space_spec =
+        [&]() -> std::optional<std::pair<std::int32_t, std::string_view>> {
+      if (request.operation != WordEditOperation::Word || !paragraph_word ||
+          erase_count != 0 || terminal || kind != ActiveWindowKind::Gui ||
+          held_tab_paste || paste_word || !initial_editor || !editor_pid ||
+          !outcome.replacement_position)
+        return std::nullopt;
+      if (outcome.replacement.size() < 2 || !outcome.replacement.ends_with(' ') ||
+          outcome.original.size() < 2 || !outcome.original.ends_with(' '))
+        return std::nullopt;
+      const std::string_view body{outcome.replacement.data(),
+                                  outcome.replacement.size() - 1};
+      const std::string_view orig_body{outcome.original.data(),
+                                       outcome.original.size() - 1};
+      if (body.empty() || orig_body.empty() || body == orig_body ||
+          body == outcome.original || body.size() > kAccessibleRangeBytes ||
+          !g_utf8_validate(body.data(), static_cast<gssize>(body.size()),
+                           nullptr) ||
+          !g_utf8_validate(orig_body.data(),
+                           static_cast<gssize>(orig_body.size()), nullptr))
+        return std::nullopt;
+      const char *last_body =
+          g_utf8_find_prev_char(body.data(), body.data() + body.size());
+      const char *last_orig = g_utf8_find_prev_char(
+          orig_body.data(), orig_body.data() + orig_body.size());
+      if (!last_body || g_unichar_isspace(g_utf8_get_char(last_body)) ||
+          !last_orig || g_unichar_isspace(g_utf8_get_char(last_orig)))
+        return std::nullopt;
+      const auto body_chars =
+          g_utf8_strlen(body.data(), static_cast<gssize>(body.size()));
+      const auto orig_chars = utf8_codepoint_count(outcome.original);
+      const auto end =
+          std::max(initial_editor->caret, initial_editor->selection_end);
+      const auto anchor = static_cast<std::int64_t>(end) -
+                          static_cast<std::int64_t>(orig_chars);
+      if (body_chars <= 0 ||
+          body_chars > kAccessibleWordSelectionCharacters || anchor < 0 ||
+          anchor + body_chars + 1 > std::numeric_limits<std::int32_t>::max())
+        return std::nullopt;
+      return std::pair{static_cast<std::int32_t>(anchor), body};
+    };
+    const auto trimmed_spec = trimmed_space_spec();
+    std::optional<AccessibleObservation> post_paste;
+    if (trimmed_spec) {
+      post_paste = desktop_layout_->observe_editor(
+          lease->info(), *editor_pid, std::min(deadline, hard_deadline), wait_,
+          initial_editor->token, std::nullopt, AccessibleScope::Range);
+      if ((post_paste->status != AccessibleStatus::Observed ||
+           !lease->valid()) &&
+          !editor_matches()) {
+        return;
+      }
+    } else if (!editor_matches()) {
+      return;
+    }
+    if (trimmed_spec && post_paste &&
+        post_paste->status == AccessibleStatus::Observed && lease->valid()) {
+      const auto [anchor, body] = *trimmed_spec;
+      const auto body_chars = static_cast<std::int32_t>(
+          g_utf8_strlen(body.data(), static_cast<gssize>(body.size())));
+      const bool same_block =
+          post_paste->object == initial_editor->object &&
+          post_paste->token == initial_editor->token &&
+          post_paste->provider == initial_editor->provider &&
+          post_paste->registry_owner == initial_editor->registry_owner &&
+          post_paste->bus_epoch == initial_editor->bus_epoch &&
+          post_paste->focus_generation == initial_editor->focus_generation &&
+          post_paste->provider_pid == *editor_pid;
+      const bool short_by_one =
+          same_block &&
+          post_paste->selection_start == post_paste->caret &&
+          post_paste->selection_end == post_paste->caret &&
+          post_paste->caret == anchor + body_chars;
+      if (short_by_one) {
+        // Optional trimmed-space repair: any guard failure skips Space only
+        // without downgrading the delivered paste or inverse/receipt lifetime.
+        const auto repair_deadline = std::min(deadline, hard_deadline);
+        const auto trimmed_input_idle = [&] {
+          return !input_idle_ || input_idle_();
+        };
+        const auto trimmed_wait = [&](Deadline until) {
+          return trimmed_input_idle() && wait(until) && trimmed_input_idle();
+        };
+        const bool plain_space_proven =
+            replacement && !replacement->empty() &&
+            replacement->back().text == " " &&
+            replacement->back().key == kSpace &&
+            !replacement->back().shifted &&
+            replacement->back().group == group;
+        bool space_sent = false;
+        AccessibleStatus confirm_status = AccessibleStatus::Unavailable;
+        const char *repair_reason = "preflight";
+        if (plain_space_proven && Clock::now() < repair_deadline &&
+            lease->valid() && trimmed_input_idle() && context_matches(true) &&
+            hotkey_keys() == HotkeyKeysResult::Clear && trimmed_input_idle()) {
+          gchar *hash = g_compute_checksum_for_data(
+              G_CHECKSUM_SHA256,
+              reinterpret_cast<const guchar *>(body.data()), body.size());
+          const AccessibleRange expected_body{anchor, anchor + body_chars,
+                                              hash};
+          g_free(hash);
+          const auto confirmed_body = desktop_layout_->observe_editor(
+              lease->info(), *editor_pid, repair_deadline, trimmed_wait,
+              initial_editor->token, expected_body,
+              AccessibleScope::InsertedBody);
+          confirm_status = confirmed_body.status;
+          const bool body_proven =
+              confirmed_body.status == AccessibleStatus::Observed &&
+              confirmed_body.bus_epoch == initial_editor->bus_epoch &&
+              confirmed_body.focus_generation ==
+                  initial_editor->focus_generation &&
+              confirmed_body.provider_pid == *editor_pid &&
+              confirmed_body.registry_owner == initial_editor->registry_owner &&
+              confirmed_body.provider == initial_editor->provider &&
+              confirmed_body.object == initial_editor->object &&
+              confirmed_body.token == initial_editor->token &&
+              confirmed_body.caret == expected_body.end &&
+              confirmed_body.selection_start == expected_body.end &&
+              confirmed_body.selection_end == expected_body.end &&
+              confirmed_body.range.start == expected_body.start &&
+              confirmed_body.range.end == expected_body.end &&
+              confirmed_body.range.sha256 == expected_body.sha256;
+          if (!body_proven) {
+            repair_reason = "confirm_failed";
+          } else if (Clock::now() < repair_deadline && lease->valid() &&
+                     trimmed_input_idle() && context_matches(true) &&
+                     hotkey_keys() == HotkeyKeysResult::Clear &&
+                     trimmed_input_idle()) {
+            space_sent = tap(connection, kSpace, false, repair_deadline);
+            repair_reason = space_sent ? "sent" : "tap_failed";
+          } else {
+            repair_reason = "submit_guard";
+          }
+        }
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+        std::fprintf(
+            stderr,
+            "[punto-e2e] trimmed_space_repair status=%u sent=%d reason=%s\n",
+            static_cast<unsigned>(confirm_status),
+            static_cast<int>(space_sent), repair_reason);
+#else
+        (void)space_sent;
+        (void)confirm_status;
+        (void)repair_reason;
+#endif
+      }
     }
     if (erase_count != 0) {
       // A counted terminal edit completes only after its temporary payload

@@ -33,6 +33,7 @@ namespace {
 
 constexpr guint kProtocolVersion = 1;
 constexpr guint kOutcomeState = 0;
+constexpr guint kOutcomeStaleState = 11;
 constexpr guint kOutcomeLocked = 15;
 constexpr guint kOutcomeFailed = 17;
 constexpr guint kOutcomeHelperStale = 20;
@@ -41,11 +42,16 @@ constexpr guint kOutcomeHopUnknown = 22;
 constexpr guchar kUnknownRole = 255;
 constexpr guint64 kSwitchHorizonUs = 1'000'000;
 constexpr guint64 kObserverHorizonUs = 100'000;
+constexpr guint64 kRebindHorizonUs = 250'000;
 constexpr std::size_t kMaxConnections = 4;
 constexpr gsize kMaxMessageBytes = 1024;
 
 constexpr char kBusName[] = "org.punto.Switcher.SessionBridge1";
 constexpr char kShellName[] = "org.gnome.Shell";
+constexpr char kShellObjectPath[] = "/org/gnome/Shell";
+constexpr char kShellExtensionsInterface[] = "org.gnome.Shell.Extensions";
+constexpr char kExtensionStateChangedSignal[] = "ExtensionStateChanged";
+constexpr char kExtensionUuid[] = "punto-input-source@antonshalin76";
 constexpr char kExtensionPath[] = "/org/punto/Switcher/InputSource1";
 constexpr char kExtensionInterface[] = "org.punto.Switcher.InputSource1";
 constexpr char kPeerPath[] = "/org/punto/Switcher/SessionBridge1";
@@ -577,9 +583,32 @@ public:
   static void name_owner_changed(GDBusConnection *, const gchar *,
                                  const gchar *, const gchar *, const gchar *,
                                  GVariant *, gpointer);
+  static void extension_state_changed(GDBusConnection *, const gchar *,
+                                      const gchar *, const gchar *,
+                                      const gchar *, GVariant *, gpointer);
   static gboolean stop_signal(gpointer);
 
 private:
+  struct RebindCall {
+    SessionBridge *owner;
+    GCancellable *cancel = g_cancellable_new();
+    guint64 generation;
+    guint64 activity_generation;
+    guint64 deadline;
+    bool done = false;
+    RebindCall(SessionBridge *self, guint64 gen, guint64 activity,
+               guint64 expires)
+        : owner(self), generation(gen), activity_generation(activity),
+          deadline(expires) {
+      ++owner->pending_rebinds_;
+    }
+    ~RebindCall() {
+      if (owner->rebind_call_ == this)
+        owner->rebind_call_ = nullptr;
+      --owner->pending_rebinds_;
+      g_object_unref(cancel);
+    }
+  };
   struct ObserverCall {
     enum class Step {
       CallerUid,
@@ -648,6 +677,9 @@ private:
   bool authority_current(guint64 deadline = 0);
   bool initialize_accessibility();
   bool bind_extension();
+  void invalidate_rebind();
+  void start_rebind();
+  void complete_rebind(const RebindCall &call, GVariant *reply);
   bool create_runtime();
   bool acquire_runtime_lock();
   bool publish_descriptor();
@@ -700,10 +732,15 @@ private:
   std::map<GDBusConnection *, Peer> connections_;
   std::size_t pending_forwards_ = 0;
   ObserverCall *observer_call_ = nullptr;
+  RebindCall *rebind_call_ = nullptr;
+  std::size_t pending_rebinds_ = 0;
+  guint64 rebind_generation_ = 0;
+  guint64 activity_generation_ = 0;
   guint observer_registration_ = 0;
   guint sigterm_source_ = 0;
   guint sigint_source_ = 0;
   guint shell_owner_subscription_ = 0;
+  guint extension_state_subscription_ = 0;
   bool stopping_ = false;
   bool restart_required_ = false;
   bool permanent_failure_ = false;
@@ -770,7 +807,14 @@ bool SessionBridge::pin_shell_owner_and_session() {
       "NameOwnerChanged", "/org/freedesktop/DBus", kShellName,
       G_DBUS_SIGNAL_FLAGS_NONE, &SessionBridge::name_owner_changed, this,
       nullptr);
-  return shell_owner_subscription_ != 0;
+  if (shell_owner_subscription_ == 0)
+    return false;
+  extension_state_subscription_ = g_dbus_connection_signal_subscribe(
+      session_, shell_owner_.c_str(), kShellExtensionsInterface,
+      kExtensionStateChangedSignal, kShellObjectPath, kExtensionUuid,
+      G_DBUS_SIGNAL_FLAGS_NONE, &SessionBridge::extension_state_changed, this,
+      nullptr);
+  return extension_state_subscription_ != 0;
 }
 
 bool SessionBridge::query_shell_identity(std::string &owner, guint &pid,
@@ -1231,9 +1275,129 @@ void SessionBridge::name_owner_changed(GDBusConnection *, const gchar *,
     self->request_stop(true);
 }
 
+void SessionBridge::extension_state_changed(
+    GDBusConnection *, const gchar *sender, const gchar *object_path,
+    const gchar *interface_name, const gchar *signal_name,
+    GVariant *parameters, gpointer data) {
+  auto *self = static_cast<SessionBridge *>(data);
+  if (self->stopping_ || sender == nullptr || self->shell_owner_ != sender ||
+      object_path == nullptr ||
+      std::strcmp(object_path, kShellObjectPath) != 0 ||
+      interface_name == nullptr ||
+      std::strcmp(interface_name, kShellExtensionsInterface) != 0 ||
+      signal_name == nullptr ||
+      std::strcmp(signal_name, kExtensionStateChangedSignal) != 0 ||
+      parameters == nullptr ||
+      !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(sa{sv})")))
+    return;
+  const gchar *uuid = nullptr;
+  GVariant *state_map = nullptr;
+  g_variant_get(parameters, "(&s@a{sv})", &uuid, &state_map);
+  if (state_map == nullptr)
+    return;
+  const bool own_uuid =
+      uuid != nullptr && std::strcmp(uuid, kExtensionUuid) == 0;
+  GVariant *state_value =
+      own_uuid ? g_variant_lookup_value(state_map, "state", nullptr) : nullptr;
+  const bool active =
+      state_value != nullptr &&
+      g_variant_is_of_type(state_value, G_VARIANT_TYPE_DOUBLE) &&
+      g_variant_get_double(state_value) == 1.0;
+  if (state_value != nullptr)
+    g_variant_unref(state_value);
+  g_variant_unref(state_map);
+  if (!own_uuid)
+    return;
+  if (!active) {
+    self->invalidate_rebind();
+    return;
+  }
+  self->start_rebind();
+}
+
+void SessionBridge::invalidate_rebind() {
+  ++rebind_generation_;
+  if (rebind_call_ != nullptr) {
+    rebind_call_->done = true;
+    g_cancellable_cancel(rebind_call_->cancel);
+    rebind_call_ = nullptr;
+  }
+}
+
+void SessionBridge::start_rebind() {
+  invalidate_rebind();
+  if (stopping_ || pending_forwards_ != 0 || observer_call_ != nullptr)
+    return;
+  const guint64 deadline = now_us() + kRebindHorizonUs;
+  const bool current = authority_current(deadline);
+  if (now_us() >= deadline)
+    return;
+  if (!current) {
+    request_stop(true);
+    return;
+  }
+  if (stopping_ || pending_forwards_ != 0 || observer_call_ != nullptr)
+    return;
+  const int timeout = remaining_timeout_ms(deadline);
+  if (timeout <= 0)
+    return;
+  auto *call =
+      new RebindCall(this, rebind_generation_, activity_generation_, deadline);
+  rebind_call_ = call;
+  g_dbus_connection_call(
+      session_, shell_owner_.c_str(), kExtensionPath, kExtensionInterface,
+      "BindHelper",
+      g_variant_new("(sut)", helper_id_.c_str(), kProtocolVersion, deadline),
+      G_VARIANT_TYPE("(us)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, timeout,
+      call->cancel,
+      [](GObject *source, GAsyncResult *result, gpointer data) {
+        std::unique_ptr<RebindCall> call(static_cast<RebindCall *>(data));
+        GError *error = nullptr;
+        GVariant *reply = g_dbus_connection_call_finish(
+            G_DBUS_CONNECTION(source), result, &error);
+        call->owner->complete_rebind(*call, reply);
+        if (reply != nullptr)
+          g_variant_unref(reply);
+        g_clear_error(&error);
+      },
+      call);
+}
+
+void SessionBridge::complete_rebind(const RebindCall &call, GVariant *reply) {
+  if (call.done || stopping_ || call.generation != rebind_generation_ ||
+      call.activity_generation != activity_generation_ ||
+      pending_forwards_ != 0 || observer_call_ != nullptr)
+    return;
+  if (reply == nullptr || now_us() >= call.deadline)
+    return;
+  guint outcome = kOutcomeFailed;
+  const char *extension = nullptr;
+  g_variant_get(reply, "(u&s)", &outcome, &extension);
+  const bool accepted = outcome == kOutcomeState && extension != nullptr &&
+                        is_lower_hex(extension, 32);
+  if (!accepted) {
+    if (outcome == kOutcomeHelperStale)
+      request_stop(true);
+    return;
+  }
+  const bool current = authority_current(call.deadline);
+  if (now_us() >= call.deadline)
+    return;
+  if (!current) {
+    request_stop(true);
+    return;
+  }
+  if (call.done || stopping_ || call.generation != rebind_generation_ ||
+      call.activity_generation != activity_generation_ ||
+      pending_forwards_ != 0 || observer_call_ != nullptr)
+    return;
+  extension_instance_ = extension;
+}
+
 void SessionBridge::request_stop(bool restart_required) {
   restart_required_ = restart_required_ || restart_required;
   stopping_ = true;
+  invalidate_rebind();
   if (observer_call_ != nullptr)
     finish_observer(*observer_call_, kOutcomeLocked);
   if (server_ != nullptr)
@@ -1290,6 +1454,8 @@ void SessionBridge::call_extension(GDBusConnection *connection,
   }
   auto *call = new Forward(this, connection, invocation, state, deadline,
                            extension, digest);
+  ++activity_generation_;
+  invalidate_rebind();
   auto &peer = connections_.at(connection);
   peer.inflight = true;
   peer.forward_cancel = call->cancel;
@@ -1429,6 +1595,8 @@ void SessionBridge::handle_observer(const gchar *sender, const gchar *method,
   auto call =
       std::make_unique<ObserverCall>(this, invocation, sender, deadline);
   observer_call_ = call.get();
+  ++activity_generation_;
+  invalidate_rebind();
   GSource *timer = g_timeout_source_new(100);
   g_source_set_ready_time(timer, static_cast<gint64>(deadline));
   g_source_set_callback(
@@ -1663,14 +1831,16 @@ void SessionBridge::handle_method(GDBusConnection *connection,
   const bool selection = g_strcmp0(method, "ObserveSelection") == 0;
   const bool word = g_strcmp0(method, "ObserveWord") == 0;
   const bool terminal = g_strcmp0(method, "ConfirmTerminalWord") == 0;
-  if (origin_only || selection || word || terminal ||
+  const bool inserted_body = g_strcmp0(method, "ConfirmInsertedBody") == 0;
+  if (origin_only || selection || word || terminal || inserted_body ||
       g_strcmp0(method, "ObserveEditor") == 0) {
     using punto::AccessibleScope;
-    const auto scope = origin_only ? AccessibleScope::Child
-                       : selection ? AccessibleScope::Selection
-                       : word      ? AccessibleScope::Word
-                       : terminal  ? AccessibleScope::Terminal
-                                   : AccessibleScope::Range;
+    const auto scope = origin_only     ? AccessibleScope::Child
+                       : selection     ? AccessibleScope::Selection
+                       : word          ? AccessibleScope::Word
+                       : terminal      ? AccessibleScope::Terminal
+                       : inserted_body ? AccessibleScope::InsertedBody
+                                       : AccessibleScope::Range;
     const gchar *helper = nullptr, *token = nullptr, *sha = "", *identity = "";
     guint pid = 0;
     guint64 deadline = 0;
@@ -1707,9 +1877,13 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     const bool current =
         !stopping_ && helper_id_ == helper && pid > 0 &&
         (token[0] == '\0' || is_lower_hex(token, 64)) &&
-        (!(word || terminal) || token[0] != '\0') &&
+        (!(word || terminal || inserted_body) || token[0] != '\0') &&
         (!terminal || (begin == 0 && end > 0 &&
                        end <= punto::kAccessibleWordSelectionCharacters)) &&
+        (!inserted_body ||
+         (begin >= 0 && end > begin &&
+          end - begin <= punto::kAccessibleWordSelectionCharacters &&
+          is_lower_hex(sha, 64))) &&
         (!selection ||
          (begin >= 0 ? is_lower_hex(identity, 64) : identity[0] == '\0')) &&
         (!preparation || token[0] == '\0') && range_valid &&
@@ -1823,14 +1997,22 @@ void SessionBridge::handle_method(GDBusConnection *connection,
         (expected_role == 0 || expected_role == 1) &&
         (target_role == 0 || target_role == 1);
     const bool deadline_valid = valid_deadline(deadline, now_us());
-    if (!helper_valid || !payload_valid || !deadline_valid || !active) {
+    const bool extension_current =
+        extension != nullptr && extension_instance_ == extension;
+    if (!helper_valid || !payload_valid || !deadline_valid || !active ||
+        !extension_current) {
       const guint outcome = !helper_valid     ? kOutcomeHelperStale
                             : !payload_valid  ? kOutcomeFailed
                             : !deadline_valid ? kOutcomeDeadlineExpired
-                                              : kOutcomeLocked;
+                            : !active         ? kOutcomeLocked
+                                              : kOutcomeStaleState;
       g_dbus_method_invocation_return_value(
           invocation,
-          operation_failure(outcome, extension == nullptr ? "" : extension,
+          operation_failure(outcome,
+                            (!extension_current && helper_valid &&
+                             payload_valid && deadline_valid && active)
+                                ? std::string_view(extension_instance_)
+                                : (extension == nullptr ? "" : extension),
                             digest == nullptr ? "" : digest));
       return;
     }
@@ -1849,14 +2031,22 @@ void SessionBridge::handle_method(GDBusConnection *connection,
         is_lower_hex(lease == nullptr ? "" : lease, 32) && sequence > 0 &&
         is_lower_hex(digest == nullptr ? "" : digest, 64);
     const bool deadline_valid = valid_deadline(deadline, now_us());
-    if (!helper_valid || !payload_valid || !deadline_valid || !active) {
+    const bool extension_current =
+        extension != nullptr && extension_instance_ == extension;
+    if (!helper_valid || !payload_valid || !deadline_valid || !active ||
+        !extension_current) {
       const guint outcome = !helper_valid     ? kOutcomeHelperStale
                             : !payload_valid  ? kOutcomeFailed
                             : !deadline_valid ? kOutcomeDeadlineExpired
-                                              : kOutcomeLocked;
+                            : !active         ? kOutcomeLocked
+                                              : kOutcomeStaleState;
       g_dbus_method_invocation_return_value(
           invocation,
-          operation_failure(outcome, extension == nullptr ? "" : extension,
+          operation_failure(outcome,
+                            (!extension_current && helper_valid &&
+                             payload_valid && deadline_valid && active)
+                                ? std::string_view(extension_instance_)
+                                : (extension == nullptr ? "" : extension),
                             digest == nullptr ? "" : digest));
       return;
     }
@@ -1894,6 +2084,13 @@ void SessionBridge::stop() {
   if (stopping_ && loop_ == nullptr && session_ == nullptr)
     return;
   stopping_ = true;
+  if (session_ != nullptr && !g_dbus_connection_is_closed(session_) &&
+      extension_state_subscription_ != 0) {
+    g_dbus_connection_signal_unsubscribe(session_,
+                                         extension_state_subscription_);
+    extension_state_subscription_ = 0;
+  }
+  invalidate_rebind();
   if (observer_call_ != nullptr) {
     finish_observer(*observer_call_, kOutcomeLocked);
     g_cancellable_cancel(observer_call_->cancel);
@@ -1909,7 +2106,8 @@ void SessionBridge::stop() {
   }
   // GIO cancellation completes asynchronously on this owning main context.
   // Drain the receivers while their callback owner is still alive.
-  while (pending_forwards_ != 0 || observer_call_ != nullptr)
+  while (pending_forwards_ != 0 || observer_call_ != nullptr ||
+         pending_rebinds_ != 0)
     g_main_context_iteration(nullptr, TRUE);
   remove_owned_endpoint();
   if (lock_fd_ >= 0) {
@@ -1929,6 +2127,10 @@ void SessionBridge::stop() {
     if (release_reply != nullptr)
       g_variant_unref(release_reply);
     g_signal_handlers_disconnect_by_data(session_, this);
+    if (extension_state_subscription_ != 0)
+      g_dbus_connection_signal_unsubscribe(session_,
+                                           extension_state_subscription_);
+    extension_state_subscription_ = 0;
     if (shell_owner_subscription_ != 0)
       g_dbus_connection_signal_unsubscribe(session_, shell_owner_subscription_);
     shell_owner_subscription_ = 0;

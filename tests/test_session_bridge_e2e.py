@@ -170,6 +170,9 @@ class FakeExtension:
         self.delay_state_once_ms = 0
         self.delay_state_attempts = 0
         self.bound_helper: str | None = None
+        self.extension_id = EXTENSION_ID
+        self.require_bound_helper = False
+        self.bind_override: tuple[int, str] | None = None
         self.pending_invocations: list[object] = []
         self.state_override = None
         self.state_hold_client = None
@@ -184,11 +187,14 @@ class FakeExtension:
         values = parameters.unpack()
         self.calls.append((method, values))
         if method == "BindHelper":
-            self.bound_helper = values[0]
             if self.bind_state_file is not None:
                 self.bind_state_file.write_text(
                     self.bind_state_value + "\n", encoding="ascii")
-            invocation.return_value(GLib.Variant("(us)", (0, EXTENSION_ID)))
+            if self.bind_override is not None:
+                invocation.return_value(GLib.Variant("(us)", self.bind_override))
+                return
+            self.bound_helper = values[0]
+            invocation.return_value(GLib.Variant("(us)", (0, self.extension_id)))
         elif method == "GetState":
             if self.state_revoke_file is not None:
                 self.state_revoke_file.write_text("inactive\n", encoding="ascii")
@@ -197,9 +203,14 @@ class FakeExtension:
                 self.state_held.set()
                 return
             def reply_state() -> bool:
+                if self.require_bound_helper and values[0] != self.bound_helper:
+                    invocation.return_value(GLib.Variant(
+                        "(ussttty)", (20, self.extension_id, "", 0, 7,
+                                      self.state_generation, 255)))
+                    return GLib.SOURCE_REMOVE
                 invocation.return_value(GLib.Variant(
                     "(ussttty)",
-                    self.state_override or (0, EXTENSION_ID, LEASE_ID,
+                    self.state_override or (0, self.extension_id, LEASE_ID,
                      monotonic_us() + 30_000_000, 7,
                      self.state_generation, self.role)))
                 return GLib.SOURCE_REMOVE
@@ -223,7 +234,7 @@ class FakeExtension:
                 self.state_generation += 1
                 self.operation_key = values[1:6]
                 self.operation_result = (
-                    1, EXTENSION_ID, values[5], 7,
+                    1, self.extension_id, values[5], 7,
                     self.state_generation, self.role)
                 self.pending_invocations.append(invocation)
                 return
@@ -236,7 +247,7 @@ class FakeExtension:
                 self.state_generation += 1
                 self.operation_key = values[1:6]
                 self.operation_result = (
-                    1, EXTENSION_ID, values[5], 7,
+                    1, self.extension_id, values[5], 7,
                     self.state_generation, self.role)
                 self.pending_invocations.append(invocation)
                 self.replace_event.set()
@@ -249,22 +260,22 @@ class FakeExtension:
                 self.state_generation += 1
             self.operation_key = values[1:6]
             self.operation_result = (
-                1, EXTENSION_ID, values[5], 7,
+                1, self.extension_id, values[5], 7,
                 self.state_generation, self.role)
             invocation.return_value(GLib.Variant(
-                "(usstty)", (self.switch_outcome or 1, EXTENSION_ID,
+                "(usstty)", (self.switch_outcome or 1, self.extension_id,
                               result_digest, 7,
                               self.state_generation, self.role)))
         elif method == "GetOperation":
             if (values[0] != self.bound_helper or
                     values[1:6] != self.operation_key):
                 invocation.return_value(GLib.Variant(
-                    "(usstty)", (22, EXTENSION_ID, values[5], 7,
+                    "(usstty)", (22, self.extension_id, values[5], 7,
                                   self.state_generation, self.role)))
                 return
             invocation.return_value(GLib.Variant(
                 "(usstty)", self.operation_result or
-                (1, EXTENSION_ID, values[5], 7, 9, 1)))
+                (1, self.extension_id, values[5], 7, 9, 1)))
         else:
             invocation.return_dbus_error(
                 "org.punto.Test.UnknownMethod", "unknown method")
@@ -428,6 +439,19 @@ def run_desktop_observer_contract(helper: Path) -> int:
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             descriptor = wait_for_descriptor(root / "punto/session-bridge.json", process)
             connection = new_message_bus_connection()
+            # A GNOME unlock can recreate this exact extension under the same shell PID.
+            original = extension.bound_helper
+            extension.bound_helper = None
+            extension.connection.emit_signal(
+                None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+                "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
+                    "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
+            deadline = time.monotonic() + 0.8
+            while extension.bound_helper is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not original or extension.bound_helper != original:
+                raise RuntimeError("unlock did not rebind the existing helper before the first GetState")
+            print("REBOUND before first GetState", flush=True)
             for role in (0, 1):
                 extension.role = role
                 before = len(extension.calls)
@@ -652,6 +676,7 @@ def run_desktop_observer_contract(helper: Path) -> int:
                                    capture_output=True, text=True, timeout=1)
             if probe.returncode != 75:
                 raise RuntimeError("desktop readiness probe accepted absent helper")
+            check_extension_lifecycle_rebind(helper, extension, env, root, session_state)
     except BaseException:
         diagnostic = {"helper_pid": process.pid if process is not None else None,
                       "process_poll": process.poll() if process is not None else None,
@@ -684,6 +709,258 @@ def run_desktop_observer_contract(helper: Path) -> int:
         thread.join(timeout=2)
     print("test_desktop_observer_isolated_gdbus: OK")
     return 0
+
+
+def peer_rebind_and_body_check(socket_path: str, helper_id: str,
+                               old_ext: str, new_ext: str) -> int:
+    connection = peer_connection(socket_path)
+    state = connection.call_sync(
+        None, PEER_PATH, PEER_IFACE, "GetState",
+        GLib.Variant("(st)", (CLIENT_ID, monotonic_us() + 500_000)),
+        GLib.VariantType("(usssttty)"), Gio.DBusCallFlags.NONE, 1000, None
+    ).unpack()
+    if state[0] != 0 or state[1] != helper_id or state[2] != new_ext:
+        raise RuntimeError(f"first private GetState after rebind failed: {state!r}")
+    stale_switch = connection.call_sync(
+        None, PEER_PATH, PEER_IFACE, "Switch",
+        GLib.Variant("(sssststttyy)",
+                     (helper_id, old_ext, CLIENT_ID, state[3], 1,
+                      DIGEST, monotonic_us() + 500_000, state[5], state[6],
+                      state[7], 1)),
+        GLib.VariantType("(usstty)"), Gio.DBusCallFlags.NONE, 1000, None
+    ).unpack()
+    if stale_switch[0] != 11 or stale_switch[1] != new_ext:
+        raise RuntimeError(f"old-extension Switch crossed rebind: {stale_switch!r}")
+    stale_op = connection.call_sync(
+        None, PEER_PATH, PEER_IFACE, "GetOperation",
+        GLib.Variant("(sssstst)",
+                     (helper_id, old_ext, CLIENT_ID, state[3], 1,
+                      DIGEST, monotonic_us() + 500_000)),
+        GLib.VariantType("(usstty)"), Gio.DBusCallFlags.NONE, 1000, None
+    ).unpack()
+    if stale_op[0] != 11 or stale_op[1] != new_ext:
+        raise RuntimeError(f"old-extension GetOperation crossed rebind: {stale_op!r}")
+
+    token = "ab" * 32
+    sha = "cd" * 32
+    for args, expected in (
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, 0, 4, sha), 1),
+            ((helper_id, os.getpid(), monotonic_us() - 1, token, 0, 4, sha), 3),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, "", 0, 4, sha), 2),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, -1, -1, ""), 2),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, 4, 4, sha), 2),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, 0, 130, sha), 2),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, 0, 4, "bad"), 2)):
+        reply = connection.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ConfirmInsertedBody",
+            GLib.Variant("(sutsiis)", args),
+            GLib.VariantType("(ustssottuiiiiiss)"),
+            Gio.DBusCallFlags.NONE, 300, None).unpack()
+        if reply[0] != expected or reply[1] != helper_id or reply[14] or reply[15]:
+            raise RuntimeError(f"ConfirmInsertedBody mismatch for {args!r}: {reply!r}")
+    try:
+        connection.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ConfirmInsertedBody",
+            GLib.Variant("(suts)", (helper_id, os.getpid(), monotonic_us() + 300_000, token)),
+            None, Gio.DBusCallFlags.NONE, 300, None)
+        raise RuntimeError("ConfirmInsertedBody accepted wrong wire signature")
+    except GLib.Error:
+        pass
+    connection.close_sync(None)
+    return 0
+
+
+def check_extension_lifecycle_rebind(helper: Path, extension: FakeExtension,
+                                     env: dict[str, str], root: Path,
+                                     session_state: Path) -> None:
+    new_ext = "22" * 16
+    third_ext = "66" * 16
+    fourth_ext = "77" * 16
+    connection = new_message_bus_connection()
+    foreign_connection = new_message_bus_connection()
+    process = None
+    try:
+        session_state.write_text("user-manager\n", encoding="ascii")
+        extension.extension_id = EXTENSION_ID
+        extension.require_bound_helper = True
+        extension.bind_override = None
+        extension.bind_state_file = None
+        extension.state_hold_client = None
+        process = subprocess.Popen(
+            [str(helper)], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        descriptor = wait_for_descriptor(root / "punto/session-bridge.json", process)
+        original = descriptor["helper_instance"]
+        if extension.bound_helper != original:
+            raise RuntimeError("lifecycle test helper did not bind at startup")
+
+        before = len(extension.calls)
+        foreign_connection.emit_signal(
+            None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+            "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
+                "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
+        for path, iface, uuid, state_dict in (
+                ("/org/gnome/Shell", "org.gnome.Shell.Extensions",
+                 "other-extension@example.org", {"state": GLib.Variant("d", 1.0)}),
+                ("/org/gnome/Shell/Other", "org.gnome.Shell.Extensions",
+                 "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)}),
+                ("/org/gnome/Shell", "org.gnome.Shell.Other",
+                 "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)}),
+                ("/org/gnome/Shell", "org.gnome.Shell.Extensions",
+                 "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 2.0)}),
+                ("/org/gnome/Shell", "org.gnome.Shell.Extensions",
+                 "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 6.0)}),
+                ("/org/gnome/Shell", "org.gnome.Shell.Extensions",
+                 "punto-input-source@antonshalin76", {"state": GLib.Variant("i", 1)}),
+                ("/org/gnome/Shell", "org.gnome.Shell.Extensions",
+                 "punto-input-source@antonshalin76", {})):
+            extension.connection.emit_signal(
+                None, path, iface, "ExtensionStateChanged",
+                GLib.Variant("(sa{sv})", (uuid, state_dict)))
+        foreign_connection.flush_sync(None)
+        extension.connection.flush_sync(None)
+        time.sleep(0.05)
+        steady = observer_read(connection)
+        if (steady != (0, original, EXTENSION_ID, 7, 8, 0) or
+                any(m == "BindHelper" for m, _ in extension.calls[before:]) or
+                process.poll() is not None):
+            raise RuntimeError(f"inapplicable signals triggered rebind: {steady!r} {extension.calls[before:]!r}")
+
+        before = len(extension.calls)
+        extension.extension_id = new_ext
+        extension.bound_helper = None
+        extension.connection.emit_signal(
+            None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+            "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
+                "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
+        deadline = time.monotonic() + 0.8
+        while extension.bound_helper is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if extension.bound_helper != original:
+            raise RuntimeError("activation with new EXTENSION_ID did not rebind existing helper")
+        time.sleep(0.02)
+        if [m for m, _ in extension.calls[before:]] != ["BindHelper"]:
+            raise RuntimeError(f"activation did not emit one BindHelper: {extension.calls[before:]!r}")
+        fresh = observer_read(connection)
+        if fresh != (0, original, new_ext, 7, 8, 0) or process.poll() is not None:
+            raise RuntimeError(f"first observer GetState after new EXTENSION_ID failed: {fresh!r}")
+
+        before = len(extension.calls)
+        peer_check = subprocess.run(
+            ["sudo", "-n", "/usr/bin/python3", str(Path(__file__).resolve()),
+             "--peer-rebind-check", str(descriptor["socket_path"]),
+             str(original), EXTENSION_ID, new_ext],
+            check=False, capture_output=True, text=True, timeout=3)
+        if peer_check.returncode != 0:
+            raise RuntimeError(f"private rebind/body check failed: {peer_check.stdout!r} {peer_check.stderr!r}")
+        if [m for m, _ in extension.calls[before:]] != ["GetState"]:
+            raise RuntimeError(f"old-extension operation crossed rebind: {extension.calls[before:]!r}")
+
+        before = len(extension.calls)
+        extension.bind_override = (0, "not-a-valid-extension-id")
+        extension.connection.emit_signal(
+            None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+            "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
+                "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
+        deadline = time.monotonic() + 0.5
+        while len(extension.calls) == before and time.monotonic() < deadline:
+            time.sleep(0.01)
+        extension.bind_override = None
+        time.sleep(0.02)
+        still_valid = observer_read(connection)
+        if still_valid != (0, original, new_ext, 7, 8, 0) or process.poll() is not None:
+            raise RuntimeError(f"malformed BindHelper reply corrupted binding: {still_valid!r}")
+
+        before = len(extension.calls)
+        session_state.write_text("inactive\n", encoding="ascii")
+        extension.connection.emit_signal(
+            None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+            "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
+                "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
+        process.wait(timeout=2)
+        if process.returncode != 1 or len(extension.calls) != before:
+            raise RuntimeError(
+                f"pre-bind authority drift bound or retained helper: "
+                f"rc={process.returncode} calls={extension.calls[before:]!r}")
+        process = None
+
+        session_state.write_text("user-manager\n", encoding="ascii")
+        extension.extension_id = EXTENSION_ID
+        extension.bound_helper = None
+        process = subprocess.Popen(
+            [str(helper)], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        descriptor = wait_for_descriptor(root / "punto/session-bridge.json", process)
+        extension.extension_id = third_ext
+        extension.bound_helper = None
+        extension.bind_state_file = session_state
+        extension.bind_state_value = "inactive"
+        extension.connection.emit_signal(
+            None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+            "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
+                "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
+        process.wait(timeout=2)
+        extension.bind_state_file = None
+        if process.returncode != 1:
+            raise RuntimeError(f"post-bind authority drift accepted rebind: rc={process.returncode}")
+        process = None
+
+        session_state.write_text("user-manager\n", encoding="ascii")
+        extension.extension_id = EXTENSION_ID
+        extension.bound_helper = None
+        process = subprocess.Popen(
+            [str(helper)], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        descriptor = wait_for_descriptor(root / "punto/session-bridge.json", process)
+        initial = observer_read(connection)
+        if initial[0] != 0 or initial[2] != EXTENSION_ID:
+            raise RuntimeError(f"outstanding-work setup failed: {initial!r}")
+        extension.state_hold_client = extension.calls[-1][1][1]
+        extension.state_held.clear()
+        held_out = []
+
+        def run_held():
+            try:
+                held_out.append(observer_read(connection))
+            except GLib.Error:
+                held_out.append("DBusError")
+
+        held_thread = threading.Thread(target=run_held)
+        held_thread.start()
+        if not extension.state_held.wait(0.2):
+            raise RuntimeError("outstanding-work barrier was not reached")
+        before = len(extension.calls)
+        extension.extension_id = fourth_ext
+        extension.bound_helper = None
+        extension.connection.emit_signal(
+            None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
+            "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
+                "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
+        extension.connection.flush_sync(None)
+        time.sleep(0.03)
+        if any(m == "BindHelper" for m, _ in extension.calls[before:]):
+            raise RuntimeError("activation rebound while upstream work was outstanding")
+        held_invocation = extension.pending_invocations.pop()
+        held_invocation.return_value(GLib.Variant(
+            "(ussttty)", (20, fourth_ext, "", 0, 7, extension.state_generation, 255)))
+        held_thread.join(timeout=1)
+        process.wait(timeout=2)
+        if (held_thread.is_alive() or process.returncode != 1 or
+                (held_out and held_out[0] != "DBusError" and held_out[0][0] == 0)):
+            raise RuntimeError(f"outstanding work did not keep restart semantics: {held_out!r} rc={process.returncode}")
+        process = None
+        print("LIFECYCLE_REBIND_AND_INSERTED_BODY_WIRE: OK", flush=True)
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            process.communicate(timeout=2)
+        extension.extension_id = EXTENSION_ID
+        extension.require_bound_helper = False
+        extension.bind_override = None
+        extension.bind_state_file = None
+        extension.state_hold_client = None
+        foreign_connection.close_sync(None)
+        connection.close_sync(None)
 
 
 def probe_peer(socket_path: str, helper_id: str) -> int:
@@ -1828,6 +2105,9 @@ if __name__ == "__main__":
         raise SystemExit(probe_peer(sys.argv[2], sys.argv[3]))
     if len(sys.argv) == 4 and sys.argv[1] == "--peer-state-outcome":
         raise SystemExit(peer_state_outcome(sys.argv[2], int(sys.argv[3])))
+    if len(sys.argv) == 6 and sys.argv[1] == "--peer-rebind-check":
+        raise SystemExit(peer_rebind_and_body_check(
+            sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
     if len(sys.argv) == 4 and sys.argv[1] == "--peer-switch-revocation":
         raise SystemExit(peer_switch_then_revocation(sys.argv[2], sys.argv[3]))
     if len(sys.argv) != 3:

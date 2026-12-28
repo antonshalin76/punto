@@ -159,6 +159,33 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 'p.setEnd(r.startContainer,r.startOffset);const start=p.toString().length;'
                 'p.setEnd(r.endContainer,r.endOffset);return[start,p.toString().length]}')
             first_state = "a.innerText,...rangeOffsets(),"
+            if self._testMethodName == "test_contenteditable_paragraph_automatic_layout_trimmed_space":
+                cleanup_script += (
+                    'a.addEventListener("paste",e=>{e.preventDefault();'
+                    'const d=e.clipboardData.getData("text/plain");'
+                    'setTimeout(()=>document.execCommand("insertText",false,d.trimEnd()),0)});')
+            elif self._testMethodName == "test_contenteditable_paragraph_automatic_layout_trimmed_space_guards":
+                cleanup_script += (
+                    'let guardMode=0;'
+                    'a.addEventListener("keydown",e=>{'
+                    'if(e.code!=="F8")return;e.preventDefault();guardMode++;'
+                    'a.innerHTML=guardMode===2?'
+                    '\'<div><b>before </b><span></span></div><div><b>other block!!</b></div>\':'
+                    '\'<div><b>before </b><span></span></div>\';'
+                    'const t=a.children[0].querySelector("b").firstChild;'
+                    'getSelection().collapse(t,t.length)});'
+                    'a.addEventListener("paste",e=>{'
+                    'e.preventDefault();const d=e.clipboardData.getData("text/plain");'
+                    'const m=guardMode;setTimeout(()=>{'
+                    'if(m===0){document.execCommand("insertText",false,d);'
+                    'const s=getSelection();if(s.rangeCount&&s.focusNode&&s.focusOffset>0)'
+                    's.collapse(s.focusNode,s.focusOffset-1)}'
+                    'else if(m===1){document.execCommand("insertText",false,"world")}'
+                    'else if(m===2){document.execCommand("insertText",false,d.trimEnd());'
+                    'const t=a.children[1].querySelector("b").firstChild;'
+                    'getSelection().collapse(t,t.length)}'
+                    'else{document.execCommand("insertText",false,d.trimEnd())}'
+                    '},0)});')
             if self._testMethodName.endswith("_replay_moves"):
                 cleanup_script += (
                     'let jumps=0;a.addEventListener("input",()=>{'
@@ -700,6 +727,95 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def test_contenteditable_paragraph_automatic_layout(self):
         self.check_paragraph_automatic_layout(undo=False)
 
+    def test_contenteditable_paragraph_automatic_layout_trimmed_space(self):
+        self.check_paragraph_automatic_layout(undo=False, trimmed=True)
+
+    def test_contenteditable_paragraph_automatic_layout_trimmed_space_guards(self):
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "guard fixture caret after prefix")
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+
+        # Mode 0: caret moved before present trailing space (caret < CharacterCount).
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn", 13, 13],
+                        "mode 0 typed word")
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.wait_word_dispatches(1, "mode 0 paste dispatched")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "mode 0 settled")
+        self.assertEqual(self.browser_state()[:3], ["before привет ", 13, 13])
+        self.assertIn("[punto-e2e] trimmed_space_repair status=2 sent=0 reason=confirm_failed",
+                      self.full_diagnostic()[diag:])
+        self.assertEqual(self.keyboard_group(), 1)
+
+        # Mode 1: changed body of identical length (SHA-256 mismatch).
+        self.harness.send_key(gtk.KEY_F8)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "mode 1 reset")
+        self.harness.type_word("hello")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before руддщ", 12, 12],
+                        "mode 1 typed word")
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.wait_word_dispatches(2, "mode 1 paste dispatched")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "mode 1 settled")
+        self.assertEqual(self.browser_state()[:3], ["before world", 12, 12])
+        self.assertIn("[punto-e2e] trimmed_space_repair status=2 sent=0 reason=confirm_failed",
+                      self.full_diagnostic()[diag:])
+        self.assertEqual(self.keyboard_group(), 0)
+
+        # Mode 2: caret redirected to another paragraph with identical offset 13.
+        self.harness.send_key(gtk.KEY_F8)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before \nother block!!", 7, 7],
+                        "mode 2 reset with second paragraph")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn\nother block!!", 13, 13],
+                        "mode 2 typed word")
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.wait_word_dispatches(3, "mode 2 paste dispatched")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "mode 2 settled")
+        self.assertEqual(self.browser_state()[0], "before привет\nother block!!")
+        self.assertNotIn("[punto-e2e] trimmed_space_repair ",
+                         self.full_diagnostic()[diag:])
+        self.assertEqual(self.keyboard_group(), 1)
+
+        # Mode 3: intervening user input during post-paste settle aborts Space repair.
+        self.harness.send_key(gtk.KEY_F8)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "mode 3 reset")
+        self.harness.type_word("hello")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before руддщ", 12, 12],
+                        "mode 3 typed word")
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(
+            lambda: "[punto-e2e] paste_source_validation stage=paste_submission"
+            in self.full_diagnostic()[diag:],
+            "mode 3 paste chord submitted",
+        )
+        self.harness.type_word("x")
+        self.wait_word_dispatches(4, "mode 3 paste dispatched")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before hellox", 13, 13],
+                        "intervening physical key delivered without synthetic space")
+        mode3_repairs = [
+            line for line in self.full_diagnostic()[diag:].splitlines()
+            if line.startswith("[punto-e2e] trimmed_space_repair ")
+        ]
+        self.assertEqual(len(mode3_repairs), 1)
+        self.assertIn(" sent=0 ", mode3_repairs[0])
+        self.assertNotIn(" sent=1 ", mode3_repairs[0])
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
     def test_contenteditable_paragraph_automatic_layout_immediate_undo(self):
         self.check_paragraph_automatic_layout(undo=True)
 
@@ -729,7 +845,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.keyboard_group(), 0)
         self.assert_browser_copy_restored(before)
 
-    def check_paragraph_automatic_layout(self, *, undo):
+    def check_paragraph_automatic_layout(self, *, undo, trimmed=False):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
         helper_pid = self.session_bridge_process.pid
@@ -747,8 +863,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                         self.browser_state()[:3] == ["before привет ", 14, 14],
                         "rich paragraph automatically corrects only the typed word")
         self.wait_word_dispatches(1, "rich paragraph automatic dispatch")
+        diagnostic_slice = self.full_diagnostic()[diagnostic_offset:]
         paste_validations = [
-            line for line in self.full_diagnostic()[diagnostic_offset:].splitlines()
+            line for line in diagnostic_slice.splitlines()
             if line.startswith("[punto-e2e] paste_source_validation ")
         ]
         self.assertEqual(
@@ -760,6 +877,21 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             ],
             "non-erase paste skips duplicate full source validation after receipt arm",
         )
+        repair_lines = [
+            line for line in diagnostic_slice.splitlines()
+            if line.startswith("[punto-e2e] trimmed_space_repair ")
+        ]
+        if trimmed:
+            self.assertEqual(
+                repair_lines,
+                ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+                "trimmed paragraph paste confirms body and restores single space",
+            )
+        else:
+            self.assertEqual(
+                repair_lines, [],
+                "normal untrimmed paste adds zero helper confirmation or extra key",
+            )
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         if undo:

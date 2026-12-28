@@ -610,17 +610,24 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   const bool selection = scope == AccessibleScope::Selection;
   const bool word = scope == AccessibleScope::Word;
   const bool terminal = scope == AccessibleScope::Terminal;
+  const bool inserted_body = scope == AccessibleScope::InsertedBody;
   if (provider_pid == 0 || started >= hard_deadline ||
       (scope == AccessibleScope::Child && expected_range) ||
       (preparation &&
        (scope != AccessibleScope::Child || !expected_token.empty())) ||
       (selection && expected_range &&
        !lower_hex(expected_range->identity, 64)) ||
-      ((word || terminal) && expected_token.empty()) ||
+      ((word || terminal || inserted_body) && expected_token.empty()) ||
       (terminal && (!expected_range || expected_range->start != 0 ||
                     expected_range->end <= 0 ||
                     expected_range->end > kAccessibleWordSelectionCharacters ||
                     !lower_hex(expected_range->sha256, 64))) ||
+      (inserted_body &&
+       (!expected_range || expected_range->start < 0 ||
+        expected_range->end <= expected_range->start ||
+        expected_range->end - expected_range->start >
+            kAccessibleWordSelectionCharacters ||
+        !lower_hex(expected_range->sha256, 64))) ||
       (!expected_token.empty() && !lower_hex(expected_token, 64)))
     return {};
   const auto deadline = std::min(hard_deadline, started + kCallBudget);
@@ -637,6 +644,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                        : selection                       ? "ObserveSelection"
                        : word                            ? "ObserveWord"
                        : terminal                        ? "ConfirmTerminalWord"
+                       : inserted_body                   ? "ConfirmInsertedBody"
                                                          : "ObserveEditor";
   if (sd_bus_message_new_method_call(bus.get(), &raw_message, nullptr, kPath,
                                      kInterface, method) < 0)
@@ -699,6 +707,14 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       (terminal && (value.caret <= value.range.end ||
                     value.selection_start != value.caret ||
                     value.selection_end != value.caret)) ||
+      (inserted_body &&
+       (value.range.start < 0 || value.range.end <= value.range.start ||
+        value.range.end - value.range.start >
+            kAccessibleWordSelectionCharacters ||
+        value.caret != value.range.end ||
+        value.selection_start != value.range.end ||
+        value.selection_end != value.range.end ||
+        !lower_hex(value.range.sha256, 64))) ||
       (word && (value.range.start < 0 || value.range.end <= value.range.start ||
                 value.range.end - value.range.start >
                     kAccessibleWordSelectionCharacters ||

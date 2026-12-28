@@ -12418,6 +12418,300 @@ class AccessibleContextGtkE2E(EventLoopGtkE2E):
         self.assertEqual(self.session_bridge_process.pid, helper_pid)
         self.assertIsNone(self.session_bridge_process.poll())
 
+    def test_accessible_preparation_coalescing_and_pid_cache(self):
+        self.window.remove(self.entry)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        other = Gtk.Entry(text="second")
+        self.entry.set_text("first")
+        box.pack_start(self.entry, True, True, 0)
+        box.pack_start(other, True, True, 0)
+        self.window.add(box)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "initial entry focused")
+        source = self.ready_editor(os.getpid())
+        self.assertEqual(source[0], 0)
+        process = self.harness.process
+        pid, started = process.pid, process_start_time(process.pid)
+        self.assertIsNone(process.poll())
+        self.assertIsNotNone(started)
+        def resume():
+            if process.poll() is None:
+                self.assertEqual(process_start_time(pid), started)
+                os.kill(pid, signal.SIGCONT)
+        self.addCleanup(resume)
+        os.kill(pid, signal.SIGSTOP)
+        helper = self.real_layout_bridge or self.helper_layout_bridge
+        helper_pid = self.session_bridge_process.pid
+        def idle_retired():
+            try:
+                observed = self.observe_editor(source[15])
+            except GLib.Error as error:
+                if Gio.DBusError.get_remote_error(error) != "org.punto.Switcher.Error.Busy":
+                    raise
+                return False
+            return observed[0] == 0
+        self.pump_until(idle_retired, "prior daemon warmup retired", timeout=0.4)
+
+        session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        address = session.call_sync(
+            "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None,
+            GLib.VariantType("(s)"), Gio.DBusCallFlags.NO_AUTO_START, 300, None).unpack()[0]
+        bus = Gio.DBusConnection.new_for_address_sync(
+            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        self.addCleanup(bus.close_sync, None)
+        registry_owner = source[3]
+        self_sender = bus.get_unique_name()
+
+        def roster_owners():
+            children = bus.call_sync(
+                registry_owner, "/org/a11y/atspi/accessible/root",
+                "org.a11y.atspi.Accessible", "GetChildren", None,
+                GLib.VariantType("(a(so))"), Gio.DBusCallFlags.NO_AUTO_START,
+                300, None).unpack()[0]
+            return {owner for owner, _path in children}
+
+        def refocus_main(widget):
+            xid = self.window.get_window().get_xid()
+            self.xdo("windowfocus", "--sync", str(xid))
+            self.publish_active_window(xid)
+            widget.grab_focus()
+            self.pump_until(widget.has_focus, "main entry focused")
+
+        baseline_owners = roster_owners()
+        p1 = self.start_accessible_provider()
+        p2 = self.start_accessible_provider()
+        self.pump_until(lambda: len(roster_owners() - baseline_owners) >= 2,
+                        "two unrelated providers registered on AT-SPI")
+        p1_p2_owners = roster_owners() - baseline_owners
+        refocus_main(self.entry)
+
+        monitor = subprocess.Popen(
+            ["dbus-monitor", "--address", address, "--profile",
+             f"type='method_call',destination='{registry_owner}',path='/org/a11y/atspi/accessible/root',interface='org.a11y.atspi.Accessible',member='GetChildren'",
+             "type='method_call',destination='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='GetConnectionUnixProcessID'",
+             "type='method_call',destination='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='GetConnectionUnixUser'",
+             f"type='method_call',sender='{self_sender}',destination='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='GetId'"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        def stop_monitor():
+            try:
+                if monitor.poll() is None:
+                    monitor.terminate()
+                monitor.wait(timeout=2)
+            finally:
+                monitor.stdout.close()
+                monitor.stderr.close()
+        self.addCleanup(stop_monitor)
+
+        pending = bytearray()
+        def drain_until_barrier(retry_handshake=False):
+            events = []
+            deadline = GLib.get_monotonic_time() + 1_000_000
+            next_probe = 0
+            while GLib.get_monotonic_time() < deadline:
+                now = GLib.get_monotonic_time()
+                if next_probe == 0 or (retry_handshake and now >= next_probe):
+                    bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                  "org.freedesktop.DBus", "GetId", None,
+                                  GLib.VariantType("(s)"), Gio.DBusCallFlags.NO_AUTO_START,
+                                  300, None)
+                    next_probe = now + 20_000
+                while b"\n" in pending:
+                    line, _, tail = pending.partition(b"\n")
+                    pending[:] = tail
+                    fields = line.decode("ascii").split("\t")
+                    if len(fields) == 8 and fields[0] == "mc":
+                        if (fields[3], fields[6], fields[7]) == (
+                                self_sender, "org.freedesktop.DBus", "GetId"):
+                            return events
+                        events.append((fields[3], fields[7]))
+                wait_until = min(deadline, next_probe) if retry_handshake else deadline
+                remaining = max(0, (wait_until - GLib.get_monotonic_time()) / 1e6)
+                if select.select([monitor.stdout], [], [], remaining)[0]:
+                    chunk = os.read(monitor.stdout.fileno(), 4096)
+                    self.assertTrue(chunk, "AT-SPI monitor closed")
+                    pending.extend(chunk)
+            self.fail("AT-SPI monitor barrier timed out")
+
+        # Establish monitor subscription before measurements.
+        drain_until_barrier(retry_handshake=True)
+
+        def call_origin(method, target_pid):
+            return self.accessible_call(
+                method, GLib.Variant("(suts)", (
+                    helper.bound_helper, target_pid,
+                    GLib.get_monotonic_time() + 300_000, "")),
+                "(ustssottuiiiiiss)")
+
+        # 1. Cold PrepareEditorOrigin queries the two new unrelated providers.
+        prep1 = call_origin("PrepareEditorOrigin", os.getpid())
+        self.assertEqual(prep1[0], 0)
+        self.assertTrue(prep1[15])
+        events1 = drain_until_barrier()
+        get_children_senders = [s for s, m in events1 if m == "GetChildren"]
+        self.assertGreaterEqual(len(get_children_senders), 2)
+        helper_atspi_owner = get_children_senders[0]
+        self.assertEqual(
+            bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                          "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+                          GLib.Variant("(s)", (helper_atspi_owner,)),
+                          GLib.VariantType("(u)"), Gio.DBusCallFlags.NO_AUTO_START,
+                          300, None).unpack()[0],
+            helper_pid,
+        )
+        def helper_counts(events):
+            mine = [m for s, m in events if s == helper_atspi_owner]
+            return (mine.count("GetChildren"),
+                    mine.count("GetConnectionUnixProcessID"),
+                    mine.count("GetConnectionUnixUser"))
+        children1, pid_calls1, uid_calls1 = helper_counts(events1)
+        self.assertGreaterEqual(children1, 2)
+        self.assertGreaterEqual(pid_calls1, 2)
+        self.assertGreaterEqual(uid_calls1, 1)
+
+        # 2. Redundant same-generation PrepareEditorOrigin is suppressed with no proof.
+        prep2 = call_origin("PrepareEditorOrigin", os.getpid())
+        self.assertEqual((prep2[0], prep2[15]), (1, ""))
+        self.assertEqual(helper_counts(drain_until_barrier()), (0, 0, 0))
+
+        # 3. Failed preparation is never suppressed and confers no authority.
+        failed_prep = call_origin("PrepareEditorOrigin", 999999999)
+        self.assertEqual((failed_prep[0], failed_prep[15]), (1, ""))
+        self.assertGreaterEqual(helper_counts(drain_until_barrier())[0], 1)
+
+        # 4. Real foreground request always runs from scratch, verifies UID, and reuses PID map.
+        fg1 = call_origin("ObserveEditorOrigin", os.getpid())
+        self.assertEqual(fg1[0], 0)
+        self.assertEqual(fg1[15], prep1[15])
+        children_fg, pid_calls_fg, uid_calls_fg = helper_counts(drain_until_barrier())
+        self.assertGreaterEqual(children_fg, 2)
+        self.assertEqual(pid_calls_fg, 0, "unrelated roster PIDs must not be re-queried")
+        self.assertGreaterEqual(uid_calls_fg, 1, "target UID must still be verified")
+
+        # 5. Voluntary preparation re-arms and suppresses duplicates until focus changes.
+        prep3 = call_origin("PrepareEditorOrigin", os.getpid())
+        self.assertEqual(prep3[0], 0)
+        self.assertEqual(helper_counts(drain_until_barrier())[1], 0)
+        prep4 = call_origin("PrepareEditorOrigin", os.getpid())
+        self.assertEqual((prep4[0], prep4[15]), (1, ""))
+        self.assertEqual(helper_counts(drain_until_barrier()), (0, 0, 0))
+
+        # 6. Focus change immediately bypasses suppression.
+        other.grab_focus()
+        self.pump_until(other.has_focus, "second entry focused")
+        prep5 = call_origin("PrepareEditorOrigin", os.getpid())
+        self.assertEqual(prep5[0], 0)
+        self.assertNotEqual(prep5[5], prep1[5])
+        self.assertGreater(prep5[6], prep1[6])
+        children5, pid_calls5, uid_calls5 = helper_counts(drain_until_barrier())
+        self.assertGreaterEqual(children5, 2)
+        self.assertEqual(pid_calls5, 0)
+        self.assertGreaterEqual(uid_calls5, 1)
+
+        # 7. Owner loss drops old PID entry; a newly registered provider triggers exactly 1 PID query.
+        p1.terminate()
+        p1.wait(timeout=2)
+        self.pump_until(lambda: len(roster_owners() & p1_p2_owners) == 1,
+                        "terminated provider left AT-SPI roster")
+        before_p3 = roster_owners()
+        p3 = self.start_accessible_provider()
+        self.pump_until(lambda: len(roster_owners() - before_p3) == 1,
+                        "replacement provider joined AT-SPI roster")
+        refocus_main(other)
+        drain_until_barrier()
+        fg2 = call_origin("ObserveEditorOrigin", os.getpid())
+        self.assertEqual(fg2[0], 0)
+        children2, pid_calls2, uid_calls2 = helper_counts(drain_until_barrier())
+        self.assertGreaterEqual(children2, 2)
+        self.assertEqual(pid_calls2, 1, "only the newly arrived provider needs a PID query")
+        self.assertGreaterEqual(uid_calls2, 1)
+        fg3 = call_origin("ObserveEditorOrigin", os.getpid())
+        self.assertEqual(fg3[0], 0)
+        self.assertEqual(helper_counts(drain_until_barrier())[1], 0)
+        self.assertIsNone(p2.poll())
+        self.assertIsNone(p3.poll())
+        self.assertIsNone(self.session_bridge_process.poll())
+
+    def test_accessible_confirm_inserted_body_contract(self):
+        self.window.remove(self.entry)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        other = Gtk.Entry(text="before привет")
+        self.entry.set_text("before привет")
+        box.pack_start(self.entry, True, True, 0)
+        box.pack_start(other, True, True, 0)
+        self.window.add(box)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.entry.set_position(-1)
+        self.pump_until(self.entry.has_focus, "entry focused for inserted body proof")
+        origin = self.ready_editor(os.getpid())
+        self.assertEqual(origin[0], 0)
+        helper = self.real_layout_bridge or self.helper_layout_bridge
+        body_sha = hashlib.sha256("привет".encode("utf-8")).hexdigest()
+        wrong_sha = hashlib.sha256("другой".encode("utf-8")).hexdigest()
+
+        def confirm(token, start, end, sha, delta_us=300_000):
+            return self.accessible_call(
+                "ConfirmInsertedBody", GLib.Variant("(sutsiis)", (
+                    helper.bound_helper, os.getpid(),
+                    GLib.get_monotonic_time() + delta_us,
+                    token, start, end, sha)),
+                "(ustssottuiiiiiss)")
+
+        # Exact collapsed body at CharacterCount end succeeds.
+        ok = confirm(origin[15], 7, 13, body_sha)
+        self.assertEqual(ok[0], 0)
+        self.assertEqual(ok[5], origin[5])
+        self.assertEqual(ok[9:16], (13, 13, 13, 7, 13, body_sha, origin[15]))
+
+        # Wrong digest fails closed with no echoed digest or token.
+        bad_sha = confirm(origin[15], 7, 13, wrong_sha)
+        self.assertEqual((bad_sha[0], bad_sha[14], bad_sha[15]), (2, "", ""))
+
+        # Caret before an existing trailing space (caret < CharacterCount) fails closed.
+        self.entry.set_text("before привет ")
+        self.entry.set_position(13)
+        self.pump_until(lambda: self.entry.get_position() == 13, "caret before space")
+        before_space = confirm(origin[15], 7, 13, body_sha)
+        self.assertEqual((before_space[0], before_space[14], before_space[15]), (2, "", ""))
+
+        # Mid-field / non-end text fails closed without reading adjacent text.
+        self.entry.set_text("before привет after")
+        self.entry.set_position(13)
+        self.pump_until(lambda: self.entry.get_position() == 13, "mid-field caret")
+        mid_field = confirm(origin[15], 7, 13, body_sha)
+        self.assertEqual((mid_field[0], mid_field[14], mid_field[15]), (2, "", ""))
+
+        # Non-collapsed selection fails closed.
+        self.entry.set_text("before привет")
+        self.entry.select_region(7, 13)
+        self.pump_until(lambda: self.entry.get_selection_bounds() == (7, 13), "non-collapsed")
+        selected = confirm(origin[15], 7, 13, body_sha)
+        self.assertEqual((selected[0], selected[14], selected[15]), (2, "", ""))
+
+        # Restore valid end state and check invalid token / bounds / expired deadline.
+        self.entry.set_position(-1)
+        self.pump_until(lambda: self.entry.get_selection_bounds() == (), "collapsed at end")
+        self.assertEqual(confirm("", 7, 13, body_sha)[0], 2)
+        self.assertEqual(confirm("0" * 64, 7, 13, body_sha)[0], 2)
+        self.assertEqual(confirm(origin[15], -1, 13, body_sha)[0], 2)
+        self.assertEqual(confirm(origin[15], 7, 7, body_sha)[0], 2)
+        self.assertEqual(confirm(origin[15], 0, 130, body_sha)[0], 2)
+        self.assertEqual(confirm(origin[15], 7, 13, body_sha, delta_us=-1000)[0], 3)
+
+        # Stale focus generation (different field with identical text) fails closed.
+        other.grab_focus()
+        other.set_position(-1)
+        self.pump_until(other.has_focus, "focus moved to identical sibling")
+        stale_focus = confirm(origin[15], 7, 13, body_sha)
+        self.assertEqual((stale_focus[0], stale_focus[14], stale_focus[15]), (2, "", ""))
+        fresh = self.ready_editor(os.getpid())
+        self.assertNotEqual(fresh[5], origin[5])
+        fresh_ok = confirm(fresh[15], 7, 13, body_sha)
+        self.assertEqual(fresh_ok[0], 0)
+        self.assertEqual(fresh_ok[5], fresh[5])
+
 
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3):

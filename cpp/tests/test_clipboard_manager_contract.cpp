@@ -57,6 +57,7 @@ unsigned int consumed = 0;
 namespace identity_fault {
 xcb_connection_t *connection = nullptr;
 bool inject_error = false;
+unsigned int owner_queries_before_error = 0;
 bool error_delivered = false;
 bool disconnected = false;
 bool owner_query_after_close = false;
@@ -131,12 +132,14 @@ xcb_timestamp_t timestamp = XCB_CURRENT_TIME;
 xcb_void_cookie_t peer_copy{};
 xcb_atom_t payload_property = XCB_ATOM_NONE;
 xcb_atom_t second_payload_property = XCB_ATOM_NONE;
+xcb_atom_t server_time_atom = XCB_ATOM_NONE;
 pid_t server = -1;
 bool held = false;
 bool consumed = false;
 bool peer_queued_while_held = false;
 bool count_all_writes = false;
 bool waited_before_release = false;
+unsigned int delay_server_time_ms = 0;
 unsigned int held_barriers = 0;
 unsigned int unconfirmed = 0;
 unsigned int grabs = 0;
@@ -157,9 +160,11 @@ void reset(xcb_connection_t *candidate = nullptr) {
   peer_copy = {};
   payload_property = XCB_ATOM_NONE;
   second_payload_property = XCB_ATOM_NONE;
+  server_time_atom = XCB_ATOM_NONE;
   server = -1;
   held = consumed = peer_queued_while_held = count_all_writes = false;
   waited_before_release = false;
+  delay_server_time_ms = 0;
   held_barriers = unconfirmed = 0;
   grabs = releases = writes = writes_while_held = 0;
   responses = responses_while_held = 0;
@@ -246,6 +251,13 @@ xcb_void_cookie_t __wrap_xcb_change_property_checked(
     xcb_connection_t *connection, std::uint8_t mode, xcb_window_t window,
     xcb_atom_t property, xcb_atom_t type, std::uint8_t format,
     std::uint32_t length, const void *data) {
+  if (connection == publication_guard_fault::connection &&
+      property == publication_guard_fault::server_time_atom &&
+      publication_guard_fault::delay_server_time_ms != 0) {
+    const auto delay = publication_guard_fault::delay_server_time_ms;
+    publication_guard_fault::delay_server_time_ms = 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds{delay});
+  }
   if (connection == publication_guard_fault::connection &&
       (property == publication_guard_fault::payload_property ||
        property == publication_guard_fault::second_payload_property) &&
@@ -527,6 +539,12 @@ __wrap_xcb_get_selection_owner(xcb_connection_t *connection,
     return xcb_get_selection_owner_cookie_t{0};
   }
   const auto cookie = __real_xcb_get_selection_owner(connection, selection);
+  if (connection == identity_fault::connection &&
+      identity_fault::owner_queries_before_error != 0) {
+    if (--identity_fault::owner_queries_before_error == 0) {
+      identity_fault::inject_error = true;
+    }
+  }
   if (connection == observational_timeout_fault::connection &&
       selection == observational_timeout_fault::selection &&
       observational_timeout_fault::armed) {
@@ -1413,7 +1431,7 @@ void test_delivery_receipts_and_targets() {
   xcb_disconnect(requester.value);
 }
 
-void test_preexisting_owner_has_timestamp_fenced_baseline() {
+void check_preexisting_owner_timestamp(bool zero_timestamp) {
   Connection external = connect_to();
   const xcb_window_t external_window =
       create_window(external.value, external.screen);
@@ -1426,26 +1444,225 @@ void test_preexisting_owner_has_timestamp_fenced_baseline() {
                                       clipboard, ownership_timestamp)));
   expect(!own_error && xcb_flush(external.value) > 0,
          "publish clipboard before manager open");
-  std::thread server{[&] {
-    serve_timestamp_and_text(external.value, ownership_timestamp,
-                             "pre-existing");
-  }};
-
-  Connection manager_connection = connect_to();
-  auto manager = punto::ClipboardManagerTestAccess::make(
-      manager_connection.value, manager_connection.screen);
-  expect(manager->is_open(), "manager opens with pre-existing owner");
-
-  const auto read = manager->get_text_with_owner(punto::Selection::Clipboard);
-  server.join();
+  const xcb_timestamp_t reported_timestamp =
+      zero_timestamp ? XCB_CURRENT_TIME : ownership_timestamp;
+  std::exception_ptr server_error;
+  std::optional<punto::SelectionRead> read;
+  std::unique_ptr<punto::ClipboardManager> manager;
+  {
+    std::jthread server{[&] {
+      try {
+        serve_timestamp_and_text(external.value, reported_timestamp,
+                                 "pre-existing");
+      } catch (...) {
+        server_error = std::current_exception();
+      }
+    }};
+    Connection manager_connection = connect_to();
+    manager = punto::ClipboardManagerTestAccess::make(
+        manager_connection.value, manager_connection.screen);
+    if (manager->is_open()) {
+      read = manager->get_text_with_owner(punto::Selection::Clipboard);
+    }
+  }
+  expect(manager && manager->is_open(),
+         "manager opens with pre-existing owner");
+  if (server_error) {
+    std::rethrow_exception(server_error);
+  }
   expect(read && read->text == "pre-existing" &&
              read->owner == external_window &&
              read->selection_timestamp != XCB_CURRENT_TIME,
          "pre-existing owner is immediately readable with XFixes fence");
   expect(manager->set_text_if_owner(punto::Selection::Clipboard, *read,
-                                    "replacement"),
+                                    "replacement") &&
+             manager->get_text(punto::Selection::Clipboard) ==
+                 std::optional<std::string>{"replacement"},
          "baseline timestamp permits exact conditional takeover");
+
+  // Re-establish the pre-existing external owner and verify a newer owner
+  // cannot be overwritten using the stale baseline read.
+  const xcb_timestamp_t second_timestamp =
+      server_timestamp(external.value, external_window);
+  own_error = xcb_ptr(xcb_request_check(
+      external.value,
+      xcb_set_selection_owner_checked(external.value, external_window,
+                                      clipboard, second_timestamp)));
+  expect(!own_error && xcb_flush(external.value) > 0,
+         "republish pre-existing clipboard before newer-owner check");
+  const xcb_timestamp_t second_reported =
+      zero_timestamp ? XCB_CURRENT_TIME : second_timestamp;
+  server_error = nullptr;
+  std::optional<punto::SelectionRead> stale_read;
+  std::unique_ptr<punto::ClipboardManager> protect_manager;
+  {
+    std::jthread server{[&] {
+      try {
+        serve_timestamp_and_text(external.value, second_reported,
+                                 "pre-existing");
+      } catch (...) {
+        server_error = std::current_exception();
+      }
+    }};
+    Connection protect_connection = connect_to();
+    protect_manager = punto::ClipboardManagerTestAccess::make(
+        protect_connection.value, protect_connection.screen);
+    if (protect_manager->is_open()) {
+      stale_read =
+          protect_manager->get_text_with_owner(punto::Selection::Clipboard);
+    }
+  }
+  expect(protect_manager && protect_manager->is_open(),
+         "second manager opens with pre-existing owner");
+  if (server_error) {
+    std::rethrow_exception(server_error);
+  }
+  expect(stale_read && stale_read->owner == external_window &&
+             stale_read->selection_timestamp != XCB_CURRENT_TIME,
+         "capture baseline read before newer external takeover");
+
+  Connection newer = connect_to();
+  const xcb_window_t newer_window = create_window(newer.value, newer.screen);
+  const xcb_timestamp_t newer_timestamp =
+      server_timestamp(newer.value, newer_window);
+  auto newer_error = xcb_ptr(xcb_request_check(
+      newer.value,
+      xcb_set_selection_owner_checked(newer.value, newer_window, clipboard,
+                                      newer_timestamp)));
+  expect(!newer_error && xcb_flush(newer.value) > 0,
+         "publish newer external owner after baseline read");
+  expect(!protect_manager->set_text_if_owner(punto::Selection::Clipboard,
+                                             *stale_read, "stale-overwrite"),
+         "local-fenced baseline still protects a newer owner from takeover");
+  auto current_owner = xcb_ptr(xcb_get_selection_owner_reply(
+      newer.value, xcb_get_selection_owner(newer.value, clipboard), nullptr));
+  expect(current_owner && current_owner->owner == newer_window,
+         "newer owner remains the actual CLIPBOARD owner");
+  std::exception_ptr newer_server_error;
+  std::optional<std::string> newer_text;
+  {
+    std::jthread newer_server{[&] {
+      try {
+        serve_one_text_request(newer.value, "newer-owner");
+      } catch (...) {
+        newer_server_error = std::current_exception();
+      }
+    }};
+    newer_text = protect_manager->get_text(punto::Selection::Clipboard);
+  }
+  if (newer_server_error) {
+    std::rethrow_exception(newer_server_error);
+  }
+  expect(newer_text == std::optional<std::string>{"newer-owner"},
+         "newer owner payload survives rejected conditional takeover");
+  (void)xcb_ptr(xcb_request_check(
+      newer.value,
+      xcb_set_selection_owner_checked(newer.value, XCB_WINDOW_NONE, clipboard,
+                                      XCB_CURRENT_TIME)));
+  xcb_disconnect(newer.value);
   xcb_disconnect(external.value);
+}
+
+void test_preexisting_owner_malformed_timestamp_fails() {
+  struct MalformedShape {
+    const char *label;
+    xcb_atom_t type;
+    std::uint8_t format;
+    std::uint32_t length;
+    std::array<std::uint32_t, 2> words;
+  };
+  const std::array<MalformedShape, 3> shapes{{
+      {"wrong-type", XCB_ATOM_STRING, 8, 4, {0, 0}},
+      {"empty-integer", XCB_ATOM_INTEGER, 32, 0, {0, 0}},
+      {"two-integers", XCB_ATOM_INTEGER, 32, 2, {0, 0}},
+  }};
+  for (const auto &shape : shapes) {
+    Connection external = connect_to();
+    const xcb_window_t external_window =
+        create_window(external.value, external.screen);
+    const xcb_atom_t clipboard = intern_atom(external.value, "CLIPBOARD");
+    const xcb_atom_t timestamp_atom = intern_atom(external.value, "TIMESTAMP");
+    const xcb_timestamp_t ownership_timestamp =
+        server_timestamp(external.value, external_window);
+    auto own_error = xcb_ptr(xcb_request_check(
+        external.value,
+        xcb_set_selection_owner_checked(external.value, external_window,
+                                        clipboard, ownership_timestamp)));
+    expect(!own_error && xcb_flush(external.value) > 0,
+           "publish malformed-TIMESTAMP external owner");
+    std::exception_ptr server_error;
+    std::unique_ptr<punto::ClipboardManager> manager;
+    {
+      std::jthread server{[&] {
+        try {
+          const auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds{2};
+          bool served = false;
+          while (!served && std::chrono::steady_clock::now() < deadline) {
+            auto event = xcb_ptr(xcb_poll_for_event(external.value));
+            if (!event) {
+              pollfd descriptor{xcb_get_file_descriptor(external.value), POLLIN,
+                                0};
+              (void)::poll(&descriptor, 1, 5);
+              continue;
+            }
+            if ((event->response_type & 0x7fU) != XCB_SELECTION_REQUEST) {
+              continue;
+            }
+            const auto &request =
+                *reinterpret_cast<const xcb_selection_request_event_t *>(
+                    event.get());
+            expect(request.target == timestamp_atom,
+                   "malformed shape fixture receives TIMESTAMP query");
+            const xcb_atom_t property = request.property == XCB_ATOM_NONE
+                                            ? request.target
+                                            : request.property;
+            xcb_change_property(external.value, XCB_PROP_MODE_REPLACE,
+                                request.requestor, property, shape.type,
+                                shape.format, shape.length,
+                                shape.length ? shape.words.data() : nullptr);
+            xcb_selection_notify_event_t notify{};
+            notify.response_type = XCB_SELECTION_NOTIFY;
+            notify.time = request.time;
+            notify.requestor = request.requestor;
+            notify.selection = request.selection;
+            notify.target = request.target;
+            notify.property = property;
+            xcb_send_event(
+                external.value, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
+                punto::x11_detail::selection_notify_bytes(notify).data());
+            expect(xcb_flush(external.value) > 0,
+                   "deliver malformed TIMESTAMP response");
+            served = true;
+          }
+          expect(served, "serve malformed TIMESTAMP shape");
+        } catch (...) {
+          server_error = std::current_exception();
+        }
+      }};
+      Connection manager_connection = connect_to();
+      manager = punto::ClipboardManagerTestAccess::make(
+          manager_connection.value, manager_connection.screen);
+    }
+    if (server_error) {
+      std::rethrow_exception(server_error);
+    }
+    expect(manager && !manager->is_open(),
+           (std::string{"malformed TIMESTAMP shape must still fail: "} +
+            shape.label)
+               .c_str());
+    (void)xcb_ptr(xcb_request_check(
+        external.value,
+        xcb_set_selection_owner_checked(external.value, XCB_WINDOW_NONE,
+                                        clipboard, XCB_CURRENT_TIME)));
+    xcb_disconnect(external.value);
+  }
+}
+
+void test_preexisting_owner_has_timestamp_fenced_baseline() {
+  check_preexisting_owner_timestamp(false);
+  check_preexisting_owner_timestamp(true);
+  test_preexisting_owner_malformed_timestamp_fails();
 }
 
 void test_preexisting_owner_without_timestamp_uses_local_fence() {
@@ -5382,6 +5599,13 @@ void test_dead_requestor_preserves_publisher() {
              "authority");
       expect_close_diagnostic(close_record, true, close_state,
                               "complete_peer_requests");
+      expect(close_record.find(
+                 "[punto] Clipboard fence failed stage=peer_check "
+                 "phase=peer result=protocol_error\n") != std::string::npos,
+             "fatal peer fence emits non-content stage/phase/result evidence");
+      expect(close_record.find("baseline") == std::string::npos &&
+                 close_record.find(replacement) == std::string::npos,
+             "peer fence diagnostic never includes clipboard payload data");
       {
         StderrCapture duplicate;
         manager->close();
@@ -6257,9 +6481,11 @@ void test_guarded_publication_fences() {
     expect(origin.has_value(), "current clipboard identity");
     guard::reset(punto::ClipboardManagerTestAccess::connection(*manager));
     guard::stage = stage;
+    StderrCapture diagnostics;
     const auto result = manager->set_payload_if_owner(
         sel, *origin, manager->text_payload("replacement"),
         std::chrono::steady_clock::now() + 500ms);
+    const auto record = diagnostics.finish();
     const bool submitted = stage != guard::Stage::GrabUnconfirmed;
     const bool success = stage == guard::Stage::None;
     expect(result.completed == success && result.submitted == submitted &&
@@ -6270,6 +6496,381 @@ void test_guarded_publication_fences() {
     expect(!guard::held_barriers && !guard::waited_before_release,
            "no extra focus barrier under grab or reply wait before queuing "
            "release");
+    if (success) {
+      expect(record.find("[punto] Clipboard fence failed") == std::string::npos,
+             "successful guarded publication emits no failed-fence log");
+    } else {
+      const std::string_view expected_fence =
+          stage == guard::Stage::GrabUnconfirmed
+              ? "[punto] Clipboard fence failed stage=grab_check "
+                "phase=set_payload result=protocol_error\n"
+          : stage == guard::Stage::SetUnconfirmed
+              ? "[punto] Clipboard fence failed stage=set_check "
+                "phase=set_payload result=protocol_error\n"
+              : "[punto] Clipboard fence failed stage=set_release "
+                "phase=set_payload result=connection_closed\n";
+      expect(record.find(expected_fence) != std::string::npos &&
+                 record.find("replacement") == std::string::npos &&
+                 record.find("baseline") == std::string::npos,
+             "failed guarded fence logs stage/phase/result without content");
+    }
+    guard::reset();
+  }
+}
+
+void test_baseline_stops_on_post_pump_connection_loss() {
+  NestedXServer server = start_nested_xvfb();
+  // Site 1: post-pump connection loss when selection has no owner must not
+  // return true or touch the raw connection descriptor.
+  {
+    Connection conn = connect_to(server.display.c_str());
+    identity_fault::connection = conn.value;
+    identity_fault::inject_error = false;
+    identity_fault::owner_queries_before_error = 1;
+    identity_fault::error_delivered = false;
+    identity_fault::disconnected = false;
+    identity_fault::owner_query_after_close = false;
+    auto manager =
+        punto::ClipboardManagerTestAccess::make(conn.value, conn.screen);
+    expect(identity_fault::error_delivered && identity_fault::disconnected &&
+               !manager->is_open() && !identity_fault::owner_query_after_close,
+           "baseline fails closed after first post-pump connection loss");
+    identity_fault::connection = nullptr;
+    identity_fault::owner_queries_before_error = 0;
+  }
+
+  // Site 2: post-pump connection loss after valid non-zero TIMESTAMP confirm
+  // must stop immediately before polling the raw connection descriptor.
+  {
+    Connection external = connect_to(server.display.c_str());
+    const xcb_window_t external_window =
+        create_window(external.value, external.screen);
+    const xcb_atom_t clipboard = intern_atom(external.value, "CLIPBOARD");
+    const xcb_atom_t timestamp_atom = intern_atom(external.value, "TIMESTAMP");
+    const xcb_timestamp_t ownership_timestamp =
+        server_timestamp(external.value, external_window);
+    auto own_error = xcb_ptr(xcb_request_check(
+        external.value,
+        xcb_set_selection_owner_checked(external.value, external_window,
+                                        clipboard, ownership_timestamp)));
+    expect(!own_error && xcb_flush(external.value) > 0,
+           "publish external owner for second post-pump fault");
+    std::exception_ptr server_error;
+    std::unique_ptr<punto::ClipboardManager> manager;
+    {
+      std::jthread responder{[&] {
+        try {
+          const auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds{2};
+          bool served = false;
+          while (!served && std::chrono::steady_clock::now() < deadline) {
+            auto event = xcb_ptr(xcb_poll_for_event(external.value));
+            if (!event) {
+              pollfd descriptor{xcb_get_file_descriptor(external.value), POLLIN,
+                                0};
+              (void)::poll(&descriptor, 1, 5);
+              continue;
+            }
+            if ((event->response_type & 0x7fU) != XCB_SELECTION_REQUEST) {
+              continue;
+            }
+            const auto &request =
+                *reinterpret_cast<const xcb_selection_request_event_t *>(
+                    event.get());
+            expect(request.target == timestamp_atom,
+                   "second post-pump fixture serves TIMESTAMP");
+            const xcb_atom_t property = request.property == XCB_ATOM_NONE
+                                            ? request.target
+                                            : request.property;
+            xcb_change_property(external.value, XCB_PROP_MODE_REPLACE,
+                                request.requestor, property, XCB_ATOM_INTEGER,
+                                32, 1, &ownership_timestamp);
+            xcb_selection_notify_event_t notify{};
+            notify.response_type = XCB_SELECTION_NOTIFY;
+            notify.time = request.time;
+            notify.requestor = request.requestor;
+            notify.selection = request.selection;
+            notify.target = request.target;
+            notify.property = property;
+            xcb_send_event(
+                external.value, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
+                punto::x11_detail::selection_notify_bytes(notify).data());
+            expect(xcb_flush(external.value) > 0,
+                   "deliver non-zero TIMESTAMP before post-pump fault");
+            served = true;
+          }
+          expect(served, "serve TIMESTAMP for second post-pump fault");
+        } catch (...) {
+          server_error = std::current_exception();
+        }
+      }};
+      Connection conn = connect_to(server.display.c_str());
+      identity_fault::connection = conn.value;
+      identity_fault::inject_error = false;
+      identity_fault::owner_queries_before_error = 2;
+      identity_fault::error_delivered = false;
+      identity_fault::disconnected = false;
+      identity_fault::owner_query_after_close = false;
+      manager =
+          punto::ClipboardManagerTestAccess::make(conn.value, conn.screen);
+    }
+    if (server_error) {
+      std::rethrow_exception(server_error);
+    }
+    expect(identity_fault::error_delivered && identity_fault::disconnected &&
+               manager && !manager->is_open() &&
+               !identity_fault::owner_query_after_close,
+           "baseline fails closed after second post-pump connection loss");
+    identity_fault::connection = nullptr;
+    identity_fault::owner_queries_before_error = 0;
+    xcb_disconnect(external.value);
+  }
+}
+
+void test_set_payload_protected_cap_and_restore_budget() {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  namespace guard = publication_guard_fault;
+  NestedXServer server = start_nested_xvfb();
+
+  // 1. SetPayload caps the protected section at 10ms even under a 200ms caller
+  // deadline, logs stage/phase/result without content, releases/disconnects on
+  // timeout, and allows fresh recovery.
+  for (const auto stage : {guard::Stage::GrabStop, guard::Stage::SetStop}) {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    expect(manager->set_text(punto::Selection::Clipboard, "baseline") ==
+               punto::ClipboardResult::Ok,
+           "publish baseline before 10ms protected cap timeout");
+    const auto origin =
+        manager->get_selection_identity(punto::Selection::Clipboard);
+    expect(origin.has_value(), "capture baseline before cap timeout");
+    guard::reset(punto::ClipboardManagerTestAccess::connection(*manager));
+    guard::stage = stage;
+    guard::server = server.pid;
+    std::jthread rescue{[pid = server.pid] {
+      std::this_thread::sleep_for(150ms);
+      (void)::kill(pid, SIGCONT);
+    }};
+    StderrCapture diagnostics;
+    const auto started = Clock::now();
+    const auto publication = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, *origin,
+        manager->text_payload("secret-payload-cap"), started + 200ms);
+    const auto elapsed = Clock::now() - started;
+    const auto record = diagnostics.finish();
+    (void)::kill(server.pid, SIGCONT);
+    const bool submitted = stage == guard::Stage::SetStop;
+    const std::string_view expected_fence =
+        stage == guard::Stage::GrabStop
+            ? "[punto] Clipboard fence failed stage=grab_owner "
+              "phase=set_payload result=timeout\n"
+            : "[punto] Clipboard fence failed stage=set_release "
+              "phase=set_payload result=timeout\n";
+    expect(guard::consumed && publication.submitted == submitted &&
+               !publication.completed && !manager->is_open() && !guard::held &&
+               elapsed < 80ms &&
+               record.find(expected_fence) != std::string::npos &&
+               record.find("secret-payload-cap") == std::string::npos,
+           "SetPayload protected cap bounds stall to ~10ms with non-content "
+           "fence evidence");
+    guard::reset();
+    auto recovered = raw_manager(server.display.c_str());
+    expect(recovered->set_text(punto::Selection::Clipboard, "fresh-after-cap") ==
+                   punto::ClipboardResult::Ok &&
+               recovered->get_text(punto::Selection::Clipboard) ==
+                   std::optional<std::string>{"fresh-after-cap"},
+           "fresh manager recovers cleanly after protected cap timeout");
+  }
+
+  // 2. Pre-grab server_timestamp for an absent owner uses caller's bounded
+  // deadline outside the 10ms protected cap.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    const auto empty =
+        manager->get_selection_identity(punto::Selection::Clipboard);
+    expect(empty && empty->owner == XCB_WINDOW_NONE,
+           "absent owner before pre-grab server_timestamp test");
+    const auto conn = punto::ClipboardManagerTestAccess::connection(*manager);
+    guard::reset(conn);
+    guard::server_time_atom = intern_atom(conn, "PUNTO_SERVER_TIME");
+    punto::ClipboardManagerTestAccess::request_timeout(*manager, 10ms);
+    guard::delay_server_time_ms = 20;
+    const auto started = Clock::now();
+    const auto publication = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, *empty,
+        manager->text_payload("after-pregrab"), started + 200ms);
+    const auto elapsed = Clock::now() - started;
+    guard::reset();
+    expect(publication.submitted && publication.completed &&
+               manager->is_open() && elapsed >= 18ms &&
+               manager->get_text(punto::Selection::Clipboard) ==
+                   std::optional<std::string>{"after-pregrab"},
+           "pre-grab empty-owner timestamp runs under caller deadline outside "
+           "10ms protected cap");
+  }
+
+  // 3. Regrab after a yielded peer request keeps the same 10ms cap latched
+  // once at first grab and never extends it back to caller's 200ms deadline.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    Connection peer = connect_to(server.display.c_str());
+    const auto peer_window = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
+    const auto property = intern_atom(peer.value, "PUNTO_REGRAB_CAP_PROP");
+    expect(manager->set_text(punto::Selection::Clipboard, "old-value") ==
+               punto::ClipboardResult::Ok,
+           "publish baseline before regrab cap test");
+    const auto origin =
+        manager->get_selection_identity(punto::Selection::Clipboard);
+    expect(origin.has_value(), "capture baseline before regrab cap");
+    auto req_error = xcb_ptr(xcb_request_check(
+        peer.value,
+        xcb_convert_selection_checked(peer.value, peer_window, clipboard, utf8,
+                                      property, XCB_CURRENT_TIME)));
+    expect(!req_error, "queue peer SelectionRequest before first grab");
+    auto queued = xcb_ptr(xcb_get_input_focus_reply(
+        peer.value, xcb_get_input_focus(peer.value), nullptr));
+    expect(queued != nullptr, "server accepted queued peer request");
+    const auto conn = punto::ClipboardManagerTestAccess::connection(*manager);
+    guard::reset(conn);
+    guard::peer_window = peer_window;
+    guard::payload_property = property;
+    // Skip the yield ungrab barrier (barrier 0) and delay after the yielded
+    // peer reply completes (barrier 1) so the 10ms cap expires before regrab.
+    peer_response_fault::connection = conn;
+    peer_response_fault::barriers_before_delay = 1;
+    peer_response_fault::actual_delayed_barriers = 0;
+    peer_response_fault::actual_completed_checks = 0;
+    peer_response_fault::delay_next_barrier = true;
+    const auto started = Clock::now();
+    const auto publication = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, *origin,
+        manager->text_payload("must-not-write"), started + 200ms);
+    const auto elapsed = Clock::now() - started;
+    peer_response_fault::connection = nullptr;
+    peer_response_fault::delay_next_barrier = false;
+    expect(peer_response_fault::actual_delayed_barriers == 1 &&
+               !publication.submitted && !publication.completed &&
+               guard::grabs == 1 && guard::releases == 1 &&
+               guard::writes == 0 && !guard::held && elapsed < 80ms &&
+               punto::ClipboardManagerTestAccess::witness(*manager) == nullptr,
+           "single 10ms cap latched at first grab blocks regrab/write after "
+           "slow yield and cancels witness");
+    guard::reset();
+    expect(manager->is_open() &&
+               manager->get_text(punto::Selection::Clipboard) ==
+                   std::optional<std::string>{"old-value"},
+           "unwritten capped refusal preserves healthy manager and old value");
+    xcb_disconnect(peer.value);
+  }
+
+  // 4. Restore retains its exact guard and full timeout (never narrowed to
+  // 10ms).
+  {
+    auto manager = raw_manager(server.display.c_str(), 2);
+    expect(manager->set_text(punto::Selection::Clipboard, "saved-baseline") ==
+               punto::ClipboardResult::Ok,
+           "publish baseline before restore budget test");
+    const auto saved = manager->capture_payload(
+        punto::Selection::Clipboard, Clock::now() + 1s);
+    expect(saved && saved->payload, "capture baseline before restore test");
+    const auto published = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, saved->origin,
+        manager->text_payload("temporary"), Clock::now() + 1s);
+    expect(published.completed, "publish temporary payload before restore");
+    guard::reset(punto::ClipboardManagerTestAccess::connection(*manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    std::jthread rescue{[pid = server.pid] {
+      std::this_thread::sleep_for(25ms);
+      (void)::kill(pid, SIGCONT);
+    }};
+    const auto started = Clock::now();
+    const bool restored = manager->restore_payload_if_generation(
+        punto::Selection::Clipboard, published.generation, *saved);
+    const auto elapsed = Clock::now() - started;
+    (void)::kill(server.pid, SIGCONT);
+    expect(guard::consumed && restored && manager->is_open() &&
+               !guard::held && elapsed >= 20ms &&
+               manager->get_text(punto::Selection::Clipboard) ==
+                   std::optional<std::string>{"saved-baseline"},
+           "restore keeps its full guard timeout and is not narrowed to 10ms");
+    guard::reset();
+  }
+
+  // 5. Nested peer work during SetPayload logs phase=peer (never leaks
+  // phase=set_payload), fails closed without submitting, and cancels witness.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    Connection peer = connect_to(server.display.c_str());
+    const auto peer_window = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
+    const auto property = intern_atom(peer.value, "PUNTO_PEER_PHASE_PROP");
+    expect(manager->set_text(punto::Selection::Clipboard, "nested-old") ==
+               punto::ClipboardResult::Ok,
+           "publish baseline before nested peer phase test");
+    const auto origin =
+        manager->get_selection_identity(punto::Selection::Clipboard);
+    expect(origin.has_value(), "capture baseline before nested peer phase");
+    auto req_error = xcb_ptr(xcb_request_check(
+        peer.value,
+        xcb_convert_selection_checked(peer.value, peer_window, clipboard, utf8,
+                                      property, XCB_CURRENT_TIME)));
+    auto destroy_error = xcb_ptr(xcb_request_check(
+        peer.value, xcb_destroy_window_checked(peer.value, peer_window)));
+    expect(!req_error && !destroy_error,
+           "queue peer SelectionRequest then destroy peer window");
+    const auto conn = punto::ClipboardManagerTestAccess::connection(*manager);
+    peer_response_fault::connection = conn;
+    peer_response_fault::requestor = peer_window;
+    peer_response_fault::actual_bad_windows = 0;
+    peer_response_fault::corruption = peer_response_fault::Corruption::Opcode;
+    StderrCapture diagnostics;
+    const auto publication = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, *origin,
+        manager->text_payload("secret-nested-payload"), Clock::now() + 200ms);
+    const auto record = diagnostics.finish();
+    const auto bad_windows = peer_response_fault::actual_bad_windows;
+    peer_response_fault::connection = nullptr;
+    peer_response_fault::requestor = XCB_WINDOW_NONE;
+    peer_response_fault::corruption = peer_response_fault::Corruption::None;
+    expect(bad_windows > 0 && !publication.submitted &&
+               !publication.completed && !manager->is_open() &&
+               punto::ClipboardManagerTestAccess::witness(*manager) ==
+                   nullptr &&
+               record.find("[punto] Clipboard fence failed stage=peer_check "
+                           "phase=peer result=protocol_error\n") !=
+                   std::string::npos &&
+               record.find("phase=set_payload") == std::string::npos &&
+               record.find("secret-nested-payload") == std::string::npos &&
+               record.find("nested-old") == std::string::npos,
+           "nested peer failure during SetPayload reports phase=peer without "
+           "leaking SetPayload phase or payload content");
+    xcb_disconnect(peer.value);
+  }
+
+  // 6. SetPayload protected cap respects min(timeout_, 10ms) and refuses
+  // cleanly before grabbing when timeout_ is 0ms.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    expect(manager->set_text(punto::Selection::Clipboard, "zero-cap-old") ==
+               punto::ClipboardResult::Ok,
+           "publish baseline before zero-timeout cap test");
+    const auto origin =
+        manager->get_selection_identity(punto::Selection::Clipboard);
+    expect(origin.has_value(), "capture baseline before zero-timeout cap");
+    guard::reset(punto::ClipboardManagerTestAccess::connection(*manager));
+    punto::ClipboardManagerTestAccess::request_timeout(*manager, 0ms);
+    const auto publication = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, *origin,
+        manager->text_payload("must-not-grab"), Clock::now() + 200ms);
+    expect(!publication.submitted && !publication.completed &&
+               guard::grabs == 0 && guard::writes == 0 && !guard::held &&
+               manager->is_open() &&
+               punto::ClipboardManagerTestAccess::witness(*manager) == nullptr,
+           "SetPayload cap honors timeout_ < 10ms without grabbing on 0ms");
     guard::reset();
   }
 }
@@ -6451,6 +7052,16 @@ int main(int argc, char **argv) {
         test_context_bound_concurrent_requests_deliver_to_both_clients();
       } else if (selected == "deferred-request-lifetime") {
         test_deferred_request_lifetime_and_fresh_recovery();
+      } else if (selected == "preexisting-baseline") {
+        test_preexisting_owner_has_timestamp_fenced_baseline();
+      } else if (selected == "preexisting-baseline-nonzero") {
+        check_preexisting_owner_timestamp(false);
+      } else if (selected == "preexisting-baseline-zero") {
+        check_preexisting_owner_timestamp(true);
+      } else if (selected == "preexisting-baseline-malformed") {
+        test_preexisting_owner_malformed_timestamp_fails();
+      } else if (selected == "baseline-pump-close") {
+        test_baseline_stops_on_post_pump_connection_loss();
       } else if (selected == "baseline-without-timestamp") {
         test_preexisting_owner_without_timestamp_uses_local_fence();
       } else if (selected == "identity-without-payload") {
@@ -6536,6 +7147,8 @@ int main(int argc, char **argv) {
         test_conditional_publication_readmission_refusals();
       } else if (selected == "publication-timestamp-reader") {
         test_conditional_publication_timestamp_services_other_selection();
+      } else if (selected == "publication-protected-cap") {
+        test_set_payload_protected_cap_and_restore_budget();
       } else {
         throw std::runtime_error{"unknown focused test"};
       }
@@ -6552,6 +7165,8 @@ int main(int argc, char **argv) {
     run("delivery", test_delivery_receipts_and_targets);
     run("preexisting-baseline",
         test_preexisting_owner_has_timestamp_fenced_baseline);
+    run("baseline-pump-close",
+        test_baseline_stops_on_post_pump_connection_loss);
     run("baseline-without-timestamp",
         test_preexisting_owner_without_timestamp_uses_local_fence);
     run("identity-without-payload",
@@ -6610,6 +7225,8 @@ int main(int argc, char **argv) {
         test_conditional_publication_readmission_refusals);
     run("publication-timestamp-reader",
         test_conditional_publication_timestamp_services_other_selection);
+    run("publication-protected-cap",
+        test_set_payload_protected_cap_and_restore_budget);
     run("publication-grab-uncertain", [] {
       test_conditional_publication_uncertainty_releases_server(
           publication_guard_fault::Stage::GrabStop);

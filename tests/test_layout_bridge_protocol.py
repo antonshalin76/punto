@@ -56,6 +56,8 @@ class LayoutBridgeProtocolTest(unittest.TestCase):
                          ("sutsiis", "ustssottuiiiiissy"))
         self.assertEqual(method_signature(peer, "ConfirmTerminalWord"),
                          ("sutsiis", "ustssottuiiiiiss"))
+        self.assertEqual(method_signature(peer, "ConfirmInsertedBody"),
+                         ("sutsiis", "ustssottuiiiiiss"))
         self.assertEqual(method_signature(extension, "Switch"),
                          ("sssststttyy", "usstty"))
         self.assertEqual(method_signature(peer, "Switch"),

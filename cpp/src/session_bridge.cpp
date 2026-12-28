@@ -649,47 +649,52 @@ private:
       g_object_unref(invocation);
     }
   };
+  struct InvocationDeleter {
+    void operator()(GDBusMethodInvocation *invocation) const {
+      g_object_unref(invocation);
+    }
+  };
+  using InvocationPtr =
+      std::unique_ptr<GDBusMethodInvocation, InvocationDeleter>;
   struct Forward {
     SessionBridge *owner;
     GDBusConnection *connection;
-    GDBusMethodInvocation *invocation;
+    InvocationPtr invocation;
     GCancellable *cancel = g_cancellable_new();
     bool state;
     guint64 deadline;
     std::string extension, digest;
-    Forward(SessionBridge *self, GDBusConnection *peer,
-            GDBusMethodInvocation *request, bool is_state, guint64 expires,
-            std::string_view instance, std::string_view payload)
-        : owner(self), connection(peer), invocation(request), state(is_state),
-          deadline(expires), extension(instance), digest(payload) {
+    Forward(SessionBridge *self, GDBusConnection *peer, InvocationPtr request,
+            bool is_state, guint64 expires, std::string_view instance,
+            std::string_view payload)
+        : owner(self), connection(peer), invocation(std::move(request)),
+          state(is_state), deadline(expires), extension(instance),
+          digest(payload) {
       g_object_ref(connection);
-      g_object_ref(invocation);
     }
     ~Forward() {
       g_object_unref(cancel);
-      g_object_unref(invocation);
+      invocation.reset();
       g_object_unref(connection);
     }
   };
   struct HeldState {
     SessionBridge *owner;
     GDBusConnection *connection;
-    GDBusMethodInvocation *invocation;
+    InvocationPtr invocation;
     std::string client;
     guint64 deadline;
     guint timer = 0;
-    HeldState(SessionBridge *self, GDBusConnection *peer,
-              GDBusMethodInvocation *request, std::string client_id,
-              guint64 expires)
-        : owner(self), connection(peer), invocation(request),
+    HeldState(SessionBridge *self, GDBusConnection *peer, InvocationPtr request,
+              std::string client_id, guint64 expires)
+        : owner(self), connection(peer), invocation(std::move(request)),
           client(std::move(client_id)), deadline(expires) {
       g_object_ref(connection);
-      g_object_ref(invocation);
     }
     ~HeldState() {
       if (timer != 0)
         g_source_remove(timer);
-      g_object_unref(invocation);
+      invocation.reset();
       g_object_unref(connection);
     }
   };
@@ -706,7 +711,7 @@ private:
   void start_rebind();
   void complete_rebind(const RebindCall &call, GVariant *reply);
   void hold_state_read(GDBusConnection *connection, const char *client,
-                       guint64 deadline, GDBusMethodInvocation *invocation);
+                       guint64 deadline, InvocationPtr invocation);
   void expire_held_state(GDBusConnection *connection);
   void cancel_held_states(guint outcome);
   void resume_held_reads();
@@ -720,10 +725,10 @@ private:
                      GVariant *parameters, GDBusMethodInvocation *invocation);
   void call_extension(GDBusConnection *connection, const char *method,
                       GVariant *parameters, guint64 deadline,
-                      GDBusMethodInvocation *invocation,
+                      InvocationPtr invocation,
                       std::string_view extension = {},
                       std::string_view digest = {});
-  void complete_extension(const Forward &call, GVariant *reply);
+  void complete_extension(Forward &call, GVariant *reply);
   void handle_observer(const gchar *sender, const gchar *method,
                        GVariant *parameters, GDBusMethodInvocation *invocation);
   bool call_observer_step(ObserverCall &call);
@@ -1452,10 +1457,11 @@ void SessionBridge::complete_rebind(const RebindCall &call, GVariant *reply) {
 
 void SessionBridge::hold_state_read(GDBusConnection *connection,
                                     const char *client, guint64 deadline,
-                                    GDBusMethodInvocation *invocation) {
+                                    InvocationPtr invocation) {
   auto &peer = connections_.at(connection);
-  auto held = std::make_unique<HeldState>(this, connection, invocation,
-                                          std::string(client), deadline);
+  auto held =
+      std::make_unique<HeldState>(this, connection, std::move(invocation),
+                                  std::string(client), deadline);
   GSource *timer = g_timeout_source_new(100);
   g_source_set_ready_time(timer, static_cast<gint64>(deadline));
   g_source_set_callback(
@@ -1482,7 +1488,7 @@ void SessionBridge::expire_held_state(GDBusConnection *connection) {
   if (stopping_ || g_dbus_connection_is_closed(connection))
     return;
   g_dbus_method_invocation_return_value(
-      held->invocation,
+      held->invocation.release(),
       get_state_failure(kOutcomeDeadlineExpired, helper_id_));
 }
 
@@ -1497,7 +1503,7 @@ void SessionBridge::cancel_held_states(guint outcome) {
   for (auto &held : held_states) {
     if (!g_dbus_connection_is_closed(held->connection)) {
       g_dbus_method_invocation_return_value(
-          held->invocation, get_state_failure(outcome, helper_id_));
+          held->invocation.release(), get_state_failure(outcome, helper_id_));
     }
   }
 }
@@ -1525,33 +1531,35 @@ void SessionBridge::resume_held_reads() {
       continue;
     if (stopping_) {
       g_dbus_method_invocation_return_value(
-          held->invocation, get_state_failure(kOutcomeLocked, helper_id_));
+          held->invocation.release(),
+          get_state_failure(kOutcomeLocked, helper_id_));
       continue;
     }
     if (now_us() >= held->deadline) {
       g_dbus_method_invocation_return_value(
-          held->invocation,
+          held->invocation.release(),
           get_state_failure(kOutcomeDeadlineExpired, helper_id_));
       continue;
     }
     const bool active = authority_current(held->deadline);
     if (now_us() >= held->deadline) {
       g_dbus_method_invocation_return_value(
-          held->invocation,
+          held->invocation.release(),
           get_state_failure(kOutcomeDeadlineExpired, helper_id_));
       continue;
     }
     if (!active) {
       request_stop(true);
       g_dbus_method_invocation_return_value(
-          held->invocation, get_state_failure(kOutcomeLocked, helper_id_));
+          held->invocation.release(),
+          get_state_failure(kOutcomeLocked, helper_id_));
       continue;
     }
     call_extension(
         held->connection, "GetState",
         g_variant_new("(sst)", helper_id_.c_str(), held->client.c_str(),
                       held->deadline),
-        held->deadline, held->invocation);
+        held->deadline, std::move(held->invocation));
   }
 }
 
@@ -1592,8 +1600,7 @@ gboolean SessionBridge::stop_signal(gpointer data) {
 
 void SessionBridge::call_extension(GDBusConnection *connection,
                                    const char *method, GVariant *parameters,
-                                   guint64 deadline,
-                                   GDBusMethodInvocation *invocation,
+                                   guint64 deadline, InvocationPtr invocation,
                                    std::string_view extension,
                                    std::string_view digest) {
   if (g_variant_is_floating(parameters))
@@ -1603,7 +1610,7 @@ void SessionBridge::call_extension(GDBusConnection *connection,
   if (timeout <= 0) {
     g_variant_unref(parameters);
     g_dbus_method_invocation_return_value(
-        invocation,
+        invocation.release(),
         state ? get_state_failure(kOutcomeDeadlineExpired, helper_id_)
               : operation_failure(kOutcomeDeadlineExpired, extension, digest));
     return;
@@ -1611,11 +1618,12 @@ void SessionBridge::call_extension(GDBusConnection *connection,
   if (pending_forwards_ >= kMaxConnections) {
     g_variant_unref(parameters);
     g_dbus_method_invocation_return_dbus_error(
-        invocation, "org.punto.Switcher.Error.Busy", "forward limit reached");
+        invocation.release(), "org.punto.Switcher.Error.Busy",
+        "forward limit reached");
     return;
   }
-  auto *call = new Forward(this, connection, invocation, state, deadline,
-                           extension, digest);
+  auto *call = new Forward(this, connection, std::move(invocation), state,
+                           deadline, extension, digest);
   ++activity_generation_;
   cancel_rebind();
   auto &peer = connections_.at(connection);
@@ -1641,7 +1649,7 @@ void SessionBridge::call_extension(GDBusConnection *connection,
   g_variant_unref(parameters);
 }
 
-void SessionBridge::complete_extension(const Forward &call, GVariant *reply) {
+void SessionBridge::complete_extension(Forward &call, GVariant *reply) {
   const auto peer = connections_.find(call.connection);
   if (peer == connections_.end() || peer->second.forward_cancel != call.cancel)
     return;
@@ -1651,22 +1659,23 @@ void SessionBridge::complete_extension(const Forward &call, GVariant *reply) {
     return;
   if (reply == nullptr) {
     g_dbus_method_invocation_return_value(
-        call.invocation, call.state
-                             ? get_state_failure(kOutcomeHopUnknown, helper_id_)
-                             : operation_failure(kOutcomeHopUnknown,
-                                                 call.extension, call.digest));
+        call.invocation.release(),
+        call.state ? get_state_failure(kOutcomeHopUnknown, helper_id_)
+                   : operation_failure(kOutcomeHopUnknown, call.extension,
+                                       call.digest));
     return;
   }
   if (call.state) {
     if (!authority_current()) {
       g_dbus_method_invocation_return_value(
-          call.invocation, get_state_failure(kOutcomeLocked, helper_id_));
+          call.invocation.release(),
+          get_state_failure(kOutcomeLocked, helper_id_));
       request_stop(true);
       return;
     }
     if (now_us() >= call.deadline) {
       g_dbus_method_invocation_return_value(
-          call.invocation,
+          call.invocation.release(),
           get_state_failure(kOutcomeDeadlineExpired, helper_id_));
       return;
     }
@@ -1688,7 +1697,7 @@ void SessionBridge::complete_extension(const Forward &call, GVariant *reply) {
           (outcome == kOutcomeHelperStale ||
            extension_instance_ == extension)));
     g_dbus_method_invocation_return_value(
-        call.invocation,
+        call.invocation.release(),
         valid ? g_variant_new("(usssttty)", outcome, helper_id_.c_str(),
                               extension, lease, lease_expiry, source_generation,
                               state_generation, role)
@@ -1700,7 +1709,7 @@ void SessionBridge::complete_extension(const Forward &call, GVariant *reply) {
   // Applied is an operation fact, not permission for a new request or lease.
   const bool restart = operation_requires_restart(reply, extension_instance_);
   g_dbus_method_invocation_return_value(
-      call.invocation,
+      call.invocation.release(),
       valid_operation_reply(reply, extension_instance_, call.digest)
           ? reply
           : operation_failure(kOutcomeHopUnknown, call.extension, call.digest));
@@ -2146,12 +2155,12 @@ void SessionBridge::handle_method(GDBusConnection *connection,
       return;
     }
     if (rebind_call_ != nullptr) {
-      hold_state_read(connection, client, deadline, invocation);
+      hold_state_read(connection, client, deadline, InvocationPtr(invocation));
       return;
     }
     call_extension(connection, "GetState",
                    g_variant_new("(sst)", helper_id_.c_str(), client, deadline),
-                   deadline, invocation);
+                   deadline, InvocationPtr(invocation));
     return;
   }
 
@@ -2204,7 +2213,7 @@ void SessionBridge::handle_method(GDBusConnection *connection,
       return;
     }
     call_extension(connection, "Switch", g_variant_ref(parameters), deadline,
-                   invocation, extension, digest);
+                   InvocationPtr(invocation), extension, digest);
     return;
   }
 
@@ -2241,7 +2250,7 @@ void SessionBridge::handle_method(GDBusConnection *connection,
       return;
     }
     call_extension(connection, "GetOperation", g_variant_ref(parameters),
-                   deadline, invocation, extension, digest);
+                   deadline, InvocationPtr(invocation), extension, digest);
     return;
   }
 

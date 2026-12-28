@@ -1178,7 +1178,9 @@ def check_extension_lifecycle_rebind(helper: Path, extension: FakeExtension,
             None, "/org/gnome/Shell", "org.gnome.Shell.Extensions",
             "ExtensionStateChanged", GLib.Variant("(sa{sv})", (
                 "punto-input-source@antonshalin76", {"state": GLib.Variant("d", 1.0)})))
-        process.wait(timeout=2)
+        _, errors = process.communicate(timeout=2)
+        if "Sanitizer:" in errors or "runtime error:" in errors:
+            raise RuntimeError(f"observer shutdown diagnostics: {errors[:1200]}")
         if process.returncode != 1 or len(extension.calls) != before:
             raise RuntimeError(
                 f"pre-bind authority drift bound or retained helper: "

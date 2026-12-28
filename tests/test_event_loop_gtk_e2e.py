@@ -2202,14 +2202,17 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertNotIn("Word edit dispatch status=", self.harness.diagnostic())
 
     def test_x11_refresh_preserves_runtime_disable(self) -> None:
+        def diagnostic() -> str:
+            return bytes(self.harness.stderr).decode("utf-8", errors="replace")
+
         self.prepare_word_editor()
         self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
         config_generation = self.stats_fields()[1]["config_generation"]
         self.pump_until(
-            lambda: "Configuration reloaded:" in self.harness.diagnostic(),
+            lambda: "Configuration reloaded:" in diagnostic(),
             "initial config diagnostic delivered",
         )
-        config_loads = self.harness.diagnostic().count("Configuration reloaded:")
+        config_loads = diagnostic().count("Configuration reloaded:")
         block = pathlib.Path("/run/punto-e2e-block-refresh")
         blocked = pathlib.Path("/run/punto-e2e-refresh-blocked")
         self.addCleanup(block.unlink, missing_ok=True)
@@ -2217,16 +2220,16 @@ class EventLoopGtkE2E(unittest.TestCase):
         block.touch(mode=0o600)
         self.pump_until(blocked.exists, "periodic session refresh held", timeout=4.5)
         progress = int(self.stats_fields()[1]["x11_last_progress_ms"])
-        snapshots = self.harness.diagnostic().count("[fixture] session_snapshot")
+        snapshots = diagnostic().count("[fixture] session_snapshot")
         self.set_desktop_layout(1)
         self.assertEqual(self.keyboard_group(), 1)
         block.unlink()
         self.pump_until(
-            lambda: self.harness.diagnostic().count("[fixture] session_snapshot") > snapshots,
+            lambda: diagnostic().count("[fixture] session_snapshot") > snapshots,
             "fresh actual session snapshot after releasing refresh",
         )
         self.assertEqual(
-            self.harness.diagnostic().rsplit("[fixture] session_snapshot group=", 1)[1][0],
+            diagnostic().rsplit("[fixture] session_snapshot group=", 1)[1][0],
             "1", "session refresh must sample current XKB, not a startup constant",
         )
         self.pump_until(
@@ -2240,14 +2243,14 @@ class EventLoopGtkE2E(unittest.TestCase):
         )
         self.assertEqual(ipc_request(b"GET_STATUS\n"), b"OK DISABLED\n")
         self.assertEqual(self.stats_fields()[1]["config_generation"], config_generation)
-        self.assertEqual(self.harness.diagnostic().count("Configuration reloaded:"), config_loads)
+        self.assertEqual(diagnostic().count("Configuration reloaded:"), config_loads)
         self.harness.type_word("hello")
         self.pump_until(lambda: self.entry.get_text() == "руддщ", "Russian source")
         self.harness.send_key(KEY_SPACE)
         self.pump_until(lambda: self.entry.get_text() == "руддщ ", "auto stays off")
         self.pump_for(0.2)
         self.assertEqual(self.entry.get_text(), "руддщ ")
-        self.assertNotIn("Word edit dispatch status=", self.harness.diagnostic())
+        self.assertNotIn("Word edit dispatch status=", diagnostic())
 
     def test_config_publication_failure_preserves_runtime_and_recovers(self) -> None:
         self.prepare_word_editor()

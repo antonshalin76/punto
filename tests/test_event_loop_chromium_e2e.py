@@ -127,8 +127,11 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                                                separator + "after")
                 contents = ('<b>before</b>' + separator + source + separator +
                             '<i>after</i>')
-            first_control = ('<div id="a" contenteditable="true" role="textbox" '
-                             'aria-multiline="true" tabindex="0" '
+            role_attrs = ('role="combobox" aria-expanded="false"'
+                          if self._testMethodName.endswith("_combobox")
+                          else 'role="textbox"')
+            first_control = ('<div id="a" contenteditable="true" ' + role_attrs +
+                             ' aria-multiline="true" tabindex="0" '
                              'style="white-space:pre-wrap;margin:20px;font-size:24px">' +
                              contents + '</div>')
         elif self._testMethodName in layout_sources:
@@ -171,6 +174,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_automatic_layout_trimmed_space",
                 "test_contenteditable_paragraph_trimmed_space_undo",
                 "test_contenteditable_paragraph_trimmed_space_manual",
+                "test_contenteditable_paragraph_trimmed_space_manual_combobox",
                 "test_contenteditable_paragraph_case_xinput_refusal",
                 "test_contenteditable_paragraph_case_xinput_focus_change_refuses",
                 "test_contenteditable_paragraph_case_xinput_caret_move_refuses",
@@ -775,6 +779,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def test_contenteditable_paragraph_automatic_layout(self):
         self.check_paragraph_automatic_layout(undo=False)
 
+    def test_contenteditable_paragraph_automatic_layout_combobox(self):
+        self.check_paragraph_automatic_layout(undo=False)
+
     def test_contenteditable_paragraph_automatic_layout_trimmed_space(self):
         self.check_paragraph_automatic_layout(undo=False, trimmed=True)
 
@@ -782,6 +789,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.check_paragraph_automatic_layout(undo=True, trimmed=True)
 
     def test_contenteditable_paragraph_trimmed_space_manual(self):
+        self.check_paragraph_trimmed_space_manual()
+
+    def test_contenteditable_paragraph_trimmed_space_manual_combobox(self):
+        self.check_paragraph_trimmed_space_manual()
+
+    def check_paragraph_trimmed_space_manual(self):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
         helper_pid = self.session_bridge_process.pid

@@ -760,7 +760,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                           return;
                         }
                         self->metadata([self, role](Meta meta) {
-                          if (role == 79 && meta.count > 0 &&
+                          // Chromium exposes rich editors as ENTRY (79) or
+                          // editable COMBO_BOX (11) when suggestions are enabled.
+                          if ((role == 79 || role == 11) && meta.count > 0 &&
                               (self->request.scope == AccessibleScope::Word ||
                                self->request.scope == AccessibleScope::Range ||
                                self->request.scope ==

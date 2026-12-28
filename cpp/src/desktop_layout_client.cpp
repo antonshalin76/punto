@@ -718,9 +718,9 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
        value.range.end - value.range.start <= kAccessibleRangeCharacters &&
        lower_hex(value.range.sha256, 64));
   const bool typing_position_initial_valid =
-      value.initial_caret == value.caret ||
-      (value.initial_caret == value.caret - 1 &&
-       value.caret == value.character_count && value.caret > 0 &&
+      !typing_position || value.initial_caret == value.caret ||
+      (value.caret > 0 && value.initial_caret == value.caret - 1 &&
+       value.caret == value.character_count &&
        value.selection_start == value.caret &&
        value.selection_end == value.caret);
   if (value.provider_pid != provider_pid || value.bus_epoch == 0 ||

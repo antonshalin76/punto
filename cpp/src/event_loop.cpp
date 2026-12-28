@@ -3530,7 +3530,15 @@ void EventLoop::process_pending_word_edit() {
           request.operation == WordEditOperation::CurrentWordCase;
     }
   } else {
-    if (corrected_word) {
+    if (corrected_word && outcome.status == WordEditStatus::Rejected &&
+        outcome.retry_policy == WordEditRetryPolicy::Never &&
+        !outcome.terminal_history) {
+      // A nonretryable GUI automatic refusal disproves the queued suffix
+      // position; retire pending history, results, and stale tail before
+      // draining fresh input.
+      reset_async_state();
+      buffer_.reset_all();
+    } else if (corrected_word) {
       for (auto &word : word_history_)
         if (word.id == *corrected_word) {
           if (outcome.status == WordEditStatus::Rejected &&

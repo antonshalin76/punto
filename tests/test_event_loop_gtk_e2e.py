@@ -4707,6 +4707,12 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assert_auto_waits_for_caret_after_preceding_word(1)
 
     def test_auto_refuses_flat_typing_position_retry_caret_move(self) -> None:
+        self.assert_auto_refuses_moved_duplicate(1)
+
+    def test_auto_retires_entire_burst_on_stale_position(self) -> None:
+        self.assert_auto_refuses_moved_duplicate(2)
+
+    def assert_auto_refuses_moved_duplicate(self, count: int) -> None:
         import gi
         gi.require_version("Atk", "1.0")
         from gi.repository import Atk
@@ -4719,13 +4725,15 @@ class EventLoopGtkE2E(unittest.TestCase):
                     widget = self.get_widget()
                     if widget is None:
                         return -1
-                    if (widget.get_text() == "before ghbdtn ghbdtn " and
-                            widget.get_position() == 14 and
+                    expected_text = "before " + "ghbdtn " * (widget.count + 1)
+                    expected_position = 7 * (widget.count + 1)
+                    if (widget.get_text() == expected_text and
+                            widget.get_position() == expected_position and
                             not widget.get_selection_bounds() and
                             not widget.moved):
                         widget.moved = True
                         widget.set_position(-1)
-                        return 14
+                        return expected_position
                     return widget.get_position()
 
             class MovingEntry(Gtk.Entry):
@@ -4737,6 +4745,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.remove(self.entry)
         self.entry = type(self)._moving_typing_position_entry()
         self.entry.moved = False
+        self.entry.count = count
         self.window.add(self.entry)
         self.window.show_all()
         self.entry.grab_focus()
@@ -4744,20 +4753,34 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.prepare_word_editor()
         self.entry.set_text("before ghbdtn ")
         self.entry.set_position(7)
-        self.harness.type_word("ghbdtn")
-        self.pump_until(lambda: self.entry.get_text() == "before ghbdtnghbdtn ",
-                        "typed word before existing duplicate")
-        self.harness.send_key(KEY_SPACE)
+        expected_text = "before " + "ghbdtn " * (count + 1)
+        if count == 1:
+            self.harness.type_word("ghbdtn")
+            self.pump_until(lambda: self.entry.get_text() == "before ghbdtnghbdtn ",
+                            "typed word before existing duplicate")
+            self.harness.send_key(KEY_SPACE)
+        else:
+            self.send_text_batch("ghbdtn " * count)
         self.pump_until(
             lambda: int(self.stats_fields()[1]["word_dispatches"]) > 0
             or "Word edit dispatch status=0" in self.harness.diagnostic(),
             "flat TypingPosition retry refusal",
         )
+        self.pump_until(
+            lambda: self.stats_fields()[1]["analysis_outstanding"] == "0"
+            and self.stats_fields()[1]["pending_words"] == "0",
+            "stale burst retired after refusal",
+        )
+        self.pump_for(0.2)
         self.assertTrue(self.entry.moved)
         self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 0)
-        self.assertEqual(self.entry.get_text(), "before ghbdtn ghbdtn ")
-        self.assertEqual(self.entry.get_position(), 21)
+        self.assertEqual(self.entry.get_text(), expected_text)
+        self.assertEqual(self.entry.get_position(), len(expected_text))
         self.assertEqual(self.keyboard_group(), 0)
+        self.assertIn("retry_policy=0", self.harness.diagnostic())
+        self.assertEqual(
+            self.harness.diagnostic().count("Word edit dispatch status="), 1
+        )
         self.harness.type_word("test")
         self.harness.send_key(KEY_SPACE)
         self.pump_until(lambda: self.entry.get_text().endswith("test "),
@@ -4767,15 +4790,17 @@ class EventLoopGtkE2E(unittest.TestCase):
             "analysis drained after stale refusal",
         )
         self.pump_for(0.15)
-        self.assertEqual(self.entry.get_text(), "before ghbdtn ghbdtn test ")
+        self.assertEqual(self.entry.get_text(), expected_text + "test ")
         self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 0)
         self.assertEqual(self.keyboard_group(), 0)
         self.assertIn("retry_policy=0", self.harness.diagnostic())
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_SPACE)
         self.wait_word_dispatches(1, "subsequent fresh valid AUTO succeeds")
-        self.assertEqual(self.entry.get_text(), "before ghbdtn ghbdtn test привет ")
-        self.assertEqual(self.entry.get_position(), 33)
+        self.assertEqual(self.entry.get_text(), expected_text + "test привет ")
+        self.assertEqual(
+            self.entry.get_position(), len(expected_text) + len("test привет ")
+        )
         self.assertEqual(self.keyboard_group(), 1)
 
     def assert_refuses_range_or_selection_move_during_read(self, explicit: bool) -> None:

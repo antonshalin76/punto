@@ -3895,7 +3895,27 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         return outcome;
       }
       outcome.rejection_stage = "selection_prepare";
-      if (!context_matches() || !editor_matches()) {
+      // Focus spans paragraphs. Authorize this stroke against the settled
+      // caret after the last blocking setup, before it can create a selection.
+      const auto ready = desktop_layout_->observe_editor(
+          lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
+          std::nullopt, AccessibleScope::Range);
+      if (ready.status != AccessibleStatus::Observed || !lease->valid() ||
+          ready.bus_epoch != initial_editor->bus_epoch ||
+          ready.focus_generation != initial_editor->focus_generation ||
+          ready.registry_owner != initial_editor->registry_owner ||
+          ready.provider_pid != initial_editor->provider_pid ||
+          ready.provider != initial_editor->provider ||
+          ready.token != initial_editor->token ||
+          ready.object != initial_editor->object ||
+          ready.caret != initial_editor->caret ||
+          ready.selection_start != initial_editor->selection_start ||
+          ready.selection_end != initial_editor->selection_end ||
+          ready.range.start < 0 ||
+          ready.range.start != initial_editor->range.start ||
+          ready.range.end != initial_editor->range.end ||
+          ready.range.sha256 != initial_editor->range.sha256 ||
+          !context_matches()) {
         log_selection_refusal("context", i);
         return outcome;
       }

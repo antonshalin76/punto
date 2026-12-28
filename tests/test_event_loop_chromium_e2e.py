@@ -170,6 +170,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_trimmed_space_manual",
                 "test_contenteditable_paragraph_case_xinput_refusal",
                 "test_contenteditable_paragraph_case_xinput_focus_change_refuses",
+                "test_contenteditable_paragraph_case_xinput_caret_move_refuses",
                 "test_contenteditable_paragraph_trimmed_space_long_word",
                 "test_contenteditable_paragraph_trimmed_space_mixed_raw_keys",
             }:
@@ -902,7 +903,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
-    def test_contenteditable_paragraph_case_xinput_focus_change_refuses(self):
+    def check_paragraph_case_xinput_in_flight_refuses(
+        self, *, move_in_flight, wait_moved, assert_after_refusal
+    ):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
         helper_pid = self.session_bridge_process.pid
@@ -928,32 +931,62 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         markers["arm-xi-timing"].touch(mode=0o600)
         self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
         self.pump_until(markers["during-xi"].exists, "same-layout paragraph XI in flight")
-        self.xdo("key", "Tab", "End")
-        self.pump_until(lambda: self.browser_state()[3:7] == ["other", 5, 5, "b"],
-                        "focus moved to field B with collapsed caret before XI release")
+        move_in_flight()
+        wait_moved()
         markers["release-xi"].touch(mode=0o600)
         self.pump_until(
             lambda: "Word edit dispatch status=0 rejection_stage=selection_prepare"
             in self.full_diagnostic()[diag:],
-            "stale focus after XI preparation refused before first selection stroke",
+            "stale context after XI preparation refused before first selection stroke",
         )
         self.wait_for_fresh_dom(self.browser_state()[-1], "fresh DOM after XI refusal")
         slice_diag = self.full_diagnostic()[diag:]
         self.assertNotIn("[punto-e2e] paste_source_validation ", slice_diag)
         self.assertNotIn("[punto-e2e] clipboard_publish ", slice_diag)
-        self.assertEqual(self.browser_state()[0], "before ghbdtn ")
-        self.assertEqual(self.browser_state()[3:7], ["other", 5, 5, "b"])
-        self.harness.type_word("x")
-        self.pump_until(lambda: self.browser_state()[3:7] == ["otherx", 6, 6, "b"],
-                        "next key appends to field B without overwriting")
-        self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+        assert_after_refusal()
         self.assertEqual(self.dispatches(), 0)
         self.assertEqual(self.keyboard_group(), 0)
-        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertEqual(self.session_bridge_process.pid, helper_pid)
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
+
+    def test_contenteditable_paragraph_case_xinput_focus_change_refuses(self):
+        def assert_after_refusal():
+            self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+            self.assertEqual(self.browser_state()[3:7], ["other", 5, 5, "b"])
+            self.harness.type_word("x")
+            self.pump_until(lambda: self.browser_state()[3:7] == ["otherx", 6, 6, "b"],
+                            "next key appends to field B without overwriting")
+            self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+
+        self.check_paragraph_case_xinput_in_flight_refuses(
+            move_in_flight=lambda: self.xdo("key", "Tab", "End"),
+            wait_moved=lambda: self.pump_until(
+                lambda: self.browser_state()[3:7] == ["other", 5, 5, "b"],
+                "focus moved to field B with collapsed caret before XI release",
+            ),
+            assert_after_refusal=assert_after_refusal,
+        )
+
+    def test_contenteditable_paragraph_case_xinput_caret_move_refuses(self):
+        def assert_after_refusal():
+            self.assertEqual(self.browser_state()[:3], ["before ghbdtn ", 6, 6])
+            self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+            self.harness.type_word("x")
+            self.pump_until(lambda: self.browser_state()[:3] == ["beforex ghbdtn ", 7, 7],
+                            "next key appends at moved caret without overwriting")
+            self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+
+        self.check_paragraph_case_xinput_in_flight_refuses(
+            move_in_flight=lambda: self.xdo("key", "ctrl+Left", "Left"),
+            wait_moved=lambda: self.pump_until(
+                lambda: self.browser_state()[:3] == ["before ghbdtn ", 6, 6],
+                "caret moved within paragraph before XI release",
+            ),
+            assert_after_refusal=assert_after_refusal,
+        )
 
     def test_contenteditable_paragraph_trimmed_space_long_word(self):
         clipboard = self.plain_clipboard_snapshot()

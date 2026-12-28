@@ -863,6 +863,38 @@ def peer_rebind_and_body_check(socket_path: str, helper_id: str,
         raise RuntimeError("ObserveTypingPosition accepted wrong wire signature")
     except GLib.Error:
         pass
+    identity = "ef" * 32
+    for args, expected in (
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, "", -1, -1, "", ""), 1),
+            ((helper_id, os.getpid(), monotonic_us() - 1, token, -1, -1, "", ""), 3),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, "bad", -1, -1, "", ""), 2),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, 0, 4, sha, "bad"), 2),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, -1, -1, "", identity), 2)):
+        legacy = c1.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ObserveSelection",
+            GLib.Variant("(sutsiiss)", args),
+            GLib.VariantType("(ustssottuiiiiisss)"),
+            Gio.DBusCallFlags.NONE, 300, None).unpack()
+        if (legacy[0] != expected or legacy[1] != helper_id or
+                legacy[14] or legacy[15] or legacy[16]):
+            raise RuntimeError(f"ObserveSelection mismatch for {args!r}: {legacy!r}")
+        reply = c1.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ObserveSelectionPosition",
+            GLib.Variant("(sutsiiss)", args),
+            GLib.VariantType("(ustssottuiiiiisssoi)"),
+            Gio.DBusCallFlags.NONE, 300, None).unpack()
+        if (reply[0] != expected or reply[1] != helper_id or
+                reply[14] or reply[15] or reply[16] or
+                reply[17] != "/" or reply[18] != -1):
+            raise RuntimeError(f"ObserveSelectionPosition mismatch for {args!r}: {reply!r}")
+    try:
+        c1.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ObserveSelectionPosition",
+            GLib.Variant("(sutsiis)", (helper_id, os.getpid(), monotonic_us() + 300_000, token, -1, -1, "")),
+            None, Gio.DBusCallFlags.NONE, 300, None)
+        raise RuntimeError("ObserveSelectionPosition accepted wrong wire signature")
+    except GLib.Error:
+        pass
     c2.close_sync(None)
     c1.close_sync(None)
     return 0

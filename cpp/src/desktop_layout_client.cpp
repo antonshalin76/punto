@@ -379,6 +379,7 @@ template <typename Reply> struct PendingCall {
   bool complete = false;
   bool valid = false;
   AccessibleScope scope = AccessibleScope::Range;
+  bool selection_position = false;
 };
 
 int state_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
@@ -451,6 +452,8 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
   const char *helper = nullptr, *registry = nullptr, *provider = nullptr;
   const char *object = nullptr, *sha = nullptr, *token = nullptr;
   const char *identity = "";
+  const char *selection_object = "/";
+  std::int32_t selection_start_offset = -1;
   std::uint8_t at_word_start = 0;
   const int read = sd_bus_message_read(
       message, "ustssottuiiiiiss", &status, &helper, &value.bus_epoch,
@@ -461,6 +464,11 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
   const bool identity_read =
       call.scope != AccessibleScope::Selection ||
       (read > 0 && sd_bus_message_read(message, "s", &identity) > 0);
+  const bool selection_position_read =
+      !call.selection_position ||
+      (read > 0 && identity_read &&
+       sd_bus_message_read(message, "oi", &selection_object,
+                           &selection_start_offset) > 0);
   const bool word_start_read =
       call.scope != AccessibleScope::Word ||
       (read > 0 && sd_bus_message_read(message, "y", &at_word_start) > 0 &&
@@ -469,18 +477,21 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
       call.scope != AccessibleScope::TypingPosition ||
       (read > 0 &&
        sd_bus_message_read(message, "i", &value.character_count) > 0);
-  if (read > 0 && identity_read && word_start_read && typing_position_read &&
-      sd_bus_message_at_end(message, 1) > 0 && status <= 4 && helper &&
-      registry && provider && object && sha && token && identity &&
-      std::strlen(identity) <= 64 && std::strlen(helper) <= 64 &&
-      std::strlen(registry) <= 255 && std::strlen(provider) <= 255 &&
-      std::strlen(object) <= 512 && std::strlen(sha) <= 64 &&
+  if (read > 0 && identity_read && selection_position_read && word_start_read &&
+      typing_position_read && sd_bus_message_at_end(message, 1) > 0 &&
+      status <= 4 && helper && registry && provider && object && sha && token &&
+      identity && selection_object && std::strlen(identity) <= 64 &&
+      std::strlen(helper) <= 64 && std::strlen(registry) <= 255 &&
+      std::strlen(provider) <= 255 && std::strlen(object) <= 512 &&
+      std::strlen(selection_object) <= 512 && std::strlen(sha) <= 64 &&
       std::strlen(token) <= 64) {
     value.status = static_cast<AccessibleStatus>(status);
     call.reply.helper = helper;
     value.registry_owner = registry;
     value.provider = provider;
     value.object = object;
+    value.selection_object = selection_object;
+    value.selection_start_offset = selection_start_offset;
     value.range.sha256 = sha;
     value.range.identity = identity;
     value.range.at_word_start = at_word_start == 1;
@@ -612,6 +623,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
     bool preparation) {
   const auto started = Clock::now();
   const bool selection = scope == AccessibleScope::Selection;
+  const bool selection_position = selection;
   const bool word = scope == AccessibleScope::Word;
   const bool terminal = scope == AccessibleScope::Terminal;
   const bool inserted_body = scope == AccessibleScope::InsertedBody;
@@ -646,6 +658,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   sd_bus_message *raw_message = nullptr;
   const char *method = preparation                       ? "PrepareEditorOrigin"
                        : scope == AccessibleScope::Child ? "ObserveEditorOrigin"
+                       : selection_position              ? "ObserveSelectionPosition"
                        : selection                       ? "ObserveSelection"
                        : word                            ? "ObserveWord"
                        : terminal                        ? "ConfirmTerminalWord"
@@ -674,6 +687,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
     return {};
   PendingCall<EditorReply> call;
   call.scope = scope;
+  call.selection_position = selection_position;
   sd_bus_slot *raw_slot = nullptr;
   if (sd_bus_call_async(bus.get(), &raw_slot, message.get(), editor_callback,
                         &call, timeout_us(deadline)) < 0)
@@ -710,6 +724,9 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       value.provider.empty() || value.provider.front() != ':' ||
       value.object == "/" || !lower_hex(value.token, 64) ||
       (selection && !lower_hex(value.range.identity, 64)) ||
+      (selection_position &&
+       !((value.selection_object == "/" && value.selection_start_offset == -1) ||
+         (value.selection_object != "/" && value.selection_start_offset >= 0))) ||
       (terminal && (value.caret <= value.range.end ||
                     value.selection_start != value.caret ||
                     value.selection_end != value.caret)) ||

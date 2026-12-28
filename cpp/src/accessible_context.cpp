@@ -20,6 +20,7 @@ constexpr char kCollection[] = "org.a11y.atspi.Collection";
 constexpr char kDocument[] = "org.a11y.atspi.Document";
 constexpr char kProperties[] = "org.freedesktop.DBus.Properties";
 constexpr std::size_t kReplyBytes = 8192;
+constexpr std::size_t kTreeWalkConcurrency = 8;
 constexpr guint64 kPreparationSuppressionUs = 1000000;
 guint64 now() { return static_cast<guint64>(g_get_monotonic_time()); }
 std::string digest(const void *data, gsize size) {
@@ -59,15 +60,26 @@ GVariant *focus_rule(gint32 required = (1 << 7) | (1 << 12),
 }
 } // namespace
 GVariant *AccessibleObservation::wire(std::string_view helper,
-                                      AccessibleScope scope) const {
+                                      AccessibleScope scope,
+                                      bool include_selection_position) const {
   const std::string identity(helper);
-  if (scope == AccessibleScope::Selection)
+  if (scope == AccessibleScope::Selection) {
+    if (include_selection_position)
+      return g_variant_new(
+          "(ustssottuiiiiisssoi)", static_cast<guint>(status), identity.c_str(),
+          bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
+          focus_generation, observed_us, provider_pid, caret, selection_start,
+          selection_end, range.start, range.end, range.sha256.c_str(),
+          token.c_str(), range.identity.c_str(),
+          selection_object.empty() ? "/" : selection_object.c_str(),
+          selection_start_offset);
     return g_variant_new(
         "(ustssottuiiiiisss)", static_cast<guint>(status), identity.c_str(),
         bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
         focus_generation, observed_us, provider_pid, caret, selection_start,
         selection_end, range.start, range.end, range.sha256.c_str(),
         token.c_str(), range.identity.c_str());
+  }
   if (scope == AccessibleScope::Word)
     return g_variant_new(
         "(ustssottuiiiiissy)", static_cast<guint>(status), identity.c_str(),
@@ -146,7 +158,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   std::set<std::pair<std::string, std::string>> discovered;
   std::set<std::string> tree_seen;
   std::vector<std::string> tree;
-  std::size_t tree_index = 0;
+  std::size_t tree_index = 0, tree_pending = 0;
+  std::pair<std::string, std::string> tree_focus;
   std::size_t application_index = 0;
   guint64 focus = 0, range = 0, epoch = 0;
   unsigned range_attempts = 0;
@@ -557,13 +570,15 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            }
            self->tree = {application.second};
            self->tree_index = 0;
+           self->tree_pending = 0;
+           self->tree_focus = found;
            self->tree_seen = {application.second};
            self->discovered.insert(application);
            if (self->discovered.size() > 128) {
              self->finish(AccessibleStatus::Unknown);
              return;
            }
-           self->walk_application(final, index, found);
+           self->walk_application(final, index);
          });
   }
   void match_collection(bool final, std::size_t index,
@@ -599,59 +614,63 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            self->match_application(final, index + 1, std::move(found));
          });
   }
-  void walk_application(bool final, std::size_t index,
-                        std::pair<std::string, std::string> found) {
-    if (tree_index == tree.size()) {
-      match_application(final, index + 1, std::move(found));
+  void walk_application(bool final, std::size_t index) {
+    if (done)
       return;
-    }
     auto self = shared_from_this();
     const auto provider = providers[index].first;
-    const auto path = tree[tree_index++];
-    call(state->bus, provider, path.c_str(), kAccessible, "GetState", nullptr,
-         "(au)",
-         [self, final, index, found, provider, path](GVariant *value) mutable {
-           GVariant *bits = g_variant_get_child_value(value, 0);
-           const bool valid_state = g_variant_n_children(bits) <= 2;
-           g_variant_unref(bits);
-           if (!valid_state) {
-             self->finish(AccessibleStatus::Unknown);
-             return;
-           }
-           if (focused(value, self->terminal_search)) {
-             if (!found.first.empty()) {
-               self->finish(AccessibleStatus::Unavailable);
+    while (!done && tree_pending < kTreeWalkConcurrency &&
+           tree_index < tree.size()) {
+      const auto path = tree[tree_index++];
+      ++tree_pending;
+      call(state->bus, provider, path.c_str(), kAccessible, "GetState", nullptr,
+           "(au)", [self, final, index, provider, path](GVariant *value) {
+             GVariant *bits = g_variant_get_child_value(value, 0);
+             const bool valid_state = g_variant_n_children(bits) <= 2;
+             g_variant_unref(bits);
+             if (!valid_state) {
+               self->finish(AccessibleStatus::Unknown);
                return;
              }
-             found = {provider, path};
-           }
-           self->call(
-               self->state->bus, provider, path.c_str(), kAccessible,
-               "GetChildren", nullptr, "(a(so))",
-               [self, final, index, found, provider](GVariant *value) {
-                 GVariant *children = g_variant_get_child_value(value, 0);
-                 GVariantIter iter;
-                 g_variant_iter_init(&iter, children);
-                 const gchar *owner = nullptr, *object = nullptr;
-                 while (g_variant_iter_loop(&iter, "(&s&o)", &owner, &object)) {
-                   if (provider != owner ||
-                       !self->tree_seen.insert(object).second) {
-                     g_variant_unref(children);
-                     self->finish(AccessibleStatus::Unknown);
-                     return;
+             if (focused(value, self->terminal_search)) {
+               if (!self->tree_focus.first.empty()) {
+                 self->finish(AccessibleStatus::Unavailable);
+                 return;
+               }
+               self->tree_focus = {provider, path};
+             }
+             self->call(
+                 self->state->bus, provider, path.c_str(), kAccessible,
+                 "GetChildren", nullptr, "(a(so))",
+                 [self, final, index, provider](GVariant *value) {
+                   GVariant *children = g_variant_get_child_value(value, 0);
+                   GVariantIter iter;
+                   g_variant_iter_init(&iter, children);
+                   const gchar *owner = nullptr, *object = nullptr;
+                   while (
+                       g_variant_iter_loop(&iter, "(&s&o)", &owner, &object)) {
+                     if (provider != owner ||
+                         !self->tree_seen.insert(object).second) {
+                       g_variant_unref(children);
+                       self->finish(AccessibleStatus::Unknown);
+                       return;
+                     }
+                     self->discovered.emplace(owner, object);
+                     if (self->discovered.size() > 128) {
+                       g_variant_unref(children);
+                       self->finish(AccessibleStatus::Unknown);
+                       return;
+                     }
+                     self->tree.emplace_back(object);
                    }
-                   self->discovered.emplace(owner, object);
-                   if (self->discovered.size() > 128) {
-                     g_variant_unref(children);
-                     self->finish(AccessibleStatus::Unknown);
-                     return;
-                   }
-                   self->tree.emplace_back(object);
-                 }
-                 g_variant_unref(children);
-                 self->walk_application(final, index, found);
-               });
-         });
+                   g_variant_unref(children);
+                   --self->tree_pending;
+                   self->walk_application(final, index);
+                 });
+           });
+    }
+    if (!done && tree_pending == 0 && tree_index == tree.size())
+      match_application(final, index + 1, std::exchange(tree_focus, {}));
   }
   void verify_editor(bool final) {
     auto self = shared_from_this();
@@ -945,11 +964,13 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   }
   void read_range(Meta before) {
     ++range_attempts;
-    if (range_attempts > 1 && !word_block.empty() &&
-        (request.scope == AccessibleScope::Range ||
+    if (range_attempts > 1 &&
+        ((request.scope == AccessibleScope::Range && !word_block.empty() &&
+          !request.expected_range) ||
          request.scope == AccessibleScope::TypingPosition) &&
-        !request.expected_range &&
         (before.caret != observation.caret ||
+         before.start != observation.selection_start ||
+         before.end != observation.selection_end ||
          (request.scope == AccessibleScope::TypingPosition &&
           before.count != observation.character_count) ||
          before.selections != 0)) {
@@ -1003,6 +1024,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       return;
     }
     observation.range = AccessibleRange{};
+    observation.selection_object = "/";
+    observation.selection_start_offset = -1;
     auto self = shared_from_this();
     observation.caret = before.caret;
     observation.selection_start = before.start;
@@ -1089,6 +1112,12 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
             self->observation.range.identity =
                 digest(g_variant_get_data(proof), g_variant_get_size(proof));
             g_variant_unref(proof);
+            if (before.start >= 0 && before.end > before.start &&
+                !self->observation.object.empty() &&
+                self->observation.object != "/") {
+              self->observation.selection_object = self->observation.object;
+              self->observation.selection_start_offset = before.start;
+            }
           }
           self->metadata(
               [self, before](Meta after) {
@@ -1354,6 +1383,16 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                                             digest(g_variant_get_data(proof),
                                                    g_variant_get_size(proof))};
                  g_variant_unref(proof);
+                 self->observation.selection_object = "/";
+                 self->observation.selection_start_offset = -1;
+                 if (self->native_parts.size() == 1) {
+                   const auto &part = self->native_parts.front();
+                   if (part.begin >= 0 && part.end > part.begin &&
+                       !part.object.empty() && part.object != "/") {
+                     self->observation.selection_object = part.object;
+                     self->observation.selection_start_offset = part.begin;
+                   }
+                 }
                  self->metadata([self, before](Meta after) {
                    if (!(before == after)) {
                      self->reobserve_range();
@@ -1372,7 +1411,11 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
          request.scope == AccessibleScope::TypingPosition) &&
         !request.expected_range && !word_block.empty() &&
         block_parent.selections == 0 && range_attempts <= 3;
-    if ((word_block.empty() || same_block) &&
+    const bool flat_retry =
+        word_block.empty() &&
+        (request.scope != AccessibleScope::TypingPosition ||
+         (!request.expected_range && range_attempts <= 3));
+    if ((flat_retry || same_block) &&
         request.scope != AccessibleScope::Word &&
         request.scope != AccessibleScope::Terminal &&
         request.scope != AccessibleScope::InsertedBody &&
@@ -1435,8 +1478,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       finish(AccessibleStatus::Stale);
       return;
     }
-    GVariant *reply =
-        g_variant_ref_sink(observation.wire(state->helper, request.scope));
+    GVariant *reply = g_variant_ref_sink(observation.wire(
+        state->helper, request.scope, request.include_selection_position));
     const bool bounded = g_variant_get_size(reply) <= 1024;
     g_variant_unref(reply);
     finish(bounded ? AccessibleStatus::Observed

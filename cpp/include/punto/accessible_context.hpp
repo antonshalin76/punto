@@ -48,6 +48,7 @@ struct AccessibleRequest {
   std::optional<AccessibleRange> expected_range;
   AccessibleScope scope = AccessibleScope::Range;
   bool preparation = false;
+  bool include_selection_position = false;
 };
 
 struct AccessibleObservation {
@@ -59,8 +60,11 @@ struct AccessibleObservation {
   std::string registry_owner, provider, object = "/", token;
   std::int32_t caret = -1, selection_start = -1, selection_end = -1;
   std::int32_t character_count = -1;
+  std::string selection_object = "/";
+  std::int32_t selection_start_offset = -1;
   AccessibleRange range;
-  GVariant *wire(std::string_view helper, AccessibleScope scope) const;
+  GVariant *wire(std::string_view helper, AccessibleScope scope,
+                 bool include_selection_position = false) const;
 };
 
 // Desktop-user GMainContext only; never initializes libatspi or mutates text.

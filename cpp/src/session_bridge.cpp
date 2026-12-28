@@ -1998,7 +1998,10 @@ void SessionBridge::handle_method(GDBusConnection *connection,
   }
   const bool origin_only =
       preparation || g_strcmp0(method, "ObserveEditorOrigin") == 0;
-  const bool selection = g_strcmp0(method, "ObserveSelection") == 0;
+  const bool selection_position =
+      g_strcmp0(method, "ObserveSelectionPosition") == 0;
+  const bool selection =
+      selection_position || g_strcmp0(method, "ObserveSelection") == 0;
   const bool word = g_strcmp0(method, "ObserveWord") == 0;
   const bool terminal = g_strcmp0(method, "ConfirmTerminalWord") == 0;
   const bool inserted_body = g_strcmp0(method, "ConfirmInsertedBody") == 0;
@@ -2066,13 +2069,14 @@ void SessionBridge::handle_method(GDBusConnection *connection,
       refused.status = !valid_deadline(deadline, now_us())
                            ? punto::AccessibleStatus::Expired
                            : punto::AccessibleStatus::Stale;
-      g_dbus_method_invocation_return_value(invocation,
-                                            refused.wire(helper_id_, scope));
+      g_dbus_method_invocation_return_value(
+          invocation, refused.wire(helper_id_, scope, selection_position));
       return;
     }
     punto::AccessibleRequest request{pid, deadline, token, std::nullopt};
     request.preparation = preparation;
     request.scope = scope;
+    request.include_selection_position = selection_position;
     if (begin >= 0)
       request.expected_range =
           punto::AccessibleRange{begin, end, sha, identity};
@@ -2081,8 +2085,9 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     g_object_ref(connection);
     g_object_ref(invocation);
     accessible_->observe(
-        std::move(request), [this, connection, invocation, deadline,
-                             scope](punto::AccessibleObservation observation) {
+        std::move(request),
+        [this, connection, invocation, deadline, scope,
+         selection_position](punto::AccessibleObservation observation) {
           const auto peer = connections_.find(connection);
           if (peer != connections_.end()) {
             peer->second.inflight = false;
@@ -2097,7 +2102,8 @@ void SessionBridge::handle_method(GDBusConnection *connection,
             observation =
                 punto::AccessibleObservation{punto::AccessibleStatus::Expired};
           g_dbus_method_invocation_return_value(
-              invocation, observation.wire(helper_id_, scope));
+              invocation,
+              observation.wire(helper_id_, scope, selection_position));
           g_object_unref(invocation);
           g_object_unref(connection);
         });

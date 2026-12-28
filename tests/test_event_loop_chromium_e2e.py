@@ -103,6 +103,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 self.contenteditable_source = ("before ", "ghbdtn", " after")
                 contents = ('<div><b>before </b><span>ghbdtn</span>'
                             '<i> after</i></div>') * 2
+            elif self._testMethodName == "test_contenteditable_paragraph_selection_interior_undo":
+                self.contenteditable_source = ("before ", "ghbdtn", " after")
+                contents = '<div><b>before </b><span>ghbdtn</span><i> after</i></div>'
             elif self.contenteditable_paragraphs:
                 source = ("привет мир\nкак дела" if "translit" in self._testMethodName else
                           "hELLo wORld\nmIXed cASe" if "case" in self._testMethodName else
@@ -1113,6 +1116,63 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             expected_group=1,
         )
         self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+
+    def test_contenteditable_paragraph_selection_interior_undo(self):
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        self.xdo("key", "ctrl+Home")
+        for _ in "before ":
+            self.harness.send_key(gtk.KEY_RIGHT)
+        for _ in "ghbdtn":
+            self.send_chord((gtk.KEY_LEFTSHIFT,), key=gtk.KEY_RIGHT)
+        self.pump_until(
+            lambda: self.browser_state()[:3] == ["before ghbdtn after", 7, 13],
+            "interior paragraph word selected",
+        )
+        self.pump_until(
+            lambda: self.selection_text(gtk.Gdk.SELECTION_PRIMARY) == "ghbdtn",
+            "interior paragraph PRIMARY ready",
+        )
+        legacy = self.observe_contenteditable_selection()
+        self.assertEqual(legacy[0], 0)
+        self.assertEqual(len(legacy), 17)
+        helper = self.real_layout_bridge or self.helper_layout_bridge
+        positioned = gtk.AccessibleContextGtkE2E.accessible_call(
+            self, "ObserveSelectionPosition", gtk.GLib.Variant("(sutsiiss)", (
+                helper.bound_helper, self.browser.pid,
+                gtk.GLib.get_monotonic_time() + 300_000, "", -1, -1, "", "")),
+            "(ustssottuiiiiisssoi)")
+        self.assertEqual(positioned[0], 0)
+        self.assertEqual(positioned[12:15], legacy[12:15])
+        self.assertEqual(positioned[16], legacy[16])
+        self.assertNotEqual(positioned[17], "/")
+        self.assertNotEqual(positioned[17], positioned[5])
+        self.assertEqual(positioned[18], 7)
+
+        self.send_chord((gtk.KEY_LEFTSHIFT,))
+        self.wait_word_dispatches(1, "single paragraph interior selection converted")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == ["before привет after", 13, 13],
+            "converted interior paragraph word",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1], "converted interior dom")
+        self.assertEqual(self.keyboard_group(), 1)
+
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "single paragraph interior selection undo")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == ["before ghbdtn after", 13, 13],
+            "restored interior paragraph word and prefix",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1], "restored interior dom")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
 
     def test_contenteditable_paragraph_case_xinput_forward(self):
         def add_duplicate_tail():

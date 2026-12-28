@@ -4698,6 +4698,111 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_text(), "left привет ")
         self.assertEqual(self.entry.get_position(), 12)
 
+    def test_auto_refuses_flat_typing_position_retry_caret_move(self) -> None:
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        if not hasattr(type(self), "_moving_typing_position_entry"):
+            class MovingAccessible(Gtk.EntryAccessible, Atk.Text):
+                __gtype_name__ = "PuntoMovingTypingPositionAccessible"
+
+                def do_get_caret_offset(self):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return -1
+                    if (widget.get_text() == "before ghbdtn ghbdtn " and
+                            widget.get_position() == 14 and
+                            not widget.get_selection_bounds() and
+                            not widget.moved):
+                        widget.moved = True
+                        widget.set_position(-1)
+                        return 14
+                    return widget.get_position()
+
+            class MovingEntry(Gtk.Entry):
+                __gtype_name__ = "PuntoMovingTypingPositionEntry"
+
+            MovingEntry.set_accessible_type(MovingAccessible)
+            type(self)._moving_typing_position_entry = MovingEntry
+
+        self.window.remove(self.entry)
+        self.entry = type(self)._moving_typing_position_entry()
+        self.entry.moved = False
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "moving caret editor focus")
+        self.prepare_word_editor()
+        self.entry.set_text("before ghbdtn ")
+        self.entry.set_position(7)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "before ghbdtnghbdtn ",
+                        "typed word before existing duplicate")
+        self.harness.send_key(KEY_SPACE)
+        self.pump_until(
+            lambda: int(self.stats_fields()[1]["word_dispatches"]) > 0
+            or "Word edit dispatch status=0" in self.harness.diagnostic(),
+            "flat TypingPosition retry refusal",
+        )
+        self.assertTrue(self.entry.moved)
+        self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 0)
+        self.assertEqual(self.entry.get_text(), "before ghbdtn ghbdtn ")
+        self.assertEqual(self.entry.get_position(), 21)
+        self.assertEqual(self.keyboard_group(), 0)
+
+    def test_auto_allows_flat_typing_position_retry_with_unchanged_position(self) -> None:
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        if not hasattr(type(self), "_unchanged_retry_entry"):
+            class UnchangedRetryAccessible(Gtk.EntryAccessible, Atk.Text):
+                __gtype_name__ = "PuntoUnchangedRetryAccessible"
+
+                def do_get_text(self, start, end):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return ""
+                    text = widget.get_text()
+                    result = text[start:] if end < 0 else text[start:end]
+                    if (text == "before ghbdtn " and widget.get_position() == 14 and
+                            not widget.get_selection_bounds()):
+                        widget.retry_reads += 1
+                        if not widget.nudged:
+                            widget.nudged = True
+                            widget.set_position(13)
+                            widget.set_position(14)
+                    return result
+
+            class UnchangedRetryEntry(Gtk.Entry):
+                __gtype_name__ = "PuntoUnchangedRetryEntry"
+
+            UnchangedRetryEntry.set_accessible_type(UnchangedRetryAccessible)
+            type(self)._unchanged_retry_entry = UnchangedRetryEntry
+
+        self.window.remove(self.entry)
+        self.entry = type(self)._unchanged_retry_entry()
+        self.entry.nudged = False
+        self.entry.retry_reads = 0
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "unchanged retry editor focus")
+        self.prepare_word_editor()
+        self.entry.set_text("before ")
+        self.entry.set_position(-1)
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "before ghbdtn",
+                        "typed word before unchanged retry")
+        self.harness.send_key(KEY_SPACE)
+        self.wait_word_dispatches(1, "flat TypingPosition unchanged retry succeeds")
+        self.assertTrue(self.entry.nudged)
+        self.assertGreaterEqual(self.entry.retry_reads, 3)
+        self.assertEqual(self.entry.get_text(), "before привет ")
+        self.assertEqual(self.entry.get_position(), 14)
+        self.assertEqual(self.keyboard_group(), 1)
+
     def test_auto_preserves_editor_initial_capital_and_inverse(self) -> None:
         self.prepare_word_editor()
         self.harness.type_word("ghbdtn")
@@ -7437,6 +7542,60 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.wait_word_dispatches(2, "inverse at the same interior range")
         self.assertEqual(self.entry.get_text(), "leftghbdtnright")
         self.assertEqual(self.entry.get_position(), 10)
+        self.assertEqual(self.output_count(KEY_Z, 1), 0)
+
+    def test_inverse_after_explicit_selection_rejects_moved_duplicate_word(self) -> None:
+        self.prepare_word_editor()
+        self.entry.set_text("ghbdtn привет")
+        self.entry.select_region(0, 6)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "explicit selection source before duplicate move")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.wait_word_dispatches(1, "explicit selection layout converted")
+        self.assertEqual(self.entry.get_text(), "привет привет")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.entry.set_position(-1)
+        self.pump_until(lambda: self.entry.get_position() == 13,
+                        "caret moved to duplicate neighbor")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(
+            lambda: int(self.stats_fields()[1]["word_dispatches"]) >= 2
+            or "Word edit dispatch status=0" in self.harness.diagnostic(),
+            "moved duplicate inverse rejected",
+        )
+        self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 1)
+        self.assertEqual(self.entry.get_text(), "привет привет")
+        self.assertEqual(self.entry.get_position(), 13)
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.output_count(KEY_Z, 1), 0)
+
+    def test_inverse_after_explicit_selection_rejects_active_selection_on_xinput_outage(self) -> None:
+        self.prepare_word_editor()
+        self.entry.set_text("ghbdtn other")
+        self.entry.select_region(0, 6)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "explicit selection source before noncollapsed undo")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.wait_word_dispatches(1, "explicit selection converted before active selection")
+        self.assertEqual(self.entry.get_text(), "привет other")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.entry.select_region(7, 12)
+        self.pump_until(lambda: self.entry.get_selection_bounds() == (7, 12),
+                        "new noncollapsed selection")
+        arm = pathlib.Path("/run/punto-e2e-fail-initial-xinput-barrier")
+        arm.unlink(missing_ok=True)
+        self.addCleanup(arm.unlink, missing_ok=True)
+        arm.touch(mode=0o600)
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(
+            lambda: int(self.stats_fields()[1]["word_dispatches"]) >= 2
+            or "Word edit dispatch status=0" in self.harness.diagnostic(),
+            "noncollapsed active selection undo rejected",
+        )
+        self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 1)
+        self.assertEqual(self.entry.get_text(), "привет other")
+        self.assertEqual(self.entry.get_selection_bounds(), (7, 12))
+        self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.output_count(KEY_Z, 1), 0)
 
     def test_immediate_undo_restores_word_and_then_passes_through(self) -> None:

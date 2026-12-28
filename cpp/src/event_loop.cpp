@@ -3378,7 +3378,13 @@ void EventLoop::process_pending_word_edit() {
       outcome.status == WordEditStatus::Rejected &&
       outcome.allow_native_undo_fallback &&
       outcome.rejection_stage != "inverse_editor_changed" &&
-      keyboard_observation_) {
+      request.expected_position &&
+      !request.expected_position->object.empty() &&
+      request.expected_position->object != "/" &&
+      request.expected_position->caret >= 0 &&
+      request.expected_position->caret <=
+          std::numeric_limits<std::int32_t>::max() &&
+      !request.expected_editor_token.empty() && keyboard_observation_) {
     WordEditRequest fallback{{},
                              {},
                              -1,
@@ -3391,9 +3397,7 @@ void EventLoop::process_pending_word_edit() {
                              0,
                              std::nullopt};
     fallback.expected_editor_token = request.expected_editor_token;
-    fallback.expected_position = request.expected_position
-                                     ? request.expected_position
-                                     : outcome.fallback_position;
+    fallback.expected_position = request.expected_position;
     outcome = word_editor_->execute(fallback);
     exact_inverse = false;
   }

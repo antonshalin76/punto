@@ -1643,21 +1643,68 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const bool track_typing_position =
       kind == ActiveWindowKind::Gui &&
       (request.operation == WordEditOperation::Word || tracked_manual);
-  const auto physical_trailing_space_settled =
-      [&](const AccessibleObservation &observed, std::int32_t from_caret,
-          std::int32_t from_count) {
+  const auto tracked_span_count = [&]() -> std::int64_t {
+    if (!track_typing_position)
+      return 0;
+    const std::size_t count = current_word
+                                  ? utf8_codepoint_count(request.expected)
+                                  : expected->size();
+    if (count == 0 ||
+        count > static_cast<std::size_t>(
+                    std::numeric_limits<std::int32_t>::max()))
+      return -1;
+    return static_cast<std::int64_t>(count);
+  }();
+  const auto collapsed_typing_observation =
+      [](const AccessibleObservation &observed) {
+        return observed.caret >= 0 && observed.character_count >= 0 &&
+               observed.caret <= observed.character_count &&
+               observed.initial_caret >= 0 &&
+               observed.initial_character_count >= 0 &&
+               observed.initial_caret <= observed.initial_character_count &&
+               observed.selection_start == observed.caret &&
+               observed.selection_end == observed.caret &&
+               observed.range.start == observed.caret &&
+               observed.range.end == observed.caret;
+      };
+  const auto physical_trailing_space_step =
+      [&](std::int32_t from_caret, std::int32_t from_count,
+          std::int32_t to_caret, std::int32_t to_count) {
         return request.operation == WordEditOperation::Word && expected &&
                expected->size() > 1 && request.expected.ends_with(' ') &&
                request.source_keys.size() == expected->size() &&
                request.source_keys.back().code == KEY_SPACE &&
-               observed.character_count >= 0 && from_count >= 0 &&
-               observed.selection_start == observed.caret &&
-               observed.selection_end == observed.caret &&
-               observed.caret == observed.character_count &&
-               observed.caret - from_caret == 1 &&
-               observed.character_count == from_count;
+               from_caret >= 0 && from_count > 0 && to_caret >= 0 &&
+               to_count == from_count &&
+               static_cast<std::int64_t>(from_caret) ==
+                   static_cast<std::int64_t>(from_count) - 1 &&
+               to_caret == to_count;
       };
-  bool trailing_space_settled = false;
+  const auto typing_hop_valid = [&](std::int32_t from_caret,
+                                    std::int32_t from_count,
+                                    std::int32_t to_caret,
+                                    std::int32_t to_count,
+                                    bool &used_special_step) {
+    if (from_caret < 0 || from_count < 0 || from_caret > from_count ||
+        to_caret < 0 || to_count < 0 || to_caret > to_count)
+      return false;
+    const std::int64_t caret_delta =
+        static_cast<std::int64_t>(to_caret) - from_caret;
+    const std::int64_t count_delta =
+        static_cast<std::int64_t>(to_count) - from_count;
+    if (caret_delta == 0 && count_delta == 0)
+      return true;
+    if (used_special_step)
+      return false;
+    if (caret_delta > 0 && count_delta == caret_delta)
+      return true;
+    if (physical_trailing_space_step(from_caret, from_count, to_caret,
+                                     to_count)) {
+      used_special_step = true;
+      return true;
+    }
+    return false;
+  };
   const auto reject_stale_inverse = [&] {
     outcome.rejection_stage = "inverse_editor_changed";
     outcome.retry_policy = WordEditRetryPolicy::Never;
@@ -1718,15 +1765,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!position_matches(observed)) {
       return reject_stale_inverse();
     }
-    if (track_typing_position && observed.initial_caret != observed.caret) {
-      if (!physical_trailing_space_settled(observed, observed.initial_caret,
-                                           observed.character_count)) {
+    if (track_typing_position &&
+        (observed.initial_caret != observed.caret ||
+         observed.initial_character_count != observed.character_count)) {
+      bool first_special_step = false;
+      const std::int64_t first_caret_delta =
+          static_cast<std::int64_t>(observed.caret) - observed.initial_caret;
+      if (tracked_span_count <= 0 || !collapsed_typing_observation(observed) ||
+          !typing_hop_valid(observed.initial_caret,
+                            observed.initial_character_count, observed.caret,
+                            observed.character_count, first_special_step) ||
+          first_caret_delta < 0 || first_caret_delta > tracked_span_count) {
         outcome.rejection_stage = current_word ? "current_word_caret_not_ready"
                                                : "auto_caret_not_ready";
         outcome.retry_policy = WordEditRetryPolicy::Never;
         return outcome;
       }
-      trailing_space_settled = true;
     }
     outcome.editor_token = observed.token;
     initial_editor = std::move(observed);
@@ -4005,36 +4059,31 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   if (tracked_readiness) {
     outcome.rejection_stage =
         current_word ? "current_word_caret_not_ready" : "auto_caret_not_ready";
-    const auto typed = static_cast<std::int32_t>(
-        current_word ? utf8_codepoint_count(request.expected)
-                     : selection_strokes);
+    const auto typed = tracked_span_count;
     auto ready = desktop_layout_->observe_editor(
         lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
         std::nullopt, AccessibleScope::TypingPosition);
-    const auto caret_delta = ready.caret - initial_editor->caret;
-    const auto count_delta =
-        ready.character_count - initial_editor->character_count;
-    const bool internal_settle = ready.initial_caret != ready.caret;
-    const bool internal_settle_valid =
-        !internal_settle ||
-        (!trailing_space_settled &&
-         ready.initial_caret >= initial_editor->caret &&
-         physical_trailing_space_settled(ready, ready.initial_caret,
-                                         ready.character_count));
-    // A widget may expose the typed final space before its caret crosses it.
-    const bool settled_separator =
-        !trailing_space_settled &&
-        physical_trailing_space_settled(ready, initial_editor->caret,
-                                        initial_editor->character_count);
-    if (!same_editor_identity(ready) || !internal_settle_valid ||
-        ready.selection_start != ready.selection_end ||
-        ready.character_count < 0 || initial_editor->character_count < 0 ||
-        (!current_word && ready.caret < typed) || caret_delta < 0 ||
-        caret_delta > typed ||
-        (count_delta != caret_delta && !settled_separator))
+    bool used_special_step = false;
+    const bool hops_valid =
+        typed > 0 && collapsed_typing_observation(*initial_editor) &&
+        collapsed_typing_observation(ready) &&
+        typing_hop_valid(initial_editor->initial_caret,
+                         initial_editor->initial_character_count,
+                         initial_editor->caret, initial_editor->character_count,
+                         used_special_step) &&
+        typing_hop_valid(initial_editor->caret, initial_editor->character_count,
+                         ready.initial_caret, ready.initial_character_count,
+                         used_special_step) &&
+        typing_hop_valid(ready.initial_caret, ready.initial_character_count,
+                         ready.caret, ready.character_count, used_special_step);
+    const std::int64_t total_caret_delta =
+        static_cast<std::int64_t>(ready.caret) - initial_editor->initial_caret;
+    if (!same_editor_identity(ready) || !hops_valid ||
+        (!current_word && static_cast<std::int64_t>(ready.caret) < typed) ||
+        total_caret_delta < 0 || total_caret_delta > typed)
       return outcome;
     manual_caret_advanced =
-        current_word && ready.caret != initial_editor->caret;
+        current_word && ready.caret != initial_editor->initial_caret;
     initial_editor = std::move(ready);
     first_stroke_position_authorized = true;
     outcome.rejection_stage = "selection_prepare";
@@ -4095,7 +4144,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           ready.range.identity != initial_editor->range.identity ||
           (track_typing_position &&
            (ready.character_count != initial_editor->character_count ||
-            ready.initial_caret != ready.caret))) {
+            ready.initial_caret != ready.caret ||
+            ready.initial_character_count != ready.character_count))) {
         log_selection_refusal("context", 0);
         if (inverse) {
           return reject_stale_inverse();

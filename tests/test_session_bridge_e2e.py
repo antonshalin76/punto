@@ -855,14 +855,24 @@ def peer_rebind_and_body_check(socket_path: str, helper_id: str,
         if (reply[0] != expected or reply[1] != helper_id or
                 reply[14] or reply[15] or reply[16] != -1 or reply[17] != -1):
             raise RuntimeError(f"ObserveTypingPosition mismatch for {args!r}: {reply!r}")
-    try:
-        c1.call_sync(
-            None, PEER_PATH, PEER_IFACE, "ObserveTypingPosition",
-            GLib.Variant("(suts)", (helper_id, os.getpid(), monotonic_us() + 300_000, token)),
-            None, Gio.DBusCallFlags.NONE, 300, None)
-        raise RuntimeError("ObserveTypingPosition accepted wrong wire signature")
-    except GLib.Error:
-        pass
+        span = c1.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ObserveTypingSpan",
+            GLib.Variant("(sutsiis)", args),
+            GLib.VariantType("(ustssottuiiiiissiii)"),
+            Gio.DBusCallFlags.NONE, 300, None).unpack()
+        if (span[0] != expected or span[1] != helper_id or
+                span[14] or span[15] or span[16] != -1 or span[17] != -1 or
+                span[18] != -1):
+            raise RuntimeError(f"ObserveTypingSpan mismatch for {args!r}: {span!r}")
+    for method in ("ObserveTypingPosition", "ObserveTypingSpan"):
+        try:
+            c1.call_sync(
+                None, PEER_PATH, PEER_IFACE, method,
+                GLib.Variant("(suts)", (helper_id, os.getpid(), monotonic_us() + 300_000, token)),
+                None, Gio.DBusCallFlags.NONE, 300, None)
+            raise RuntimeError(f"{method} accepted wrong wire signature")
+        except GLib.Error:
+            pass
     identity = "ef" * 32
     for args, expected in (
             ((helper_id, os.getpid(), monotonic_us() + 300_000, "", -1, -1, "", ""), 1),

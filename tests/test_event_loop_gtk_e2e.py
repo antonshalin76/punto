@@ -5075,6 +5075,184 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_position(), 14)
         self.assertEqual(self.keyboard_group(), 1)
 
+    def assert_in_job_typing_span_transition(
+        self,
+        *,
+        prefix: str,
+        typed_word: str,
+        trigger: str,
+        stale_caret: int,
+        stale_count: int,
+        expect_text: str | None,
+        expect_stage: bytes | None = None,
+    ) -> None:
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        if not hasattr(type(self), "_typing_span_entry"):
+            class TypingSpanAccessible(Gtk.EntryAccessible, Atk.Text):
+                __gtype_name__ = "PuntoTypingSpanAccessible"
+
+                def do_get_caret_offset(self):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return -1
+                    if (widget.armed and widget.get_text() == widget.expected_text
+                            and widget.get_position() == widget.final_position
+                            and not widget.get_selection_bounds()
+                            and widget.stale_caret_reads < widget.stale_limit):
+                        widget.stale_caret_reads += 1
+                        return widget.stale_caret
+                    return widget.get_position()
+
+                def do_get_character_count(self):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return -1
+                    if (widget.armed and widget.get_text() == widget.expected_text
+                            and widget.get_position() == widget.final_position
+                            and not widget.get_selection_bounds()
+                            and widget.stale_count_reads < widget.stale_caret_reads):
+                        widget.stale_count_reads += 1
+                        return widget.stale_count
+                    return len(widget.get_text())
+
+            class TypingSpanEntry(Gtk.Entry):
+                __gtype_name__ = "PuntoTypingSpanEntry"
+
+            TypingSpanEntry.set_accessible_type(TypingSpanAccessible)
+            type(self)._typing_span_entry = TypingSpanEntry
+
+        expected_text = prefix + typed_word + (" " if trigger == "auto" else "")
+        final_position = len(expected_text)
+        self.window.remove(self.entry)
+        self.entry = type(self)._typing_span_entry()
+        self.entry.armed = False
+        self.entry.expected_text = expected_text
+        self.entry.final_position = final_position
+        self.entry.stale_caret = stale_caret
+        self.entry.stale_count = stale_count
+        self.entry.stale_limit = 1
+        self.entry.stale_caret_reads = 0
+        self.entry.stale_count_reads = 0
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "typing span editor focus")
+        self.prepare_word_editor()
+        if prefix:
+            self.entry.set_text(prefix)
+            self.entry.set_position(-1)
+        self.harness.type_word(typed_word)
+        self.pump_until(
+            lambda: self.entry.get_text() == prefix + typed_word,
+            "typed physical word before typing span transition",
+        )
+        self.pump_for(0.04)
+        stderr_start = len(self.harness.stderr)
+        self.entry.armed = True
+        if trigger == "auto":
+            self.harness.send_key(KEY_SPACE)
+        else:
+            self.harness.send_key(KEY_PAUSE)
+        if expect_text is not None:
+            self.wait_word_dispatches(1, "in-job typing span transition succeeds")
+            self.assertEqual(self.entry.stale_caret_reads, 1)
+            self.assertEqual(self.entry.stale_count_reads, 1)
+            self.assertEqual(self.entry.get_text(), expect_text)
+            self.assertEqual(self.entry.get_position(), len(expect_text))
+            self.assertEqual(self.keyboard_group(), 1)
+        else:
+            self.pump_until(
+                lambda: int(self.stats_fields()[1]["word_dispatches"]) > 0
+                or b"Word edit dispatch status=0"
+                in bytes(self.harness.stderr)[stderr_start:],
+                "in-job typing span transition refused",
+            )
+            self.pump_until(
+                lambda: self.stats_fields()[1]["analysis_outstanding"] == "0"
+                and self.stats_fields()[1]["pending_words"] == "0",
+                "analysis drained after typing span refusal",
+            )
+            self.assertEqual(self.entry.stale_caret_reads, 1)
+            self.assertEqual(self.entry.stale_count_reads, 1)
+            self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 0)
+            self.assertEqual(self.entry.get_text(), expected_text)
+            self.assertEqual(self.entry.get_position(), final_position)
+            self.assertEqual(self.keyboard_group(), 0)
+            diagnostic = bytes(self.harness.stderr)[stderr_start:]
+            if expect_stage is not None:
+                self.assertIn(
+                    b"Word edit dispatch status=0 rejection_stage="
+                    + expect_stage
+                    + b" retry_policy=0",
+                    diagnostic,
+                )
+
+    def test_pause_allows_in_job_typing_span_burst(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_caret=0,
+            stale_count=0,
+            expect_text="привет",
+        )
+
+    def test_pause_allows_in_job_typing_span_single_char_append(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_caret=5,
+            stale_count=5,
+            expect_text="привет",
+        )
+
+    def test_pause_refuses_in_job_count_neutral_caret_move(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_caret=5,
+            stale_count=6,
+            expect_text=None,
+            expect_stage=b"current_word_caret_not_ready",
+        )
+
+    def test_pause_refuses_in_job_typing_span_over_typed_bound(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="before ",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_caret=6,
+            stale_count=6,
+            expect_text=None,
+            expect_stage=b"current_word_caret_not_ready",
+        )
+
+    def test_auto_allows_in_job_typing_span_burst(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_caret=0,
+            stale_count=0,
+            expect_text="привет ",
+        )
+
+    def test_auto_refuses_in_job_typing_span_over_typed_bound(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="before ",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_caret=6,
+            stale_count=6,
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
     def test_auto_preserves_editor_initial_capital_and_inverse(self) -> None:
         self.prepare_word_editor()
         self.harness.type_word("ghbdtn")

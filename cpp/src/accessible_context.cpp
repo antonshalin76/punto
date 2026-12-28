@@ -61,7 +61,8 @@ GVariant *focus_rule(gint32 required = (1 << 7) | (1 << 12),
 } // namespace
 GVariant *AccessibleObservation::wire(std::string_view helper,
                                       AccessibleScope scope,
-                                      bool include_selection_position) const {
+                                      bool include_selection_position,
+                                      bool include_typing_span) const {
   const std::string identity(helper);
   if (scope == AccessibleScope::Selection) {
     if (include_selection_position)
@@ -87,13 +88,22 @@ GVariant *AccessibleObservation::wire(std::string_view helper,
         focus_generation, observed_us, provider_pid, caret, selection_start,
         selection_end, range.start, range.end, range.sha256.c_str(),
         token.c_str(), static_cast<guchar>(range.at_word_start));
-  if (scope == AccessibleScope::TypingPosition)
+  if (scope == AccessibleScope::TypingPosition) {
+    if (include_typing_span)
+      return g_variant_new(
+          "(ustssottuiiiiissiii)", static_cast<guint>(status), identity.c_str(),
+          bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
+          focus_generation, observed_us, provider_pid, caret, selection_start,
+          selection_end, range.start, range.end, range.sha256.c_str(),
+          token.c_str(), character_count, initial_caret,
+          initial_character_count);
     return g_variant_new(
         "(ustssottuiiiiissii)", static_cast<guint>(status), identity.c_str(),
         bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
         focus_generation, observed_us, provider_pid, caret, selection_start,
         selection_end, range.start, range.end, range.sha256.c_str(),
         token.c_str(), character_count, initial_caret);
+  }
   return g_variant_new("(ustssottuiiiiiss)", static_cast<guint>(status),
                        identity.c_str(), bus_epoch, registry_owner.c_str(),
                        provider.c_str(), object.c_str(), focus_generation,
@@ -170,20 +180,54 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   std::vector<NativePart> native_parts;
   std::string word_block;
   Meta block_parent;
+  enum class TypingTransition { None, Growth, SingleStepSettle };
   std::optional<Meta> pinned_meta;
   std::optional<Meta> settled_typing_meta;
+  TypingTransition typing_transition = TypingTransition::None;
   std::string pinned_path;
   std::optional<bool> pinned_native_selection;
   std::vector<Meta> pinned_native_part_meta;
   gint native_begin = 0, native_end = 0;
   std::size_t native_bytes = 0;
+  bool collapsed_typing_meta(const Meta &meta) const {
+    return meta.selections == 0 && meta.caret >= 0 && meta.count >= 0 &&
+           meta.caret <= meta.count && meta.start == meta.caret &&
+           meta.end == meta.caret;
+  }
+  bool coherent_typing_growth(const Meta &from, const Meta &to) const {
+    if (request.scope != AccessibleScope::TypingPosition ||
+        !request.include_typing_span || request.expected_range ||
+        !collapsed_typing_meta(from) || !collapsed_typing_meta(to))
+      return false;
+    const std::int64_t caret_delta =
+        static_cast<std::int64_t>(to.caret) - from.caret;
+    const std::int64_t count_delta =
+        static_cast<std::int64_t>(to.count) - from.count;
+    return caret_delta > 0 && caret_delta == count_delta;
+  }
   bool single_step_typing_settle(const Meta &from, const Meta &to) const {
     return request.scope == AccessibleScope::TypingPosition &&
-           !request.expected_range && from.selections == 0 &&
-           to.selections == 0 && from.count > 0 && to.count == from.count &&
-           from.caret == from.count - 1 && from.start == from.caret &&
-           from.end == from.caret && to.caret == to.count &&
-           to.start == to.caret && to.end == to.caret;
+           !request.expected_range && collapsed_typing_meta(from) &&
+           collapsed_typing_meta(to) && from.count > 0 &&
+           to.count == from.count &&
+           static_cast<std::int64_t>(from.caret) ==
+               static_cast<std::int64_t>(from.count) - 1 &&
+           to.caret == to.count;
+  }
+  bool accept_typing_transition(const Meta &from, const Meta &to) {
+    if (from == to)
+      return true;
+    if (typing_transition != TypingTransition::SingleStepSettle &&
+        coherent_typing_growth(from, to)) {
+      typing_transition = TypingTransition::Growth;
+      return true;
+    }
+    if (typing_transition == TypingTransition::None &&
+        single_step_typing_settle(from, to)) {
+      typing_transition = TypingTransition::SingleStepSettle;
+      return true;
+    }
+    return false;
   }
   bool pinned_flat_nonempty_range() const {
     return request.scope == AccessibleScope::Range && !request.expected_range &&
@@ -1010,8 +1054,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       const Meta &expected_meta =
           settled_typing_meta ? *settled_typing_meta : *pinned_meta;
       if (!(before == expected_meta)) {
-        if (!settled_typing_meta &&
-            single_step_typing_settle(*pinned_meta, before)) {
+        if (accept_typing_transition(expected_meta, before)) {
           settled_typing_meta = before;
         } else if (!transient_flat_range_meta(before)) {
           finish(AccessibleStatus::Stale);
@@ -1081,6 +1124,11 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     observation.initial_caret =
         request.scope == AccessibleScope::TypingPosition && pinned_meta
             ? pinned_meta->caret
+            : -1;
+    observation.initial_character_count =
+        request.scope == AccessibleScope::TypingPosition &&
+                request.include_typing_span && pinned_meta
+            ? pinned_meta->count
             : -1;
     if (before.end - before.start > kAccessibleRangeCharacters) {
       if (!word_block.empty() || request.expected_range ||
@@ -1180,9 +1228,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           self->metadata(
               [self, before](Meta after) {
                 if (!(before == after)) {
-                  if (!self->settled_typing_meta && self->pinned_meta &&
-                      *self->pinned_meta == before &&
-                      self->single_step_typing_settle(before, after)) {
+                  if (self->pinned_meta &&
+                      self->accept_typing_transition(before, after)) {
                     self->settled_typing_meta = after;
                     self->reobserve_range();
                   } else if (self->transient_flat_range_meta(after)) {
@@ -1593,7 +1640,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       return;
     }
     GVariant *reply = g_variant_ref_sink(observation.wire(
-        state->helper, request.scope, request.include_selection_position));
+        state->helper, request.scope, request.include_selection_position,
+        request.include_typing_span));
     const bool bounded = g_variant_get_size(reply) <= 1024;
     g_variant_unref(reply);
     finish(bounded ? AccessibleStatus::Observed

@@ -476,8 +476,9 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
   const bool typing_position_read =
       call.scope != AccessibleScope::TypingPosition ||
       (read > 0 &&
-       sd_bus_message_read(message, "ii", &value.character_count,
-                           &value.initial_caret) > 0);
+       sd_bus_message_read(message, "iii", &value.character_count,
+                           &value.initial_caret,
+                           &value.initial_character_count) > 0);
   if (read > 0 && identity_read && selection_position_read && word_start_read &&
       typing_position_read && sd_bus_message_at_end(message, 1) > 0 &&
       status <= 4 && helper && registry && provider && object && sha && token &&
@@ -664,7 +665,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                        : word                            ? "ObserveWord"
                        : terminal                        ? "ConfirmTerminalWord"
                        : inserted_body                   ? "ConfirmInsertedBody"
-                       : typing_position                 ? "ObserveTypingPosition"
+                       : typing_position                 ? "ObserveTypingSpan"
                                                          : "ObserveEditor";
   if (sd_bus_message_new_method_call(bus.get(), &raw_message, nullptr, kPath,
                                      kInterface, method) < 0)
@@ -717,12 +718,36 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       (value.range.start >= 0 && value.range.end >= value.range.start &&
        value.range.end - value.range.start <= kAccessibleRangeCharacters &&
        lower_hex(value.range.sha256, 64));
-  const bool typing_position_initial_valid =
-      !typing_position || value.initial_caret == value.caret ||
-      (value.caret > 0 && value.initial_caret == value.caret - 1 &&
-       value.caret == value.character_count &&
-       value.selection_start == value.caret &&
-       value.selection_end == value.caret);
+  const bool typing_span_valid = [&] {
+    if (!typing_position)
+      return true;
+    if (value.character_count < 0 || value.caret < 0 ||
+        value.caret > value.character_count ||
+        value.initial_character_count < 0 || value.initial_caret < 0 ||
+        value.initial_caret > value.initial_character_count ||
+        value.selection_start < 0 ||
+        value.selection_end < value.selection_start ||
+        value.selection_end > value.character_count ||
+        (value.range.end >= 0 && value.range.end > value.character_count))
+      return false;
+    const std::int64_t caret_delta =
+        static_cast<std::int64_t>(value.caret) - value.initial_caret;
+    const std::int64_t count_delta =
+        static_cast<std::int64_t>(value.character_count) -
+        value.initial_character_count;
+    if (caret_delta == 0 && count_delta == 0)
+      return true;
+    const bool collapsed = value.selection_start == value.caret &&
+                           value.selection_end == value.caret &&
+                           value.range.start == value.caret &&
+                           value.range.end == value.caret;
+    if (!collapsed)
+      return false;
+    if (caret_delta > 0 && count_delta == caret_delta)
+      return true;
+    return caret_delta == 1 && count_delta == 0 &&
+           value.caret == value.character_count && value.character_count > 0;
+  }();
   if (value.provider_pid != provider_pid || value.bus_epoch == 0 ||
       value.focus_generation == 0 ||
       value.observed_us < monotonic_us(started) ||
@@ -755,13 +780,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
        (value.caret != -1 || value.selection_start != -1 ||
         value.selection_end != -1 || value.range.start != -1 ||
         value.range.end != -1 || !value.range.sha256.empty())) ||
-      (typing_position &&
-       (value.character_count < 0 || value.caret < 0 ||
-        value.caret > value.character_count || value.selection_start < 0 ||
-        value.selection_end < value.selection_start ||
-        value.selection_end > value.character_count ||
-        !typing_position_initial_valid ||
-        (value.range.end >= 0 && value.range.end > value.character_count))) ||
+      !typing_span_valid ||
       (!expected_token.empty() && expected_token != value.token) ||
       (expected_range &&
        (expected_range->start != value.range.start ||

@@ -880,10 +880,148 @@ idle_layout(BoundedXcbConnection &connection, std::uint8_t allowed_locks,
   return IdleKeyboardState{state->group, state->lockedMods};
 }
 
+struct RawKeyEvent {
+  std::uint16_t event_type = 0;
+  std::uint32_t detail = 0;
+  std::uint32_t full_sequence = 0;
+};
+
+struct ExpectedRawKey {
+  std::uint16_t event_type = 0;
+  std::uint32_t detail = 0;
+  std::optional<std::uint32_t> full_sequence;
+};
+
+enum class RawKeyHistoryResult { Clear, Foreign, Incomplete, Failed };
+
+constexpr std::size_t stroke_raw_key_count(bool shifted, bool control) noexcept {
+  return 2U + (shifted ? 2U : 0U) + (control ? 2U : 0U);
+}
+
+bool match_expected_raw_key(const RawKeyEvent &event,
+                            std::span<const ExpectedRawKey> expected,
+                            std::size_t &matched) noexcept {
+  if (matched >= expected.size()) {
+    return false;
+  }
+  const auto &want = expected[matched];
+  if (event.event_type != want.event_type || event.detail != want.detail ||
+      (want.full_sequence && event.full_sequence != *want.full_sequence)) {
+    return false;
+  }
+  ++matched;
+  return true;
+}
+
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+RawKeyHistoryResult
+validate_raw_key_sequence(std::span<const RawKeyEvent> events,
+                          std::span<const ExpectedRawKey> expected) noexcept {
+  std::size_t matched = 0;
+  for (const auto &event : events) {
+    if (!match_expected_raw_key(event, expected, matched)) {
+      return RawKeyHistoryResult::Foreign;
+    }
+  }
+  return matched == expected.size() ? RawKeyHistoryResult::Clear
+                                    : RawKeyHistoryResult::Incomplete;
+}
+
+void verify_paste_raw_key_matcher_once() noexcept {
+  static const bool verified = [] {
+    const std::array<ExpectedRawKey, 4> chord{{
+        {XCB_INPUT_RAW_KEY_PRESS, kControl, 10U},
+        {XCB_INPUT_RAW_KEY_PRESS, kPaste, 11U},
+        {XCB_INPUT_RAW_KEY_RELEASE, kPaste, 12U},
+        {XCB_INPUT_RAW_KEY_RELEASE, kControl, 13U},
+    }};
+    const std::array<RawKeyEvent, 4> exact{{
+        {XCB_INPUT_RAW_KEY_PRESS, kControl, 10U},
+        {XCB_INPUT_RAW_KEY_PRESS, kPaste, 11U},
+        {XCB_INPUT_RAW_KEY_RELEASE, kPaste, 12U},
+        {XCB_INPUT_RAW_KEY_RELEASE, kControl, 13U},
+    }};
+    const std::array<RawKeyEvent, 6> before_chord{{
+        {XCB_INPUT_RAW_KEY_PRESS, kBackspace, 9U},
+        {XCB_INPUT_RAW_KEY_RELEASE, kBackspace, 9U},
+        exact[0],
+        exact[1],
+        exact[2],
+        exact[3],
+    }};
+    const std::array<RawKeyEvent, 6> interleaved{{
+        exact[0],
+        {XCB_INPUT_RAW_KEY_PRESS, kBackspace, 10U},
+        {XCB_INPUT_RAW_KEY_RELEASE, kBackspace, 10U},
+        exact[1],
+        exact[2],
+        exact[3],
+    }};
+    const std::array<RawKeyEvent, 6> after_chord{{
+        exact[0],
+        exact[1],
+        exact[2],
+        exact[3],
+        {XCB_INPUT_RAW_KEY_PRESS, kBackspace, 13U},
+        {XCB_INPUT_RAW_KEY_RELEASE, kBackspace, 13U},
+    }};
+    const std::array<RawKeyEvent, 4> wrong_order{{
+        exact[0],
+        exact[1],
+        exact[3],
+        exact[2],
+    }};
+    const std::array<RawKeyEvent, 4> wrong_seq{{
+        {XCB_INPUT_RAW_KEY_PRESS, kControl, 99U},
+        exact[1],
+        exact[2],
+        exact[3],
+    }};
+    const std::array<RawKeyEvent, 3> missing_release{{
+        exact[0],
+        exact[1],
+        exact[2],
+    }};
+    const std::array<RawKeyEvent, 1> extra_after{{
+        {XCB_INPUT_RAW_KEY_PRESS, kBackspace, 14U},
+    }};
+    const bool ok =
+        validate_raw_key_sequence(exact, chord) == RawKeyHistoryResult::Clear &&
+        validate_raw_key_sequence(before_chord, chord) ==
+            RawKeyHistoryResult::Foreign &&
+        validate_raw_key_sequence(interleaved, chord) ==
+            RawKeyHistoryResult::Foreign &&
+        validate_raw_key_sequence(after_chord, chord) ==
+            RawKeyHistoryResult::Foreign &&
+        validate_raw_key_sequence(wrong_order, chord) ==
+            RawKeyHistoryResult::Foreign &&
+        validate_raw_key_sequence(wrong_seq, chord) ==
+            RawKeyHistoryResult::Foreign &&
+        validate_raw_key_sequence(missing_release, chord) ==
+            RawKeyHistoryResult::Incomplete &&
+        validate_raw_key_sequence({}, chord) ==
+            RawKeyHistoryResult::Incomplete &&
+        validate_raw_key_sequence({}, {}) == RawKeyHistoryResult::Clear &&
+        validate_raw_key_sequence(extra_after, {}) ==
+            RawKeyHistoryResult::Foreign;
+    if (!ok) {
+      std::abort();
+    }
+    return true;
+  }();
+  (void)verified;
+}
+#endif
+
 bool tap(BoundedXcbConnection &connection, xcb_keycode_t key, bool shifted,
-         Deadline deadline, bool control = false, bool *queued = nullptr) {
+         Deadline deadline, bool control = false, bool *queued = nullptr,
+         std::array<std::uint32_t, 6> *sequences = nullptr,
+         std::size_t *sequence_count = nullptr) {
   if (queued != nullptr) {
     *queued = false;
+  }
+  if (sequence_count != nullptr) {
+    *sequence_count = 0;
   }
   if (!connection.is_open() || Clock::now() >= deadline) {
     return false;
@@ -909,6 +1047,14 @@ bool tap(BoundedXcbConnection &connection, xcb_keycode_t key, bool shifted,
   }
   if (control) {
     send(XCB_KEY_RELEASE, kControl);
+  }
+  if (sequences != nullptr) {
+    for (std::size_t i = 0; i < used; ++i) {
+      (*sequences)[i] = static_cast<std::uint32_t>(cookies[i].sequence);
+    }
+  }
+  if (sequence_count != nullptr) {
+    *sequence_count = used;
   }
   if (queued != nullptr) {
     *queued = true;
@@ -1557,6 +1703,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   };
   std::uint8_t xinput_opcode = 0;
   const auto prepare_xinput = [&] {
+    if (!connection.is_open()) {
+      return false;
+    }
     xcb_prefetch_extension_data(connection.get(), &xcb_input_id);
     auto xinput_barrier = reply<xcb_get_input_focus_reply_t>(
         connection, xcb_get_input_focus(connection.get()).sequence, deadline);
@@ -2066,76 +2215,70 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     return HotkeyKeysResult::Clear;
   };
-  enum class RawKeyHistoryResult { Clear, Foreign, Incomplete, Failed };
-  const auto observe_transition_raw_keys = [&](bool validate,
-                                               bool expect_cleanup_right =
-                                                   false,
-                                               bool allow_e2e_layout_keys =
-                                                   true) {
-    (void)allow_e2e_layout_keys;
-    if (!connection.is_open()) {
-      return RawKeyHistoryResult::Failed;
-    }
-    const auto observation_deadline =
-        std::min(deadline, Clock::now() + kRawKeyObservationBudget);
-    bool cleanup_right_pressed = false;
-    bool cleanup_right_released = false;
-    for (std::size_t count = 0; count < kMaxRawKeyEvents; ++count) {
-      if (Clock::now() >= observation_deadline) {
-        return RawKeyHistoryResult::Incomplete;
-      }
-      auto *event = xcb_poll_for_event(connection.get());
-      if (event == nullptr) {
-        if (xcb_connection_has_error(connection.get()) != 0) {
+  const auto observe_transition_raw_keys =
+      [&](bool validate, std::span<const ExpectedRawKey> expected_keys = {},
+          bool allow_e2e_layout_keys = true,
+          std::size_t max_events = kMaxRawKeyEvents) {
+        (void)allow_e2e_layout_keys;
+        if (!connection.is_open()) {
           return RawKeyHistoryResult::Failed;
         }
-        return !expect_cleanup_right || cleanup_right_released
-                   ? RawKeyHistoryResult::Clear
-                   : RawKeyHistoryResult::Incomplete;
-      }
-      const auto type = static_cast<std::uint8_t>(event->response_type & 0x7fU);
-      bool foreign = false;
-      if (validate && type == XCB_GE_GENERIC) {
-        const auto *generic =
-            reinterpret_cast<const xcb_ge_generic_event_t *>(event);
-        if (generic->extension == xinput_opcode &&
-            (generic->event_type == XCB_INPUT_RAW_KEY_PRESS ||
-             generic->event_type == XCB_INPUT_RAW_KEY_RELEASE)) {
-          const auto *raw =
-              reinterpret_cast<const xcb_input_raw_key_press_event_t *>(event);
-          if (
-#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-              allow_e2e_layout_keys &&
-              (raw->detail == KEY_LEFTCTRL + 8U ||
-               raw->detail == KEY_GRAVE + 8U ||
-               raw->detail == KEY_RIGHTCTRL + 8U ||
-               raw->detail == KEY_LEFTALT + 8U ||
-               raw->detail == KEY_BACKSLASH + 8U)
-#else
-              false
-#endif
-          ) {
-            foreign = false;
-          } else if (expect_cleanup_right && raw->detail == kRight) {
-            if (generic->event_type == XCB_INPUT_RAW_KEY_PRESS) {
-              foreign = cleanup_right_pressed || cleanup_right_released;
-              cleanup_right_pressed = true;
-            } else {
-              foreign = !cleanup_right_pressed || cleanup_right_released;
-              cleanup_right_released = true;
+        const auto observation_deadline =
+            std::min(deadline, Clock::now() + kRawKeyObservationBudget);
+        std::size_t matched = 0;
+        for (std::size_t count = 0; count < max_events; ++count) {
+          if (Clock::now() >= observation_deadline) {
+            return RawKeyHistoryResult::Incomplete;
+          }
+          auto *event = xcb_poll_for_event(connection.get());
+          if (event == nullptr) {
+            if (xcb_connection_has_error(connection.get()) != 0) {
+              return RawKeyHistoryResult::Failed;
             }
-          } else {
-            foreign = true;
+            return !validate || matched == expected_keys.size()
+                       ? RawKeyHistoryResult::Clear
+                       : RawKeyHistoryResult::Incomplete;
+          }
+          const auto type =
+              static_cast<std::uint8_t>(event->response_type & 0x7fU);
+          bool foreign = false;
+          if (validate && type == XCB_GE_GENERIC) {
+            const auto *generic =
+                reinterpret_cast<const xcb_ge_generic_event_t *>(event);
+            if (generic->extension == xinput_opcode &&
+                (generic->event_type == XCB_INPUT_RAW_KEY_PRESS ||
+                 generic->event_type == XCB_INPUT_RAW_KEY_RELEASE)) {
+              const auto *raw =
+                  reinterpret_cast<const xcb_input_raw_key_press_event_t *>(
+                      event);
+              if (
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+                  allow_e2e_layout_keys &&
+                  (raw->detail == KEY_LEFTCTRL + 8U ||
+                   raw->detail == KEY_GRAVE + 8U ||
+                   raw->detail == KEY_RIGHTCTRL + 8U ||
+                   raw->detail == KEY_LEFTALT + 8U ||
+                   raw->detail == KEY_BACKSLASH + 8U)
+#else
+                  false
+#endif
+              ) {
+                foreign = false;
+              } else {
+                foreign = !match_expected_raw_key(
+                    RawKeyEvent{generic->event_type, raw->detail,
+                                raw->full_sequence},
+                    expected_keys, matched);
+              }
+            }
+          }
+          std::free(event);
+          if (foreign) {
+            return RawKeyHistoryResult::Foreign;
           }
         }
-      }
-      std::free(event);
-      if (foreign) {
-        return RawKeyHistoryResult::Foreign;
-      }
-    }
-    return RawKeyHistoryResult::Incomplete;
-  };
+        return RawKeyHistoryResult::Incomplete;
+      };
   bool validate_transition_raw_keys = false;
   bool post_bridge_keymap_connection_lost = false;
   const auto ensure_layout = [&](int target) {
@@ -2347,13 +2490,17 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return true;
   };
   const auto cleanup_context_matches = [&](bool expect_cleanup_right = false) {
+    constexpr std::array<ExpectedRawKey, 2> kCleanupRight{{
+        {XCB_INPUT_RAW_KEY_PRESS, kRight, std::nullopt},
+        {XCB_INPUT_RAW_KEY_RELEASE, kRight, std::nullopt},
+    }};
     if (outcome.layout_transition !=
         DesktopLayoutTransitionState::RequestedUnresolved) {
       if (!context_matches(true, true)) {
         return false;
       }
       const auto history = expect_cleanup_right && validate_transition_raw_keys
-                               ? observe_transition_raw_keys(true, true)
+                               ? observe_transition_raw_keys(true, kCleanupRight)
                                : RawKeyHistoryResult::Clear;
       if (history != RawKeyHistoryResult::Clear) {
         outcome.rejection_stage = history == RawKeyHistoryResult::Foreign
@@ -2411,7 +2558,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                  Clock::now() - *idle_since >= kFastLayoutClientSettle) {
         const auto history =
             validate_transition_raw_keys
-                ? observe_transition_raw_keys(true, expect_cleanup_right)
+                ? observe_transition_raw_keys(
+                      true, expect_cleanup_right
+                                ? std::span<const ExpectedRawKey>{kCleanupRight}
+                                : std::span<const ExpectedRawKey>{})
                 : RawKeyHistoryResult::Clear;
         if (history != RawKeyHistoryResult::Clear) {
           outcome.rejection_stage = history == RawKeyHistoryResult::Foreign
@@ -2739,6 +2889,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return reject("selection_source_context_after");
     return true;
   };
+  std::size_t pre_paste_raw_key_events = 0;
   const auto orient_native_selection = [&](const SelectionRead &source,
                                            const AccessibleRange &range,
                                            bool forward) {
@@ -2762,13 +2913,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     bool queued = false;
     const bool collapsed = tap(connection, forward ? kLeft : kRight, false,
                                deadline, false, &queued);
-    if (queued)
+    if (queued) {
       outcome.status = WordEditStatus::PreparedNotReplayed;
+      pre_paste_raw_key_events += stroke_raw_key_count(false, false);
+    }
     if (!collapsed)
       return false;
     for (std::int32_t i = 0; i < count; ++i) {
-      if (!context_matches() || !editor_matches() ||
-          !tap(connection, forward ? kRight : kLeft, true, deadline))
+      if (!context_matches() || !editor_matches())
+        return false;
+      bool step_queued = false;
+      const bool step_accepted =
+          tap(connection, forward ? kRight : kLeft, true, deadline, false,
+              &step_queued);
+      if (step_queued)
+        pre_paste_raw_key_events += stroke_raw_key_count(true, false);
+      if (!step_accepted)
         return false;
     }
     const bool exact = context_matches() && editor_matches(range);
@@ -2869,9 +3029,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return std::pair{static_cast<std::int32_t>(anchor), body};
     };
     const auto trimmed_spec = trimmed_space_spec();
-    if (trimmed_spec && xinput_opcode == 0) {
-      (void)prepare_xinput();
-    }
     outcome.rejection_stage = "paste_source_before_publication";
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     punto_e2e_before_paste_publication();
@@ -2983,12 +3140,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       cancel_unsent_receipt();
       return;
     }
+    // Isolate pre-paste raw keys before submitting Ctrl+V; never blind-drain
+    // after submission so foreign keys during/after the chord stay visible.
+    const bool pre_paste_raw_keys_isolated =
+        trimmed_spec && xinput_opcode != 0 &&
+        observe_transition_raw_keys(false, {}, false,
+                                    kMaxRawKeyEvents +
+                                        pre_paste_raw_key_events) ==
+            RawKeyHistoryResult::Clear;
     bool paste_queued = false;
+    std::array<std::uint32_t, 6> paste_sequences{};
+    std::size_t paste_sequence_count = 0;
     // VTE's Ctrl+Shift+Insert requests CLIPBOARD without a layout-dependent
     // letter accelerator. Shift+Insert alone would request PRIMARY instead.
     const bool paste_accepted =
         tap(connection, terminal ? kTerminalPaste : kPaste, terminal, deadline,
-            true, &paste_queued);
+            true, &paste_queued, &paste_sequences, &paste_sequence_count);
     if (!paste_queued) {
       cancel_unsent_receipt();
       return;
@@ -3002,10 +3169,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!paste_accepted) {
       return;
     }
-    // Anchor external raw-key history right after Ctrl+V's checked XTEST sync.
+    const std::array<ExpectedRawKey, 4> expected_paste_chord{{
+        {XCB_INPUT_RAW_KEY_PRESS, kControl, paste_sequences[0]},
+        {XCB_INPUT_RAW_KEY_PRESS, kPaste, paste_sequences[1]},
+        {XCB_INPUT_RAW_KEY_RELEASE, kPaste, paste_sequences[2]},
+        {XCB_INPUT_RAW_KEY_RELEASE, kControl, paste_sequences[3]},
+    }};
     const bool post_paste_raw_keys_armed =
-        trimmed_spec && xinput_opcode != 0 &&
-        observe_transition_raw_keys(false) == RawKeyHistoryResult::Clear;
+        pre_paste_raw_keys_isolated &&
+        paste_sequence_count == expected_paste_chord.size();
     while (busy() && clipboard_time() &&
            wait(Clock::now() + std::chrono::milliseconds{1})) {
       pump();
@@ -3065,10 +3237,24 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         const auto trimmed_wait = [&](Deadline until) {
           return trimmed_input_idle() && wait(until) && trimmed_input_idle();
         };
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+        verify_paste_raw_key_matcher_once();
+#endif
+        bool paste_chord_verified = false;
         const auto post_paste_raw_keys_clear = [&] {
-          return post_paste_raw_keys_armed && xinput_opcode != 0 &&
-                 observe_transition_raw_keys(true, false, false) ==
-                     RawKeyHistoryResult::Clear;
+          if (!post_paste_raw_keys_armed || xinput_opcode == 0) {
+            return false;
+          }
+          const std::span<const ExpectedRawKey> expected_keys =
+              paste_chord_verified
+                  ? std::span<const ExpectedRawKey>{}
+                  : std::span<const ExpectedRawKey>{expected_paste_chord};
+          if (observe_transition_raw_keys(true, expected_keys, false) !=
+              RawKeyHistoryResult::Clear) {
+            return false;
+          }
+          paste_chord_verified = true;
+          return true;
         };
         const bool plain_space_proven =
             replacement && !replacement->empty() &&
@@ -3695,12 +3881,25 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       }
       return outcome;
     }
+    if (i == 0 && paragraph_word && xinput_opcode == 0 && !held_tab_paste &&
+        !paste_word && (!inverse || request.expected_position) &&
+        (current_word ||
+         (request.expected.size() >= 2 && request.expected.ends_with(' ') &&
+          request.replacement.size() >= 2 &&
+          request.replacement.ends_with(' ')))) {
+      outcome.rejection_stage = "xinput";
+      if (!prepare_xinput()) {
+        return outcome;
+      }
+      outcome.rejection_stage = "selection_prepare";
+    }
     bool stroke_queued = false;
     const bool accepted =
         tap(connection, kLeft, true, deadline, current_word, &stroke_queued);
     if (stroke_queued) {
       outcome.status = WordEditStatus::PreparedNotReplayed;
       selection_write_queued = true;
+      pre_paste_raw_key_events += stroke_raw_key_count(true, current_word);
     }
     if (!accepted) {
       log_selection_refusal("tap", i);
@@ -3900,7 +4099,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           native->start + (trim_front ? 1 : -1), native->end, {}};
       current_word_extending = true;
       confirmed_selection.reset();
-      if (!tap(connection, trim_front ? kRight : kLeft, true, deadline)) {
+      bool step_queued = false;
+      const bool step_accepted =
+          tap(connection, trim_front ? kRight : kLeft, true, deadline, false,
+              &step_queued);
+      if (step_queued) {
+        pre_paste_raw_key_events += stroke_raw_key_count(true, false);
+      }
+      if (!step_accepted) {
         (void)cleanup_prepared_selection(false);
         return outcome;
       }

@@ -92,7 +92,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "duplicate" if "duplicate_switch" in self._testMethodName else
                 "replace" if "descendant_replacement" in self._testMethodName else None)
             if (self._testMethodName.startswith("test_contenteditable_paragraph_automatic_layout") or
-                    self._testMethodName.startswith("test_contenteditable_paragraph_trimmed_space_")):
+                    self._testMethodName.startswith("test_contenteditable_paragraph_trimmed_space_") or
+                    self._testMethodName.startswith("test_contenteditable_paragraph_case_xinput_")):
                 self.contenteditable_source = ("before ", "", "")
                 contents = '<div><b>before </b><span></span></div>'
             elif self.contenteditable_mutation:
@@ -164,6 +165,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_automatic_layout_trimmed_space",
                 "test_contenteditable_paragraph_trimmed_space_undo",
                 "test_contenteditable_paragraph_trimmed_space_manual",
+                "test_contenteditable_paragraph_case_xinput_refusal",
+                "test_contenteditable_paragraph_trimmed_space_long_word",
+                "test_contenteditable_paragraph_trimmed_space_mixed_raw_keys",
             }:
                 cleanup_script += (
                     'a.addEventListener("paste",e=>{e.preventDefault();'
@@ -810,6 +814,204 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         )
         self.assertEqual(self.keyboard_group(), 0)
         self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def assert_paragraph_case_xinput_refusal(self, stage, expected_text, trigger_key, *, inverse=False):
+        arm = pathlib.Path("/run", f"punto-e2e-fail-initial-xinput-{stage}")
+        consumed = pathlib.Path("/run", f"punto-e2e-initial-xinput-{stage}-fault-consumed")
+        unsafe = pathlib.Path("/run/punto-e2e-unsafe-xcb-get-setup-after-xinput-failure")
+        for marker in (arm, consumed, unsafe):
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        diag = len(self.full_diagnostic())
+        arm.touch(mode=0o600)
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=trigger_key)
+        self.pump_until(consumed.exists, f"paragraph XInput {stage} fault consumed")
+        expected_diag = (
+            "Word edit dispatch status=2" if inverse
+            else "Word edit dispatch status=0 rejection_stage=xinput"
+        )
+        self.pump_until(
+            lambda: expected_diag in self.full_diagnostic()[diag:],
+            f"refused paragraph edit on XInput {stage}",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1], f"fresh state after {stage}")
+        self.assertFalse(arm.exists())
+        self.assertFalse(unsafe.exists())
+        slice_diag = self.full_diagnostic()[diag:]
+        self.assertNotIn("[punto-e2e] paste_source_validation ", slice_diag)
+        self.assertNotIn("[punto-e2e] clipboard_publish ", slice_diag)
+        # Clean pre-stroke refusal on immediate Ctrl+Z lets EventLoop fall back
+        # to NativeUndo (undoing the repaired trailing space, never selecting
+        # the word). Ctrl+Pause leaves the text and caret completely unchanged.
+        after_text = expected_text[:-1] if inverse else expected_text
+        end = len(after_text)
+        self.assertEqual(self.browser_state()[:3], [after_text, end, end])
+        self.harness.type_word("x")
+        self.pump_until(lambda: self.browser_state()[:3] == [after_text + "x", end + 1, end + 1],
+                        f"next key appends after {stage} refusal instead of overwriting")
+        self.harness.send_key(gtk.KEY_BACKSPACE)
+        if inverse:
+            self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(lambda: self.browser_state()[:3] == [expected_text, len(expected_text), len(expected_text)],
+                        f"restore text after {stage} next-key check")
+
+    def test_contenteditable_paragraph_case_xinput_refusal(self):
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "caret after prefix")
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
+                        "source word and caret before refused case change")
+        for stage in ("barrier", "version"):
+            self.assert_paragraph_case_xinput_refusal(stage, "before ghbdtn ", gtk.KEY_PAUSE)
+
+        # Healthy Ctrl+Pause followed by immediate Ctrl+Z inverse refusal on barrier.
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
+        self.wait_word_dispatches(1, "healthy Ctrl+Pause after XInput refusals")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before GHBDTN ", 14, 14],
+                        "case inverted after recovery")
+        self.assert_paragraph_case_xinput_refusal("barrier", "before GHBDTN ", gtk.KEY_Z, inverse=True)
+
+        # Healthy Ctrl+Pause followed by immediate Ctrl+Z inverse refusal on version.
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
+        self.wait_word_dispatches(3, "second healthy Ctrl+Pause before inverse version fault")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
+                        "case inverted back before inverse version refusal")
+        self.assert_paragraph_case_xinput_refusal("version", "before ghbdtn ", gtk.KEY_Z, inverse=True)
+
+        self.assertEqual(self.dispatches(), 4)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_contenteditable_paragraph_trimmed_space_long_word(self):
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        word = "ghbdtn" * 12  # 72 chars + space = 73 Shift+Left strokes (292 raw events > 256)
+        converted = "привет" * 12
+        upper = word.upper()
+        end = len("before ") + len(word) + 1
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "long word caret after prefix")
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.harness.type_word(word)
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(lambda: self.browser_state()[:3] == [f"before {word} ", end, end],
+                        "long word typed with trailing space")
+
+        # Manual Pause + immediate Ctrl+Z (73 Shift+Left strokes = 292 raw key events).
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_PAUSE)
+        self.wait_word_dispatches(1, "long word manual Pause dispatch")
+        self.pump_until(lambda: self.browser_state()[:3] == [f"before {converted} ", end, end],
+                        "long word manual Pause repairs trimmed space")
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "long word Pause inverse dispatch")
+        self.pump_until(lambda: self.browser_state()[:3] == [f"before {word} ", end, end],
+                        "long word Pause inverse drains >256 pre-paste raw keys and repairs space")
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+
+        # Ctrl+Pause + immediate Ctrl+Z on long word (same-layout XInput + >256 pre-paste events).
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
+        self.wait_word_dispatches(3, "long word Ctrl+Pause dispatch")
+        self.pump_until(lambda: self.browser_state()[:3] == [f"before {upper} ", end, end],
+                        "long word Ctrl+Pause repairs trimmed space")
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(4, "long word Ctrl+Pause inverse dispatch")
+        self.pump_until(lambda: self.browser_state()[:3] == [f"before {word} ", end, end],
+                        "long word Ctrl+Pause inverse drains >256 pre-paste raw keys and repairs space")
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+
+    def test_contenteditable_paragraph_trimmed_space_mixed_raw_keys(self):
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "mixed raw keys fixture caret after prefix")
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn", 13, 13],
+                        "mixed raw keys typed word")
+        markers = {name: pathlib.Path("/run", f"punto-e2e-{name}") for name in (
+            "arm-after-paste-delivered",
+            "after-paste-delivered",
+            "release-after-paste-delivered",
+        )}
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(markers["release-after-paste-delivered"].touch, exist_ok=True)
+        markers["arm-after-paste-delivered"].touch(mode=0o600)
+
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(markers["after-paste-delivered"].exists,
+                        "mixed raw keys post-paste barrier reached")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before привет", 13, 13],
+                        "trimmed paste delivered without trailing space")
+        # Inject a non-mutating foreign key while own Ctrl+V chord is still in XInput history.
+        self.xdo("key", "Shift_L")
+        self.assertFalse(self.key_is_down(gtk.KEY_LEFTSHIFT))
+        self.assertEqual(self.browser_state()[:3], ["before привет", 13, 13])
+        markers["release-after-paste-delivered"].touch(mode=0o600)
+        self.wait_word_dispatches(1, "trimmed paste completed after mixed raw key")
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "fresh DOM after mixed raw key settle")
+        self.assertEqual(self.browser_state()[:3], ["before привет", 13, 13])
+        repairs = [
+            line for line in self.full_diagnostic()[diag:].splitlines()
+            if line.startswith("[punto-e2e] trimmed_space_repair ")
+        ]
+        self.assertEqual(len(repairs), 1)
+        self.assertIn(" sent=0 ", repairs[0])
+        self.assertIn(" reason=raw_key_history", repairs[0])
+        self.assertNotIn(" sent=1 ", repairs[0])
+        self.assertEqual(self.keyboard_group(), 1)
         self.assert_paragraph_clipboard_restored(clipboard)
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertEqual(self.session_bridge_process.pid, helper_pid)

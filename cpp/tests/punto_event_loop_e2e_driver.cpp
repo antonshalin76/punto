@@ -1005,6 +1005,9 @@ extern "C" decltype(xcb_prefetch_extension_data)
 extern "C" void __wrap_xcb_prefetch_extension_data(xcb_connection_t *connection,
                                                    xcb_extension_t *extension) {
   if (extension == &xcb_input_id) {
+    (void)hold_private_paste_boundary("/run/punto-e2e-arm-xi-timing",
+                                      "/run/punto-e2e-during-xi",
+                                      "/run/punto-e2e-release-xi");
     const char *barrier = "/run/punto-e2e-fail-initial-xinput-barrier";
     const char *version = "/run/punto-e2e-fail-initial-xinput-version";
     if (consume_private_fault_marker(barrier)) {

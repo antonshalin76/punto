@@ -2215,6 +2215,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     return HotkeyKeysResult::Clear;
   };
+  std::size_t pre_paste_raw_key_events = 0;
   const auto observe_transition_raw_keys =
       [&](bool validate, std::span<const ExpectedRawKey> expected_keys = {},
           bool allow_e2e_layout_keys = true,
@@ -2279,6 +2280,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         }
         return RawKeyHistoryResult::Incomplete;
       };
+  const auto drain_preflight_raw_keys = [&] {
+    const std::size_t allowance =
+        std::exchange(pre_paste_raw_key_events, std::size_t{0});
+    return observe_transition_raw_keys(false, {}, false,
+                                       kMaxRawKeyEvents + allowance);
+  };
   bool validate_transition_raw_keys = false;
   bool post_bridge_keymap_connection_lost = false;
   const auto ensure_layout = [&](int target) {
@@ -2297,7 +2304,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
       punto_e2e_before_raw_key_observation();
 #endif
-      const auto history = observe_transition_raw_keys(false);
+      const auto history = drain_preflight_raw_keys();
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
       punto_e2e_after_raw_key_observation();
 #endif
@@ -2889,7 +2896,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return reject("selection_source_context_after");
     return true;
   };
-  std::size_t pre_paste_raw_key_events = 0;
   const auto orient_native_selection = [&](const SelectionRead &source,
                                            const AccessibleRange &range,
                                            bool forward) {
@@ -3136,18 +3142,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     punto_e2e_before_paste_chord();
 #endif
+    // Isolate pre-paste raw keys before final authorization and Ctrl+V; never
+    // blind-drain after submission so foreign keys during/after stay visible.
+    const bool pre_paste_raw_keys_isolated =
+        trimmed_spec && xinput_opcode != 0 &&
+        drain_preflight_raw_keys() == RawKeyHistoryResult::Clear;
     if (!source_matches() || !owns_pending()) {
       cancel_unsent_receipt();
       return;
     }
-    // Isolate pre-paste raw keys before submitting Ctrl+V; never blind-drain
-    // after submission so foreign keys during/after the chord stay visible.
-    const bool pre_paste_raw_keys_isolated =
-        trimmed_spec && xinput_opcode != 0 &&
-        observe_transition_raw_keys(false, {}, false,
-                                    kMaxRawKeyEvents +
-                                        pre_paste_raw_key_events) ==
-            RawKeyHistoryResult::Clear;
     bool paste_queued = false;
     std::array<std::uint32_t, 6> paste_sequences{};
     std::size_t paste_sequence_count = 0;
@@ -3882,16 +3885,20 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return outcome;
     }
     if (i == 0 && paragraph_word && xinput_opcode == 0 && !held_tab_paste &&
-        !paste_word && (!inverse || request.expected_position) &&
+        (!inverse || request.expected_position) &&
         (current_word ||
-         (request.expected.size() >= 2 && request.expected.ends_with(' ') &&
-          request.replacement.size() >= 2 &&
+         (!paste_word && request.expected.size() >= 2 &&
+          request.expected.ends_with(' ') && request.replacement.size() >= 2 &&
           request.replacement.ends_with(' ')))) {
       outcome.rejection_stage = "xinput";
       if (!prepare_xinput()) {
         return outcome;
       }
       outcome.rejection_stage = "selection_prepare";
+      if (!context_matches() || !editor_matches()) {
+        log_selection_refusal("context", i);
+        return outcome;
+      }
     }
     bool stroke_queued = false;
     const bool accepted =

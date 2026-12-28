@@ -52,16 +52,19 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.browser = None
         self.addCleanup(self.cleanup_browser)
         page = self.profile / "page.html"
-        second_value = ("" if self._testMethodName in {
-            "test_extensionless_first_word_in_another_field",
-            "test_extensionless_physical_tab_preserves_next_field_correction",
-            "test_extensionless_automatic_tab_orders_next_field",
-            "test_extensionless_redundant_status_preserves_automatic_tab",
-        } else "ghbdtn")
+        second_value = (
+            "other" if self._testMethodName == "test_contenteditable_paragraph_case_xinput_focus_change_refuses"
+            else "" if self._testMethodName in {
+                "test_extensionless_first_word_in_another_field",
+                "test_extensionless_physical_tab_preserves_next_field_correction",
+                "test_extensionless_automatic_tab_orders_next_field",
+                "test_extensionless_redundant_status_preserves_automatic_tab",
+            } else "ghbdtn")
         layout_sources = {
             "test_extensionless_current_ru_word_with_en_desktop": "привет",
             "test_extensionless_current_en_word_with_ru_desktop": "ghbdtn",
             "test_current_word_whitespace_boundary_layout": "before ghbdtn-ghbdtn",
+            "test_current_word_long_plain_layout_immediate_undo": "before " + "ghbdtn" * 12,
             "test_extensionless_selected_ru_word_with_en_desktop": "привет",
             "test_extensionless_selected_en_word_with_ru_desktop": "ghbdtn",
             "test_selected_primary_punctuation_key_levels": "бБюЮжЖэЭхХъЪёЁ",
@@ -166,6 +169,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_trimmed_space_undo",
                 "test_contenteditable_paragraph_trimmed_space_manual",
                 "test_contenteditable_paragraph_case_xinput_refusal",
+                "test_contenteditable_paragraph_case_xinput_focus_change_refuses",
                 "test_contenteditable_paragraph_trimmed_space_long_word",
                 "test_contenteditable_paragraph_trimmed_space_mixed_raw_keys",
             }:
@@ -898,6 +902,59 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
+    def test_contenteditable_paragraph_case_xinput_focus_change_refuses(self):
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "caret after prefix")
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
+                        "source word with trailing space")
+        markers = {name: pathlib.Path("/run", f"punto-e2e-{name}") for name in (
+            "arm-xi-timing",
+            "during-xi",
+            "release-xi",
+        )}
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(markers["release-xi"].touch, exist_ok=True)
+
+        diag = len(self.full_diagnostic())
+        markers["arm-xi-timing"].touch(mode=0o600)
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
+        self.pump_until(markers["during-xi"].exists, "same-layout paragraph XI in flight")
+        self.xdo("key", "Tab", "End")
+        self.pump_until(lambda: self.browser_state()[3:7] == ["other", 5, 5, "b"],
+                        "focus moved to field B with collapsed caret before XI release")
+        markers["release-xi"].touch(mode=0o600)
+        self.pump_until(
+            lambda: "Word edit dispatch status=0 rejection_stage=selection_prepare"
+            in self.full_diagnostic()[diag:],
+            "stale focus after XI preparation refused before first selection stroke",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1], "fresh DOM after XI refusal")
+        slice_diag = self.full_diagnostic()[diag:]
+        self.assertNotIn("[punto-e2e] paste_source_validation ", slice_diag)
+        self.assertNotIn("[punto-e2e] clipboard_publish ", slice_diag)
+        self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+        self.assertEqual(self.browser_state()[3:7], ["other", 5, 5, "b"])
+        self.harness.type_word("x")
+        self.pump_until(lambda: self.browser_state()[3:7] == ["otherx", 6, 6, "b"],
+                        "next key appends to field B without overwriting")
+        self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
     def test_contenteditable_paragraph_trimmed_space_long_word(self):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
@@ -1537,6 +1594,48 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def test_current_word_whitespace_boundary_layout(self):
         self.assert_layout_follows_actual_source(
             "before ghbdtn-ghbdtn", 0, "before привет-привет", 1, roundtrip=True)
+
+    def test_current_word_long_plain_layout_immediate_undo(self):
+        source = "before " + "ghbdtn" * 12
+        expected = "before " + "привет" * 12
+        caret = len(source)
+        self.xdo("key", "End")
+        self.pump_until(lambda: self.browser_state()[:3] == [source, caret, caret],
+                        "pre-existing 72-char plain word without daemon history")
+        self.set_desktop_layout(0)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+
+        self.harness.send_key(gtk.KEY_PAUSE)
+        self.pump_until(lambda: self.browser_state()[:3] == [expected, caret, caret],
+                        "72-char plain word converted to Russian")
+        self.wait_word_dispatches(1, "72-char plain layout dispatch")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.desktop_source_role(), 1)
+        self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline",
+                        "plain clipboard restored after conversion")
+
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.pump_until(lambda: self.browser_state()[:3] == [source, caret, caret],
+                        "immediate Ctrl+Z restores full 72-char source word")
+        self.wait_word_dispatches(2, "72-char plain inverse dispatch")
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "fresh DOM after 72-char plain inverse")
+        self.assertEqual(self.browser_state()[:3], [source, caret, caret])
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+        self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline",
+                        "plain clipboard restored after inverse")
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.browser_state()[:3] == [source + "f", caret + 1, caret + 1],
+                        "next physical key follows restored English layout")
+        self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        for key in (gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
 
     def test_auto_tab_never_converts_only_a_retyped_ending(self):
         self.harness.type_word("start")

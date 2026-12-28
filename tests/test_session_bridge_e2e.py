@@ -842,6 +842,27 @@ def peer_rebind_and_body_check(socket_path: str, helper_id: str,
         raise RuntimeError("ConfirmInsertedBody accepted wrong wire signature")
     except GLib.Error:
         pass
+    for args, expected in (
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, "", -1, -1, ""), 1),
+            ((helper_id, os.getpid(), monotonic_us() - 1, token, -1, -1, ""), 3),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, "bad", -1, -1, ""), 2),
+            ((helper_id, os.getpid(), monotonic_us() + 300_000, token, 0, 4, "bad"), 2)):
+        reply = c1.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ObserveTypingPosition",
+            GLib.Variant("(sutsiis)", args),
+            GLib.VariantType("(ustssottuiiiiissi)"),
+            Gio.DBusCallFlags.NONE, 300, None).unpack()
+        if (reply[0] != expected or reply[1] != helper_id or
+                reply[14] or reply[15] or reply[16] != -1):
+            raise RuntimeError(f"ObserveTypingPosition mismatch for {args!r}: {reply!r}")
+    try:
+        c1.call_sync(
+            None, PEER_PATH, PEER_IFACE, "ObserveTypingPosition",
+            GLib.Variant("(suts)", (helper_id, os.getpid(), monotonic_us() + 300_000, token)),
+            None, Gio.DBusCallFlags.NONE, 300, None)
+        raise RuntimeError("ObserveTypingPosition accepted wrong wire signature")
+    except GLib.Error:
+        pass
     c2.close_sync(None)
     c1.close_sync(None)
     return 0

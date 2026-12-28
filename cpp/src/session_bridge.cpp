@@ -2002,15 +2002,18 @@ void SessionBridge::handle_method(GDBusConnection *connection,
   const bool word = g_strcmp0(method, "ObserveWord") == 0;
   const bool terminal = g_strcmp0(method, "ConfirmTerminalWord") == 0;
   const bool inserted_body = g_strcmp0(method, "ConfirmInsertedBody") == 0;
+  const bool typing_position =
+      g_strcmp0(method, "ObserveTypingPosition") == 0;
   if (origin_only || selection || word || terminal || inserted_body ||
-      g_strcmp0(method, "ObserveEditor") == 0) {
+      typing_position || g_strcmp0(method, "ObserveEditor") == 0) {
     using punto::AccessibleScope;
-    const auto scope = origin_only     ? AccessibleScope::Child
-                       : selection     ? AccessibleScope::Selection
-                       : word          ? AccessibleScope::Word
-                       : terminal      ? AccessibleScope::Terminal
-                       : inserted_body ? AccessibleScope::InsertedBody
-                                       : AccessibleScope::Range;
+    const auto scope = origin_only       ? AccessibleScope::Child
+                       : selection       ? AccessibleScope::Selection
+                       : word            ? AccessibleScope::Word
+                       : terminal        ? AccessibleScope::Terminal
+                       : inserted_body   ? AccessibleScope::InsertedBody
+                       : typing_position ? AccessibleScope::TypingPosition
+                                         : AccessibleScope::Range;
     const gchar *helper = nullptr, *token = nullptr, *sha = "", *identity = "";
     guint pid = 0;
     guint64 deadline = 0;

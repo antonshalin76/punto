@@ -75,6 +75,13 @@ GVariant *AccessibleObservation::wire(std::string_view helper,
         focus_generation, observed_us, provider_pid, caret, selection_start,
         selection_end, range.start, range.end, range.sha256.c_str(),
         token.c_str(), static_cast<guchar>(range.at_word_start));
+  if (scope == AccessibleScope::TypingPosition)
+    return g_variant_new(
+        "(ustssottuiiiiissi)", static_cast<guint>(status), identity.c_str(),
+        bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
+        focus_generation, observed_us, provider_pid, caret, selection_start,
+        selection_end, range.start, range.end, range.sha256.c_str(),
+        token.c_str(), character_count);
   return g_variant_new("(ustssottuiiiiiss)", static_cast<guint>(status),
                        identity.c_str(), bus_epoch, registry_owner.c_str(),
                        provider.c_str(), object.c_str(), focus_generation,
@@ -708,6 +715,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                               (self->request.scope == AccessibleScope::Word ||
                                self->request.scope == AccessibleScope::Range ||
                                self->request.scope ==
+                                   AccessibleScope::TypingPosition ||
+                               self->request.scope ==
                                    AccessibleScope::InsertedBody))
                             self->read_entry(meta);
                           else
@@ -937,8 +946,13 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   void read_range(Meta before) {
     ++range_attempts;
     if (range_attempts > 1 && !word_block.empty() &&
-        request.scope == AccessibleScope::Range && !request.expected_range &&
-        (before.caret != observation.caret || before.selections != 0)) {
+        (request.scope == AccessibleScope::Range ||
+         request.scope == AccessibleScope::TypingPosition) &&
+        !request.expected_range &&
+        (before.caret != observation.caret ||
+         (request.scope == AccessibleScope::TypingPosition &&
+          before.count != observation.character_count) ||
+         before.selections != 0)) {
       finish(AccessibleStatus::Stale);
       return;
     }
@@ -993,6 +1007,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     observation.caret = before.caret;
     observation.selection_start = before.start;
     observation.selection_end = before.end;
+    observation.character_count =
+        request.scope == AccessibleScope::TypingPosition ? before.count : -1;
     if (before.end - before.start > kAccessibleRangeCharacters) {
       if (!word_block.empty() || request.expected_range ||
           request.scope == AccessibleScope::Selection) {
@@ -1351,9 +1367,11 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   void reobserve_range() {
     // A rich editor may deliver the typed character's caret signal while
     // reading the paragraph. Keep the original parent, child and roster.
-    const bool same_block = request.scope == AccessibleScope::Range &&
-                            !request.expected_range && !word_block.empty() &&
-                            block_parent.selections == 0 && range_attempts <= 3;
+    const bool same_block =
+        (request.scope == AccessibleScope::Range ||
+         request.scope == AccessibleScope::TypingPosition) &&
+        !request.expected_range && !word_block.empty() &&
+        block_parent.selections == 0 && range_attempts <= 3;
     if ((word_block.empty() || same_block) &&
         request.scope != AccessibleScope::Word &&
         request.scope != AccessibleScope::Terminal &&

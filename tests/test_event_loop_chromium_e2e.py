@@ -173,6 +173,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_case_xinput_caret_move_refuses",
                 "test_contenteditable_paragraph_case_xinput_untracked_pause_refuses",
                 "test_contenteditable_paragraph_case_xinput_inverse_caret_move_refuses",
+                "test_contenteditable_paragraph_case_xinput_selection_undo_stale",
+                "test_contenteditable_paragraph_case_xinput_forward",
                 "test_contenteditable_paragraph_trimmed_space_long_word",
                 "test_contenteditable_paragraph_trimmed_space_mixed_raw_keys",
             }:
@@ -907,8 +909,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def check_paragraph_case_xinput_in_flight_refuses(
         self, *, move_in_flight, wait_moved, assert_after_refusal,
-        before_arm=None, trigger=None,
+        before_type=None, typed_text="before ghbdtn ", before_arm=None,
+        trigger=None,
         expected_diag="Word edit dispatch status=0 rejection_stage=selection_prepare",
+        expected_prepare_diag=None,
         expected_dispatches=0, expected_group=0,
     ):
         clipboard = self.plain_clipboard_snapshot()
@@ -918,9 +922,11 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
                         "caret after prefix")
         self.assertEqual(gtk.ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
+        if before_type is not None:
+            before_type()
         self.harness.type_word("ghbdtn")
         self.harness.send_key(gtk.KEY_SPACE)
-        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
+        self.pump_until(lambda: self.browser_state()[:3] == [typed_text, 14, 14],
                         "source word with trailing space")
         markers = {name: pathlib.Path("/run", f"punto-e2e-{name}") for name in (
             "arm-xi-timing",
@@ -950,6 +956,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         )
         self.wait_for_fresh_dom(self.browser_state()[-1], "fresh DOM after XI refusal")
         slice_diag = self.full_diagnostic()[diag:]
+        if expected_prepare_diag is not None:
+            self.assertIn(expected_prepare_diag, slice_diag)
         self.assertNotIn("[punto-e2e] paste_source_validation ", slice_diag)
         self.assertNotIn("[punto-e2e] clipboard_publish ", slice_diag)
         assert_after_refusal()
@@ -968,6 +976,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self, *, before_arm=None, trigger=None,
         expected_text="before ghbdtn ", next_text="beforex ghbdtn ",
         expected_diag="Word edit dispatch status=0 rejection_stage=selection_prepare",
+        expected_prepare_diag=None,
         expected_dispatches=0, expected_group=0,
     ):
         def assert_after_refusal():
@@ -988,6 +997,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             ),
             assert_after_refusal=assert_after_refusal,
             expected_diag=expected_diag,
+            expected_prepare_diag=expected_prepare_diag,
             expected_dispatches=expected_dispatches,
             expected_group=expected_group,
         )
@@ -1041,11 +1051,98 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             trigger=lambda: self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z),
             expected_text="before привет ",
             next_text="beforeч привет ",
-            expected_diag="Word edit dispatch status=0",
+            expected_diag="Word edit dispatch status=0 rejection_stage=inverse_editor_changed",
+            expected_prepare_diag="[punto] Selection preparation refused phase=context stroke=0",
             expected_dispatches=1,
             expected_group=1,
         )
         self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+
+    def test_contenteditable_paragraph_case_xinput_selection_undo_stale(self):
+        def prepare_converted_selection():
+            self.xdo("key", "Left", "ctrl+shift+Left")
+            self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 7, 13],
+                            "selected paragraph word before Shift+Pause")
+            self.send_chord((gtk.KEY_LEFTSHIFT,))
+            self.wait_word_dispatches(1, "first selection layout conversion")
+            self.pump_until(lambda: self.browser_state()[:3] == ["before привет ", 13, 13],
+                            "converted selection before stable undo")
+            self.wait_for_fresh_dom(self.browser_state()[-1], "converted dom")
+            self.assertEqual(self.keyboard_group(), 1)
+            # Positive control: stable explicit selection undo restores the word.
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+            self.wait_word_dispatches(2, "stable explicit selection undo")
+            self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 13, 13],
+                            "stable selection undo restores original word")
+            self.wait_for_fresh_dom(self.browser_state()[-1], "restored dom")
+            self.assertEqual(self.keyboard_group(), 0)
+            self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+            # Convert selection again, then move and type during XI on Ctrl+Z.
+            self.xdo("key", "ctrl+shift+Left")
+            self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 7, 13],
+                            "re-selected paragraph word before stale undo")
+            self.send_chord((gtk.KEY_LEFTSHIFT,))
+            self.wait_word_dispatches(3, "second selection layout conversion")
+            self.pump_until(lambda: self.browser_state()[:3] == ["before привет ", 13, 13],
+                            "converted selection before stale inverse")
+            self.wait_for_fresh_dom(self.browser_state()[-1], "second converted dom")
+            self.assertEqual(self.keyboard_group(), 1)
+
+        def move_and_type_in_flight():
+            self.xdo("key", "End")
+            self.xdo("key", "9")
+
+        def assert_after_refusal():
+            self.assertEqual(self.browser_state()[:3], ["before привет 9", 15, 15])
+            self.harness.type_word("x")
+            self.pump_until(lambda: self.browser_state()[:3] == ["before привет 9ч", 16, 16],
+                            "next key appends after preserved unrelated digit")
+
+        self.check_paragraph_case_xinput_in_flight_refuses(
+            before_arm=prepare_converted_selection,
+            trigger=lambda: self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z),
+            move_in_flight=move_and_type_in_flight,
+            wait_moved=lambda: self.pump_until(
+                lambda: self.browser_state()[:3] == ["before привет 9", 15, 15],
+                "caret moved and unrelated digit typed before XI release",
+            ),
+            assert_after_refusal=assert_after_refusal,
+            expected_diag="Word edit dispatch status=0 rejection_stage=inverse_editor_changed",
+            expected_prepare_diag="[punto] Selection preparation refused phase=context stroke=0",
+            expected_dispatches=3,
+            expected_group=1,
+        )
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+
+    def test_contenteditable_paragraph_case_xinput_forward(self):
+        def add_duplicate_tail():
+            self.xdo("type", "ghbdtn ")
+            self.xdo("key", "ctrl+Left")
+            self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 7, 7],
+                            "duplicate tail after prefix")
+
+        def assert_after_refusal():
+            self.assertEqual(self.browser_state()[:3], ["before ghbdtn ghbdtn ", 21, 21])
+            self.harness.type_word("x")
+            self.pump_until(
+                lambda: self.browser_state()[:3] == ["before ghbdtn ghbdtn x", 22, 22],
+                "next key appends at moved caret without converting second duplicate word",
+            )
+
+        self.check_paragraph_case_xinput_in_flight_refuses(
+            before_type=add_duplicate_tail,
+            typed_text="before ghbdtn ghbdtn ",
+            trigger=lambda: self.harness.send_key(gtk.KEY_PAUSE),
+            move_in_flight=lambda: self.xdo("key", "End"),
+            wait_moved=lambda: self.pump_until(
+                lambda: self.browser_state()[:3] == ["before ghbdtn ghbdtn ", 21, 21],
+                "caret moved forward across existing duplicate word before XI release",
+            ),
+            assert_after_refusal=assert_after_refusal,
+            expected_diag="Word edit dispatch status=0 rejection_stage=current_word_caret_not_ready",
+            expected_dispatches=0,
+            expected_group=0,
+        )
 
     def test_contenteditable_paragraph_trimmed_space_long_word(self):
         clipboard = self.plain_clipboard_snapshot()

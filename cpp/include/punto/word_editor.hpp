@@ -104,6 +104,10 @@ struct WordEditOutcome {
   std::vector<KeyEntry> replacement_keys;
   // A focused entry can contain duplicate words and multiple paragraphs.
   std::optional<WordEditPosition> replacement_position;
+  // Initial collapsed endpoint proved by Inverse before an eligible fallback.
+  std::optional<WordEditPosition> fallback_position;
+  // Only explicit non-stale Inverse refusals may fall back to NativeUndo.
+  bool allow_native_undo_fallback = false;
 };
 
 // Bounded X11 executor. Dispatched means the server accepted the

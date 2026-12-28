@@ -465,7 +465,11 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
       call.scope != AccessibleScope::Word ||
       (read > 0 && sd_bus_message_read(message, "y", &at_word_start) > 0 &&
        at_word_start <= 1);
-  if (read > 0 && identity_read && word_start_read &&
+  const bool typing_position_read =
+      call.scope != AccessibleScope::TypingPosition ||
+      (read > 0 &&
+       sd_bus_message_read(message, "i", &value.character_count) > 0);
+  if (read > 0 && identity_read && word_start_read && typing_position_read &&
       sd_bus_message_at_end(message, 1) > 0 && status <= 4 && helper &&
       registry && provider && object && sha && token && identity &&
       std::strlen(identity) <= 64 && std::strlen(helper) <= 64 &&
@@ -611,6 +615,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   const bool word = scope == AccessibleScope::Word;
   const bool terminal = scope == AccessibleScope::Terminal;
   const bool inserted_body = scope == AccessibleScope::InsertedBody;
+  const bool typing_position = scope == AccessibleScope::TypingPosition;
   if (provider_pid == 0 || started >= hard_deadline ||
       (scope == AccessibleScope::Child && expected_range) ||
       (preparation &&
@@ -645,6 +650,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                        : word                            ? "ObserveWord"
                        : terminal                        ? "ConfirmTerminalWord"
                        : inserted_body                   ? "ConfirmInsertedBody"
+                       : typing_position                 ? "ObserveTypingPosition"
                                                          : "ObserveEditor";
   if (sd_bus_message_new_method_call(bus.get(), &raw_message, nullptr, kPath,
                                      kInterface, method) < 0)
@@ -725,6 +731,12 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
        (value.caret != -1 || value.selection_start != -1 ||
         value.selection_end != -1 || value.range.start != -1 ||
         value.range.end != -1 || !value.range.sha256.empty())) ||
+      (typing_position &&
+       (value.character_count < 0 || value.caret < 0 ||
+        value.caret > value.character_count || value.selection_start < 0 ||
+        value.selection_end < value.selection_start ||
+        value.selection_end > value.character_count ||
+        (value.range.end >= 0 && value.range.end > value.character_count))) ||
       (!expected_token.empty() && expected_token != value.token) ||
       (expected_range &&
        (expected_range->start != value.range.start ||

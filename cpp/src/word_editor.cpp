@@ -1482,6 +1482,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
        request.expected_focus != *initial_focus) ||
       (request.source_locked_mods >= 0 &&
        request.source_locked_mods != initial_state->locked_mods)) {
+    if (inverse && initial_state && initial_focus &&
+        initial_state->group != request.source_layout &&
+        (request.expected_focus == 0 ||
+         request.expected_focus == *initial_focus) &&
+        (request.source_locked_mods < 0 ||
+         request.source_locked_mods == initial_state->locked_mods)) {
+      outcome.allow_native_undo_fallback = true;
+    }
     return outcome;
   }
   outcome.rejection_stage = "text_plan";
@@ -1502,6 +1510,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       !resolve_locked_levels(
           connection, initial_state->locked_mods, keyboard->num_lock_mask,
           keyboard->xkb_map_identity, *expected, *replacement, deadline)) {
+    if (inverse) {
+      outcome.allow_native_undo_fallback = true;
+    }
     return outcome;
   }
   if (word && !current_word)
@@ -1610,6 +1621,17 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         source.object, start + static_cast<std::int64_t>(
                                    utf8_codepoint_count(outcome.replacement))};
   };
+  const bool tracked_manual = current_word && !request.expected.empty() &&
+                              !request.expected_editor_token.empty();
+  const bool track_typing_position =
+      kind == ActiveWindowKind::Gui &&
+      (request.operation == WordEditOperation::Word || tracked_manual);
+  const auto reject_stale_inverse = [&] {
+    outcome.rejection_stage = "inverse_editor_changed";
+    outcome.allow_native_undo_fallback = false;
+    outcome.fallback_position.reset();
+    return outcome;
+  };
   if (kind == ActiveWindowKind::Gui) {
     outcome.rejection_stage = "editor_context";
     if (counted && request.expected_editor_token.empty()) {
@@ -1624,7 +1646,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     auto observed = desktop_layout_->observe_editor(
         lease->info(), *editor_pid, deadline, wait_,
         request.expected_editor_token, std::nullopt,
-        selection ? AccessibleScope::Selection : AccessibleScope::Range);
+        selection               ? AccessibleScope::Selection
+        : track_typing_position ? AccessibleScope::TypingPosition
+                                : AccessibleScope::Range);
     if (observed.status != AccessibleStatus::Observed || !lease->valid()) {
       const auto now = Clock::now();
       std::fprintf(
@@ -1643,14 +1667,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
               std::chrono::duration_cast<std::chrono::microseconds>(deadline -
                                                                     now)
                   .count()));
+      if (inverse &&
+          (observed.status == AccessibleStatus::Stale || !lease->valid())) {
+        return reject_stale_inverse();
+      }
       return outcome;
     }
     if (!position_matches(observed)) {
-      outcome.rejection_stage = "inverse_editor_changed";
-      return outcome;
+      return reject_stale_inverse();
     }
     outcome.editor_token = observed.token;
     initial_editor = std::move(observed);
+    if (inverse && !request.expected_position && initial_editor->caret >= 0 &&
+        initial_editor->selection_start == initial_editor->selection_end) {
+      outcome.fallback_position =
+          WordEditPosition{initial_editor->object, initial_editor->caret};
+    }
     if (selection &&
         (initial_editor->range.start < 0 ||
          initial_editor->range.end <= initial_editor->range.start)) {
@@ -1683,8 +1715,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                                       std::nullopt) {
     if (!initial_editor)
       return kind == ActiveWindowKind::Terminal;
-    const bool check_object =
-        range || (native_undo && request.expected_position);
+    const bool check_object = range || native_undo;
     const auto observed = desktop_layout_->observe_editor(
         lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
         range,
@@ -1698,7 +1729,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         observed.object != initial_editor->object)
       paragraph_word = true;
     return observed.status == AccessibleStatus::Observed && lease->valid() &&
-           (!native_undo || position_matches(observed)) &&
+           (!native_undo ||
+            (position_matches(observed) &&
+             observed.caret == initial_editor->caret &&
+             observed.selection_start == initial_editor->selection_start &&
+             observed.selection_end == initial_editor->selection_end)) &&
            (!check_object || observed.object == initial_editor->object);
   };
   std::uint8_t xinput_opcode = 0;
@@ -1764,6 +1799,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return prepare_xinput();
   };
   if (!prepare_transition_extensions()) {
+    if (inverse && outcome.rejection_stage == "xinput" && lease->valid()) {
+      outcome.allow_native_undo_fallback = true;
+    }
     return outcome;
   }
   outcome.rejection_stage = "active_client";
@@ -2479,6 +2517,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return outcome;
   outcome.rejection_stage = "context_changed";
   if (!context_matches()) {
+    if (inverse) {
+      return reject_stale_inverse();
+    }
     return outcome;
   }
 
@@ -3358,8 +3399,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
   };
   if (native_undo) {
-    if (!ensure_layout(0) || !renew_budget(kMacroBudget) || !editor_matches())
+    if (!ensure_layout(0) || !renew_budget(kMacroBudget))
       return outcome;
+    if (!editor_matches()) {
+      outcome.rejection_stage = "inverse_editor_changed";
+      return outcome;
+    }
     bool undo_queued = false;
     const bool undo_accepted =
         tap(connection, kUndo, false, deadline, true, &undo_queued);
@@ -3829,8 +3874,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const auto selection_strokes =
       current_word ? std::size_t{1} : expected->size();
   bool manual_caret_advanced = false;
-  const bool tracked_manual = current_word && !request.expected.empty() &&
-                              !request.expected_editor_token.empty();
   const bool tracked_readiness =
       (request.operation == WordEditOperation::Word || tracked_manual) &&
       initial_editor &&
@@ -3850,6 +3893,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   outcome.rejection_stage = "selection_prepare";
   if (!context_matches() || !editor_matches()) {
     log_selection_refusal("context", 0);
+    if (inverse) {
+      return reject_stale_inverse();
+    }
     return outcome;
   }
   const auto same_editor_identity = [&](const AccessibleObservation &ready) {
@@ -3871,12 +3917,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                      : selection_strokes);
     auto ready = desktop_layout_->observe_editor(
         lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-        std::nullopt, AccessibleScope::Range);
+        std::nullopt, AccessibleScope::TypingPosition);
+    const auto caret_delta = ready.caret - initial_editor->caret;
+    const auto count_delta =
+        ready.character_count - initial_editor->character_count;
+    // A widget may expose the typed final space before its caret crosses it.
+    const bool settled_separator =
+        !current_word && typed > 1 && request.expected.ends_with(' ') &&
+        request.source_keys.size() == selection_strokes &&
+        request.source_keys.back().code == KEY_SPACE && caret_delta == 1 &&
+        count_delta == 0 && ready.caret == ready.character_count;
     if (!same_editor_identity(ready) ||
         ready.selection_start != ready.selection_end ||
-        (!current_word && ready.caret < typed) ||
-        ready.caret < initial_editor->caret ||
-        ready.caret - initial_editor->caret > typed)
+        ready.character_count < 0 || initial_editor->character_count < 0 ||
+        (!current_word && ready.caret < typed) || caret_delta < 0 ||
+        caret_delta > typed ||
+        (count_delta != caret_delta && !settled_separator))
       return outcome;
     manual_caret_advanced =
         current_word && ready.caret != initial_editor->caret;
@@ -3911,6 +3967,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         request.replacement.ends_with(' ')))) {
     outcome.rejection_stage = "xinput";
     if (!prepare_xinput()) {
+      if (inverse && lease->valid()) {
+        outcome.allow_native_undo_fallback = true;
+      }
       return outcome;
     }
     outcome.rejection_stage = "selection_prepare";
@@ -3922,7 +3981,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       // when the input extensions were initialized.
       const auto ready = desktop_layout_->observe_editor(
           lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-          std::nullopt, AccessibleScope::Range);
+          std::nullopt,
+          track_typing_position ? AccessibleScope::TypingPosition
+                                : AccessibleScope::Range);
       if (!same_editor_identity(ready) ||
           ready.caret != initial_editor->caret ||
           ready.selection_start != initial_editor->selection_start ||
@@ -3930,13 +3991,21 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           ready.range.start != initial_editor->range.start ||
           ready.range.end != initial_editor->range.end ||
           ready.range.sha256 != initial_editor->range.sha256 ||
-          ready.range.identity != initial_editor->range.identity) {
+          ready.range.identity != initial_editor->range.identity ||
+          (track_typing_position &&
+           ready.character_count != initial_editor->character_count)) {
         log_selection_refusal("context", 0);
+        if (inverse) {
+          return reject_stale_inverse();
+        }
         return outcome;
       }
     }
     if (!lease->valid() || !context_matches()) {
       log_selection_refusal("context", 0);
+      if (inverse) {
+        return reject_stale_inverse();
+      }
       return outcome;
     }
   }

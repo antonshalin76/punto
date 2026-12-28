@@ -3375,7 +3375,10 @@ void EventLoop::process_pending_word_edit() {
   lifetime_telemetry_.tail_len_sum.fetch_add(request.expected.size(),
                                              std::memory_order_relaxed);
   if (undo && learned_word.empty() &&
-      outcome.status == WordEditStatus::Rejected && keyboard_observation_) {
+      outcome.status == WordEditStatus::Rejected &&
+      outcome.allow_native_undo_fallback &&
+      outcome.rejection_stage != "inverse_editor_changed" &&
+      keyboard_observation_) {
     WordEditRequest fallback{{},
                              {},
                              -1,
@@ -3388,7 +3391,9 @@ void EventLoop::process_pending_word_edit() {
                              0,
                              std::nullopt};
     fallback.expected_editor_token = request.expected_editor_token;
-    fallback.expected_position = request.expected_position;
+    fallback.expected_position = request.expected_position
+                                     ? request.expected_position
+                                     : outcome.fallback_position;
     outcome = word_editor_->execute(fallback);
     exact_inverse = false;
   }

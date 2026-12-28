@@ -6555,6 +6555,20 @@ void test_baseline_stops_on_post_pump_connection_loss() {
                                         clipboard, ownership_timestamp)));
     expect(!own_error && xcb_flush(external.value) > 0,
            "publish external owner for second post-pump fault");
+    Connection conn = connect_to(server.display.c_str());
+    identity_fault::connection = conn.value;
+    identity_fault::inject_error = false;
+    identity_fault::owner_queries_before_error = 2;
+    identity_fault::error_delivered = false;
+    identity_fault::disconnected = false;
+    identity_fault::owner_query_after_close = false;
+    struct IdentityFaultReset {
+      ~IdentityFaultReset() {
+        identity_fault::connection = nullptr;
+        identity_fault::inject_error = false;
+        identity_fault::owner_queries_before_error = 0;
+      }
+    } reset_identity_fault;
     std::exception_ptr server_error;
     std::unique_ptr<punto::ClipboardManager> manager;
     {
@@ -6604,13 +6618,6 @@ void test_baseline_stops_on_post_pump_connection_loss() {
           server_error = std::current_exception();
         }
       }};
-      Connection conn = connect_to(server.display.c_str());
-      identity_fault::connection = conn.value;
-      identity_fault::inject_error = false;
-      identity_fault::owner_queries_before_error = 2;
-      identity_fault::error_delivered = false;
-      identity_fault::disconnected = false;
-      identity_fault::owner_query_after_close = false;
       manager =
           punto::ClipboardManagerTestAccess::make(conn.value, conn.screen);
     }
@@ -6621,8 +6628,6 @@ void test_baseline_stops_on_post_pump_connection_loss() {
                manager && !manager->is_open() &&
                !identity_fault::owner_query_after_close,
            "baseline fails closed after second post-pump connection loss");
-    identity_fault::connection = nullptr;
-    identity_fault::owner_queries_before_error = 0;
     xcb_disconnect(external.value);
   }
 }

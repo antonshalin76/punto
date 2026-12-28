@@ -4706,6 +4706,152 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_auto_waits_for_single_read_caret_after_a_preceding_word(self) -> None:
         self.assert_auto_waits_for_caret_after_preceding_word(1)
 
+    def test_first_undo_after_second_refused(self) -> None:
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        if not hasattr(type(self), "_second_refused_entry"):
+            class SecondRefusedAccessible(Gtk.EntryAccessible, Atk.Text):
+                __gtype_name__ = "PuntoSecondRefusedAccessible"
+
+                def do_get_caret_offset(self):
+                    widget = self.get_widget()
+                    if widget is None:
+                        return -1
+                    if (not widget.failed and
+                            widget.get_text() == "привет ghbdtn " and
+                            not widget.get_selection_bounds() and
+                            bytes(widget.harness.stderr).count(
+                                b"Word edit dispatch status=2") > widget.success_baseline):
+                        widget.failed = True
+                        return -1
+                    return widget.get_position()
+
+            class SecondRefusedEntry(Gtk.Entry):
+                __gtype_name__ = "PuntoSecondRefusedEntry"
+
+            SecondRefusedEntry.set_accessible_type(SecondRefusedAccessible)
+            type(self)._second_refused_entry = SecondRefusedEntry
+
+        self.window.remove(self.entry)
+        self.entry = type(self)._second_refused_entry()
+        self.entry.failed = False
+        self.entry.success_baseline = 0
+        self.entry.harness = self.harness
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "second-refused editor focus")
+        self.prepare_word_editor()
+
+        exclusions = pathlib.Path("/etc/punto/undo_exclusions.txt")
+        stderr_start = len(self.harness.stderr)
+        self.entry.success_baseline = bytes(self.harness.stderr).count(
+            b"Word edit dispatch status=2")
+        self.send_text_batch("ghbdtn ghbdtn ")
+        self.pump_until(
+            lambda: bytes(self.harness.stderr)[stderr_start:].count(
+                b"Word edit dispatch status=") >= 2
+            and self.stats_fields()[1]["analysis_outstanding"] == "0"
+            and self.stats_fields()[1]["pending_words"] == "0",
+            "first word dispatched and second word refused",
+        )
+        self.assertTrue(self.entry.failed)
+        self.assertIn(
+            b"Word edit dispatch status=0 rejection_stage=editor_context retry_policy=0",
+            bytes(self.harness.stderr)[stderr_start:],
+        )
+        self.assertEqual(self.entry.get_text(), "привет ghbdtn ")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
+        self.assertEqual(self.keyboard_group(), 0)
+
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(
+            lambda: self.entry.get_text() == "ghbdtn ghbdtn ",
+            "first edit inverse restored after second refusal",
+        )
+        self.wait_word_dispatches(2, "normal undo dispatched after second refusal")
+        self.assertEqual(self.entry.get_position(), len("ghbdtn ghbdtn "))
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.output_count(KEY_Z, 1), 0)
+        self.assertEqual(self.output_count(KEY_Z, 0), 0)
+        self.wait_event_loop_idle("normal undo processed without implicit exclusion")
+        self.assertEqual(self.stats_fields()[1]["exclusions"], "0")
+        self.assertFalse(exclusions.exists() and "ghbdtn\n" in exclusions.read_text())
+
+        # Verify explicit learning also survives a second-word refusal, and
+        # that the preceding normal undo did not implicitly exclude the word.
+        self.harness.send_key(KEY_LEFT)
+        self.pump_until(
+            lambda: self.output_count(KEY_LEFT, 0) == 1,
+            "navigation resets tracking before explicit learning check",
+        )
+        self.entry.set_text("")
+        self.entry.set_position(0)
+        self.set_desktop_layout(0)
+        Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY).clear()
+        self.pump_until(
+            lambda: self.selection_text(Gdk.SELECTION_PRIMARY) is None,
+            "primary cleared before explicit learning check",
+        )
+
+        stderr_start = len(self.harness.stderr)
+        self.entry.success_baseline = bytes(self.harness.stderr).count(
+            b"Word edit dispatch status=2")
+        self.entry.failed = False
+        self.send_text_batch("ghbdtn ghbdtn ")
+        self.pump_until(
+            lambda: bytes(self.harness.stderr)[stderr_start:].count(
+                b"Word edit dispatch status=") >= 2
+            and self.stats_fields()[1]["analysis_outstanding"] == "0"
+            and self.stats_fields()[1]["pending_words"] == "0",
+            "second phase first word dispatched and second word refused",
+        )
+        self.assertTrue(self.entry.failed)
+        self.assertIn(
+            b"Word edit dispatch status=0 rejection_stage=editor_context retry_policy=0",
+            bytes(self.harness.stderr)[stderr_start:],
+        )
+        self.assertEqual(self.entry.get_text(), "привет ghbdtn ")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "3")
+
+        learning_generation = int(self.stats_fields()[1]["learning_generation"])
+        self.send_explicit_learning_gesture()
+        self.pump_until(
+            lambda: self.entry.get_text() == "ghbdtn ghbdtn ",
+            "explicit learning inverse restored after second refusal",
+        )
+        self.wait_word_dispatches(4, "explicit learning inverse dispatched")
+        self.pump_until(
+            lambda: exclusions.exists() and exclusions.read_text() == "ghbdtn\n",
+            "explicit learning persisted after second refusal",
+        )
+        learned = self.stats_fields()[1]
+        self.assertGreater(int(learned["learning_generation"]), learning_generation)
+        self.assertEqual(learned["exclusions"], "1")
+        self.assertEqual(self.output_count(KEY_BACKSPACE, 1), 0)
+        self.assertEqual(self.output_count(KEY_BACKSPACE, 0), 0)
+        self.assertEqual(self.entry.get_position(), len("ghbdtn ghbdtn "))
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
+                         "startup clipboard baseline")
+        for key in (KEY_Z, KEY_BACKSPACE, KEY_LEFTCTRL, KEY_LEFTSHIFT):
+            self.assertFalse(self.key_is_down(key))
+
+        analyzed = int(learned["analyzed"])
+        self.send_text_batch("ghbdtn ")
+        self.pump_until(
+            lambda: int(self.stats_fields()[1]["analyzed"]) > analyzed
+            and self.stats_fields()[1]["analysis_outstanding"] == "0"
+            and self.stats_fields()[1]["pending_words"] == "0",
+            "learned exclusion suppresses subsequent automatic correction",
+        )
+        self.assertEqual(self.entry.get_text(), "ghbdtn ghbdtn ghbdtn ")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "4")
+
     def test_auto_refuses_flat_typing_position_retry_caret_move(self) -> None:
         self.assert_auto_refuses_moved_duplicate(1)
 

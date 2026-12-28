@@ -3533,11 +3533,12 @@ void EventLoop::process_pending_word_edit() {
     if (corrected_word && outcome.status == WordEditStatus::Rejected &&
         outcome.retry_policy == WordEditRetryPolicy::Never &&
         !outcome.terminal_history) {
-      // A nonretryable GUI automatic refusal disproves the queued suffix
-      // position; retire pending history, results, and stale tail before
-      // draining fresh input.
-      reset_async_state();
+      // Late analysis results require a matching history entry. Drop the
+      // stale burst, but keep the last committed edit's independent undo.
+      clear_word_history();
       buffer_.reset_all();
+      if (undo_request_)
+        undo_request_->before_auto.reset();
     } else if (corrected_word) {
       for (auto &word : word_history_)
         if (word.id == *corrected_word) {

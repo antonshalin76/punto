@@ -71,6 +71,7 @@ struct PayloadPublication {
   bool completed = false;
   std::uint64_t generation = 0;
   std::uint64_t witness_id = 0;
+  bool retryable_prewrite_timeout = false;
 };
 
 struct PasteReceiptToken {
@@ -167,7 +168,8 @@ public:
   [[nodiscard]] PayloadPublication
   set_payload_if_owner(Selection sel, const SelectionRead &expected,
                        SelectionPayload payload,
-                       std::chrono::steady_clock::time_point deadline);
+                       std::chrono::steady_clock::time_point deadline,
+                       bool allow_prewrite_timeout_retry = false);
   [[nodiscard]] bool
   restore_payload_if_generation(Selection sel, std::uint64_t generation,
                                 const SelectionSnapshot &previous);
@@ -197,6 +199,15 @@ public:
   /** Arms a paste receipt bound to the exact PRIMARY context being edited. */
   [[nodiscard]] std::optional<PasteReceiptToken>
   arm_paste_receipt(Selection sel, const SelectionRead &source_context);
+  /** Arms a paste receipt for one published generation within caller budget. */
+  [[nodiscard]] std::optional<PasteReceiptToken>
+  arm_paste_receipt(Selection sel, std::uint64_t expected_generation,
+                    std::chrono::steady_clock::time_point deadline);
+  /** Arms a context-bound paste receipt for one generation within budget. */
+  [[nodiscard]] std::optional<PasteReceiptToken>
+  arm_paste_receipt(Selection sel, const SelectionRead &source_context,
+                    std::uint64_t expected_generation,
+                    std::chrono::steady_clock::time_point deadline);
   void activate_paste_receipt(
       const PasteReceiptToken &token,
       std::chrono::steady_clock::time_point deadline) noexcept;
@@ -254,6 +265,9 @@ public:
 
   /** Confirm that the selection is still owned at a local generation. */
   [[nodiscard]] bool owns_generation(Selection sel, std::uint64_t generation);
+  [[nodiscard]] bool
+  owns_generation(Selection sel, std::uint64_t generation,
+                  std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool
   locally_owns_generation(Selection sel,
                           std::uint64_t generation) const noexcept;
@@ -344,7 +358,9 @@ private:
                         std::chrono::steady_clock::time_point deadline,
                         bool initialize_baselines = true);
   [[nodiscard]] std::optional<PasteReceiptToken>
-  arm_paste_receipt_impl(Selection sel, const SelectionRead *source_context);
+  arm_paste_receipt_impl(Selection sel, const SelectionRead *source_context,
+                         std::optional<std::uint64_t> expected_generation,
+                         std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] xcb_atom_t
   intern_atom(std::string_view name,
               std::chrono::steady_clock::time_point deadline,
@@ -476,7 +492,8 @@ private:
                   std::chrono::steady_clock::time_point deadline,
                   PublishPhase phase,
                   const SelectionRead *expected = nullptr,
-                  PayloadPublication *publication = nullptr);
+                  PayloadPublication *publication = nullptr,
+                  bool allow_prewrite_timeout_retry = false);
   [[nodiscard]] bool restore_payload(Selection sel, std::uint64_t generation,
                                      SelectionPayload payload);
 

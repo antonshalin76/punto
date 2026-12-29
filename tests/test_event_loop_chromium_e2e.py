@@ -1546,6 +1546,168 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.keyboard_group(), 0)
         self.assert_browser_copy_restored(before)
 
+    def prepare_paragraph_after_browser_copy(self):
+        self.xdo("key", "ctrl+a")
+        before = self.copy_browser_selection("before ")
+        self.xdo("key", "ctrl+End")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
+                        "caret after copied prefix")
+        return before
+
+    def arm_first_paste_guard_retry_markers(self, *, hold=False):
+        markers = {
+            "expire": pathlib.Path("/run/punto-e2e-expire-first-paste-guard"),
+            "retry": pathlib.Path("/run/punto-e2e-before-paste-retry"),
+            "retry_extra": pathlib.Path("/run/punto-e2e-before-paste-retry-extra"),
+            "arm_retry": pathlib.Path("/run/punto-e2e-arm-before-paste-retry"),
+            "retry_held": pathlib.Path("/run/punto-e2e-before-paste-retry-held"),
+            "release_retry": pathlib.Path("/run/punto-e2e-release-before-paste-retry"),
+        }
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        if hold:
+            self.addCleanup(
+                markers["release_retry"].touch,
+                mode=0o600,
+                exist_ok=True,
+            )
+            markers["arm_retry"].touch(mode=0o600)
+        markers["expire"].touch(mode=0o600)
+        return markers
+
+    def check_paragraph_first_paste_guard_retry(self, *, manual):
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        before = self.prepare_paragraph_after_browser_copy()
+        if manual:
+            self.harness.type_word("ghbdtn")
+            self.harness.send_key(gtk.KEY_SPACE)
+            self.pump_until(
+                lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
+                "manual paragraph word and space typed with browser data in clipboard",
+            )
+        else:
+            self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+            self.harness.type_word("ghbdtn")
+            self.pump_until(
+                lambda: self.browser_state()[:3] == ["before ghbdtn", 13, 13],
+                "automatic paragraph word typed with browser data in clipboard",
+            )
+        markers = self.arm_first_paste_guard_retry_markers(hold=False)
+        serial = self.browser_state()[-1]
+        self.harness.send_key(gtk.KEY_PAUSE if manual else gtk.KEY_SPACE)
+        self.wait_word_dispatches(1, "single paragraph dispatch after first paste guard retry")
+        self.pump_until(
+            lambda: self.browser_state()[-1] > serial and
+            self.browser_state()[:3] == ["before привет ", 14, 14],
+            "retried paragraph paste converts full word and keeps trailing space",
+        )
+        self.assertFalse(markers["expire"].exists(), "first paste guard fault must be consumed")
+        self.assertTrue(markers["retry"].exists(), "single paste retry handoff must be reached")
+        self.assertFalse(markers["retry_extra"].exists(), "paste retry must run at most once")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.desktop_source_role(), 1)
+        self.harness.type_word("f")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == ["before привет а", 15, 15],
+            "next physical key follows completed Russian layout after paste retry",
+        )
+        self.assertEqual(self.dispatches(), 1)
+        self.assert_browser_copy_restored(before)
+        self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        self.assertIsNone(self.harness.process.poll())
+        self.assertIsNone(self.session_bridge_process.poll())
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def check_paragraph_first_paste_guard_retry_refuses(self, *, mutate, assert_intact):
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        before = self.prepare_paragraph_after_browser_copy()
+        self.harness.type_word("ghbdtn")
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(
+            lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
+            "paragraph word and space ready before blocked paste retry",
+        )
+        markers = self.arm_first_paste_guard_retry_markers(hold=True)
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_PAUSE)
+        self.pump_until(
+            markers["retry_held"].exists,
+            "paste retry boundary held after checked guard release",
+        )
+        mutate()
+        markers["release_retry"].touch(mode=0o600)
+        self.pump_until(
+            lambda: "Word edit dispatch status=1 rejection_stage=paste_retry_context" in
+                    self.full_diagnostic()[diag:],
+            "mutated paste retry refused after native selection and before publication",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "fresh DOM after blocked paste retry")
+        self.assertFalse(markers["expire"].exists(), "first paste guard fault must be consumed")
+        self.assertTrue(markers["retry"].exists(), "single paste retry handoff must be reached")
+        self.assertFalse(markers["retry_extra"].exists(), "paste retry must run at most once")
+        self.assertEqual(self.dispatches(), 0)
+        assert_intact(before)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        self.assertIsNone(self.harness.process.poll())
+        self.assertIsNone(self.session_bridge_process.poll())
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_contenteditable_paragraph_automatic_layout_first_paste_guard_retry(self):
+        self.check_paragraph_first_paste_guard_retry(manual=False)
+
+    def test_contenteditable_paragraph_automatic_layout_manual_first_paste_guard_retry(self):
+        self.check_paragraph_first_paste_guard_retry(manual=True)
+
+    def test_contenteditable_paragraph_automatic_layout_first_paste_guard_retry_foreign_copy_refuses(self):
+        def copy_foreign_clipboard():
+            self.set_selection(gtk.Gdk.SELECTION_CLIPBOARD, "foreign retry copy")
+
+        def assert_foreign_copy_intact(_before):
+            self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+            self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+            self.assertEqual(
+                self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD),
+                "foreign retry copy",
+            )
+            self.assertEqual(
+                self.external_selection_text("clipboard"),
+                "foreign retry copy",
+            )
+
+        self.check_paragraph_first_paste_guard_retry_refuses(
+            mutate=copy_foreign_clipboard,
+            assert_intact=assert_foreign_copy_intact,
+        )
+
+    def test_contenteditable_paragraph_automatic_layout_first_paste_guard_retry_focus_change_refuses(self):
+        def move_focus_to_field_b():
+            self.xdo("key", "Tab", "End")
+            self.pump_until(
+                lambda: self.browser_state()[3:7] == ["ghbdtn", 6, 6, "b"],
+                "focus moved to field B before paste retry re-admission",
+            )
+
+        def assert_focus_and_source_intact(before):
+            self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+            self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 6, 6, "b"])
+            self.assert_browser_copy_restored(before)
+
+        self.check_paragraph_first_paste_guard_retry_refuses(
+            mutate=move_focus_to_field_b,
+            assert_intact=assert_focus_and_source_intact,
+        )
+
     def check_paragraph_automatic_layout(self, *, undo, trimmed=False):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid

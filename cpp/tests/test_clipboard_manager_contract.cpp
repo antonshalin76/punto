@@ -136,12 +136,14 @@ xcb_atom_t server_time_atom = XCB_ATOM_NONE;
 pid_t server = -1;
 bool held = false;
 bool consumed = false;
+std::atomic<bool> stopped{false};
 bool peer_queued_while_held = false;
 bool count_all_writes = false;
 bool waited_before_release = false;
 unsigned int delay_server_time_ms = 0;
 unsigned int held_barriers = 0;
 unsigned int unconfirmed = 0;
+unsigned int grabs_before_stop = 0;
 unsigned int grabs = 0;
 unsigned int releases = 0;
 unsigned int writes = 0;
@@ -163,9 +165,10 @@ void reset(xcb_connection_t *candidate = nullptr) {
   server_time_atom = XCB_ATOM_NONE;
   server = -1;
   held = consumed = peer_queued_while_held = count_all_writes = false;
+  stopped.store(false);
   waited_before_release = false;
   delay_server_time_ms = 0;
-  held_barriers = unconfirmed = 0;
+  held_barriers = unconfirmed = grabs_before_stop = 0;
   grabs = releases = writes = writes_while_held = 0;
   responses = responses_while_held = 0;
 }
@@ -182,6 +185,7 @@ void stop_after_actual_request(xcb_connection_t *candidate, Stage boundary) {
     std::abort();
   }
   std::free(reply);
+  stopped.store(true);
   consumed = true;
 }
 } // namespace publication_guard_fault
@@ -279,8 +283,12 @@ xcb_void_cookie_t __wrap_xcb_grab_server_checked(xcb_connection_t *connection) {
       publication_guard_fault::unconfirmed = cookie.sequence;
     publication_guard_fault::held = true;
     ++publication_guard_fault::grabs;
-    publication_guard_fault::stop_after_actual_request(
-        connection, publication_guard_fault::Stage::GrabStop);
+    if (publication_guard_fault::grabs_before_stop != 0) {
+      --publication_guard_fault::grabs_before_stop;
+    } else {
+      publication_guard_fault::stop_after_actual_request(
+          connection, publication_guard_fault::Stage::GrabStop);
+    }
   }
   return cookie;
 }
@@ -7020,6 +7028,736 @@ void test_raw_uncertain_publication_preserves_baseline(
   xcb_disconnect(peer.value);
 }
 
+void test_prewrite_timeout_retry_contract() {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  namespace guard = publication_guard_fault;
+  using Access = punto::ClipboardManagerTestAccess;
+  constexpr auto sel = punto::Selection::Clipboard;
+  NestedXServer server = start_nested_xvfb();
+
+  // 1. No-delay control vs real paused X server at 18ms and 26ms (both owned
+  // baseline and absent owner): first pre-write timeout releases immediately
+  // outside the grab with writes=0, cancels witness, keeps healthy connection
+  // and XFixes history, and succeeds on attempt 2 (opt-in off) under the same
+  // unrenewed caller deadline.
+  for (const bool absent_owner : {false, true}) {
+    for (const auto stall : {0ms, 18ms, 26ms}) {
+      auto manager = raw_manager(server.display.c_str(), 1);
+      auto witness2 = raw_manager(server.display.c_str(), 0);
+      if (absent_owner) {
+        auto clearer = connect_to(server.display.c_str());
+        const auto clipboard = intern_atom(clearer.value, "CLIPBOARD");
+        auto err = xcb_ptr(xcb_request_check(
+            clearer.value,
+            xcb_set_selection_owner_checked(clearer.value, XCB_WINDOW_NONE,
+                                            clipboard, XCB_CURRENT_TIME)));
+        expect(!err, "clear clipboard for absent-owner prewrite retry test");
+        xcb_disconnect(clearer.value);
+      } else {
+        expect(manager->set_text(sel, "baseline-prewrite") ==
+                   punto::ClipboardResult::Ok,
+               "own baseline before prewrite retry test");
+      }
+      const auto origin = manager->get_selection_identity(sel);
+      expect(origin.has_value() &&
+                 (origin->owner == XCB_WINDOW_NONE) == absent_owner,
+             "capture origin before prewrite retry test");
+      Access::request_timeout(*manager, 10ms);
+      const auto conn = Access::connection(*manager);
+      guard::reset(conn);
+      guard::server = server.pid;
+      if (stall.count() != 0) {
+        guard::stage = guard::Stage::GrabStop;
+      }
+      std::jthread resume{[pid = server.pid, stall](std::stop_token stop) {
+        if (stall.count() == 0) {
+          return;
+        }
+        while (!guard::stopped.load() && !stop.stop_requested()) {
+          std::this_thread::sleep_for(1ms);
+        }
+        if (!stop.stop_requested()) {
+          std::this_thread::sleep_for(stall);
+          (void)::kill(pid, SIGCONT);
+        }
+      }};
+      StderrCapture diagnostics;
+      const auto started = Clock::now();
+      const auto deadline = started + 200ms;
+      const auto first = manager->set_payload_if_owner(
+          sel, *origin, manager->text_payload("secret-prewrite-retry"),
+          deadline, true);
+      const auto record = diagnostics.finish();
+      (void)::kill(server.pid, SIGCONT);
+      resume.request_stop();
+      resume.join();
+      if (stall.count() == 0) {
+        expect(first.submitted && first.completed &&
+                   !first.retryable_prewrite_timeout && first.generation != 0 &&
+                   guard::grabs == 1 && guard::releases == 1 &&
+                   guard::writes == 1 && !guard::held &&
+                   guard::held_barriers == 0 && manager->is_open() &&
+                   record.find("[punto] Clipboard fence failed") ==
+                       std::string::npos &&
+                   manager->get_text(sel) ==
+                       std::optional<std::string>{"secret-prewrite-retry"},
+               "no-delay opt-in publication succeeds on attempt 1 with zero "
+               "extra roundtrips or fence logs");
+      } else {
+        // stop_after_actual_request itself issues 1 held barrier; the library
+        // must issue zero held barriers before releasing the grab.
+        expect(!first.submitted && !first.completed &&
+                   first.generation == 0 && first.retryable_prewrite_timeout &&
+                   guard::consumed && guard::grabs == 1 &&
+                   guard::releases == 1 && guard::writes == 0 && !guard::held &&
+                   guard::held_barriers == 1 && manager->is_open() &&
+                   Access::witness(*manager) == nullptr &&
+                   record.find("[punto] Clipboard fence failed "
+                               "stage=grab_owner phase=set_payload "
+                               "result=timeout\n") != std::string::npos &&
+                   record.find("secret-prewrite-retry") == std::string::npos,
+               "18/26ms pre-write timeout releases outside grab with zero "
+               "writes, cancels witness, keeps healthy connection, and flags "
+               "typed eligibility");
+        const auto after_timeout = manager->get_selection_identity(sel, deadline);
+        expect(after_timeout && after_timeout->owner == origin->owner &&
+                   after_timeout->selection_timestamp ==
+                       origin->selection_timestamp &&
+                   after_timeout->owner_generation ==
+                       origin->owner_generation &&
+                   after_timeout->connection_generation ==
+                       origin->connection_generation,
+               "XFixes history and origin identity stay intact on same "
+               "connection");
+        // raw_manager has no X11Session; re-attach pre-initialized witness for
+        // attempt 2 after unsubmitted cancel.
+        Access::attach_witness(*manager, std::move(witness2));
+        const auto second = manager->set_payload_if_owner(
+            sel, *origin, manager->text_payload("secret-prewrite-retry"),
+            deadline, false);
+        expect(second.submitted && second.completed &&
+                   !second.retryable_prewrite_timeout &&
+                   second.generation != 0 && guard::grabs == 2 &&
+                   guard::releases == 2 && guard::writes == 1 && !guard::held &&
+                   manager->is_open() &&
+                   manager->get_text(sel) ==
+                       std::optional<std::string>{"secret-prewrite-retry"},
+               "attempt 2 (opt-in off) succeeds once under unrenewed deadline");
+      }
+      guard::reset();
+    }
+  }
+
+  // 2. X11Session-backed manager recreates publication witness automatically
+  // on attempt 2 after attempt 1 cancels its unsubmitted witness.
+  {
+    struct PrivateAuthority {
+      char path[48] = "/tmp/punto-clipboard-retry-XXXXXX";
+      ~PrivateAuthority() { (void)::unlink(path); }
+    } authority;
+    const int fd = ::mkstemp(authority.path);
+    expect(fd >= 0 && ::close(fd) == 0, "create private Xauthority for retry");
+    punto::X11Session session{[&] {
+      punto::X11SessionInfo info;
+      info.uid = static_cast<std::uint32_t>(::geteuid());
+      info.gid = static_cast<std::uint32_t>(::getegid());
+      info.display = server.display;
+      info.xauthority_path = authority.path;
+      return punto::x11_detail::ProbeResult{
+          punto::x11_detail::ProbeStatus::Healthy, std::move(info)};
+    }};
+    expect(session.initialize(), "initialize private X11Session for retry");
+    punto::ClipboardManager manager{session, 10ms};
+    expect(manager.open(Clock::now() + 200ms), "open session ClipboardManager");
+    expect(manager.set_text(sel, "session-base") == punto::ClipboardResult::Ok,
+           "own baseline on session ClipboardManager");
+    const auto origin = manager.get_selection_identity(sel, Clock::now() + 200ms);
+    expect(origin.has_value(), "capture session origin");
+    guard::reset(Access::connection(manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    std::jthread resume{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested()) {
+        std::this_thread::sleep_for(1ms);
+      }
+      if (!stop.stop_requested()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto deadline = Clock::now() + 200ms;
+    const auto first = manager.set_payload_if_owner(
+        sel, *origin, manager.text_payload("session-recovered"), deadline, true);
+    (void)::kill(server.pid, SIGCONT);
+    resume.request_stop();
+    resume.join();
+    expect(!first.submitted && first.retryable_prewrite_timeout &&
+               guard::writes == 0 && manager.is_open() &&
+               Access::witness(manager) == nullptr,
+           "session manager cancels unsubmitted witness on pre-write timeout");
+    const auto second = manager.set_payload_if_owner(
+        sel, *origin, manager.text_payload("session-recovered"), deadline,
+        false);
+    expect(second.submitted && second.completed && guard::writes == 1 &&
+               manager.is_open() && Access::witness(manager) != nullptr &&
+               manager.get_text(sel) ==
+                   std::optional<std::string>{"session-recovered"},
+           "session manager recreates witness automatically on attempt 2");
+    guard::reset();
+  }
+
+  // 3. Negative controls: external owner change, same-owner new copy, and ABA
+  // during handoff are caught by XFixes history; newer copy survives and
+  // ordinary next edit still works.
+  for (const std::string_view kind : {"foreign-owner", "same-owner-copy", "aba"}) {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    auto witness2 = raw_manager(server.display.c_str(), 0);
+    auto witness3 = raw_manager(server.display.c_str(), 0);
+    Connection peer_a = connect_to(server.display.c_str());
+    Connection peer_b = connect_to(server.display.c_str());
+    const auto win_a = create_window(peer_a.value, peer_a.screen);
+    const auto win_b = create_window(peer_b.value, peer_b.screen);
+    const auto clipboard = intern_atom(peer_a.value, "CLIPBOARD");
+    const auto ts1 = server_timestamp(peer_a.value, win_a);
+    expect(!xcb_ptr(xcb_request_check(
+               peer_a.value, xcb_set_selection_owner_checked(
+                                 peer_a.value, win_a, clipboard, ts1))),
+           "peer_a owns initial clipboard");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin && origin->owner == win_a, "capture peer_a origin");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    std::jthread resume{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested()) {
+        std::this_thread::sleep_for(1ms);
+      }
+      if (!stop.stop_requested()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto deadline = Clock::now() + 300ms;
+    const auto first = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("stale-paste"), deadline, true);
+    (void)::kill(server.pid, SIGCONT);
+    resume.request_stop();
+    resume.join();
+    expect(!first.submitted && first.retryable_prewrite_timeout &&
+               guard::writes == 0 && manager->is_open(),
+           "pre-write timeout before external handoff change");
+    if (kind == "foreign-owner") {
+      expect(!xcb_ptr(xcb_request_check(
+                 peer_b.value, xcb_set_selection_owner_checked(
+                                   peer_b.value, win_b, clipboard,
+                                   XCB_CURRENT_TIME))),
+             "peer_b takes clipboard during handoff");
+    } else if (kind == "same-owner-copy") {
+      auto ts2 = server_timestamp(peer_a.value, win_a);
+      while (ts2 == ts1) {
+        std::this_thread::sleep_for(1ms);
+        ts2 = server_timestamp(peer_a.value, win_a);
+      }
+      expect(!xcb_ptr(xcb_request_check(
+                 peer_a.value, xcb_set_selection_owner_checked(
+                                   peer_a.value, win_a, clipboard, ts2))),
+             "peer_a publishes same-owner new copy during handoff");
+    } else {
+      expect(!xcb_ptr(xcb_request_check(
+                 peer_b.value, xcb_set_selection_owner_checked(
+                                   peer_b.value, win_b, clipboard,
+                                   XCB_CURRENT_TIME))) &&
+                 !xcb_ptr(xcb_request_check(
+                     peer_a.value, xcb_set_selection_owner_checked(
+                                       peer_a.value, win_a, clipboard,
+                                       XCB_CURRENT_TIME))),
+             "peer_a -> peer_b -> peer_a ABA during handoff");
+    }
+    const auto observed = manager->get_selection_identity(sel, deadline);
+    expect(observed && observed->owner_generation != origin->owner_generation,
+           "XFixes history catches external handoff change");
+    Access::attach_witness(*manager, std::move(witness2));
+    const auto second = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("stale-paste"), deadline, false);
+    expect(!second.submitted && !second.completed &&
+               !second.retryable_prewrite_timeout && guard::writes == 0 &&
+               manager->is_open(),
+           "changed owner/copy/ABA rejects attempt 2 with zero writes");
+    // Newer copy survives on the server.
+    xcb_connection_t *live_peer =
+        kind == "foreign-owner" ? peer_b.value : peer_a.value;
+    std::exception_ptr serve_error;
+    std::jthread provider{[&] {
+      try {
+        serve_one_text_request(live_peer, "newer-user-copy");
+      } catch (...) {
+        serve_error = std::current_exception();
+      }
+    }};
+    const auto survived = manager->get_text(sel);
+    provider.join();
+    if (serve_error)
+      std::rethrow_exception(serve_error);
+    expect(survived == std::optional<std::string>{"newer-user-copy"},
+           "newer external copy survives rejected retry");
+    // Ordinary next edit using fresh origin succeeds.
+    const auto fresh_origin = manager->get_selection_identity(sel);
+    expect(fresh_origin.has_value(), "capture fresh origin for next edit");
+    Access::attach_witness(*manager, std::move(witness3));
+    const auto next_edit = manager->set_payload_if_owner(
+        sel, *fresh_origin, manager->text_payload("next-edit"),
+        Clock::now() + 200ms, false);
+    expect(next_edit.submitted && next_edit.completed &&
+               manager->get_text(sel) ==
+                   std::optional<std::string>{"next-edit"},
+           "ordinary next edit succeeds after handoff refusal");
+    guard::reset();
+    xcb_disconnect(peer_b.value);
+    xcb_disconnect(peer_a.value);
+  }
+
+  // 4. Negative controls: second stall (attempt 2 opt-out), deadline/release
+  // timeout, GrabUnconfirmed, post-Set (SetStop), stopped server (default and
+  // opt-in), and regrab after yield.
+  // 4a. Second stall on attempt 2 fails closed with no third attempt.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    auto witness2 = raw_manager(server.display.c_str(), 0);
+    expect(manager->set_text(sel, "double-stall") == punto::ClipboardResult::Ok,
+           "baseline for double stall");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin.has_value(), "origin for double stall");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    const auto deadline = Clock::now() + 250ms;
+    std::jthread resume1{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested()) {
+        std::this_thread::sleep_for(1ms);
+      }
+      if (!stop.stop_requested()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto first = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("never-written"), deadline, true);
+    (void)::kill(server.pid, SIGCONT);
+    resume1.request_stop();
+    resume1.join();
+    expect(!first.submitted && first.retryable_prewrite_timeout &&
+               guard::writes == 0 && manager->is_open(),
+           "first stall eligible before second stall");
+    Access::attach_witness(*manager, std::move(witness2));
+    guard::stopped.store(false);
+    guard::stage = guard::Stage::GrabStop;
+    std::jthread resume2{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested()) {
+        std::this_thread::sleep_for(1ms);
+      }
+      if (!stop.stop_requested()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto second = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("never-written"), deadline, false);
+    (void)::kill(server.pid, SIGCONT);
+    resume2.request_stop();
+    resume2.join();
+    expect(!second.submitted && !second.completed &&
+               !second.retryable_prewrite_timeout && !manager->is_open() &&
+               !guard::held && guard::writes == 0 && guard::grabs == 2,
+           "second stall on attempt 2 fails closed with zero writes");
+    guard::reset();
+  }
+
+  // 4b. Stopped server fails closed for both default (false) and opt-in (true),
+  // bounding release barrier to caller deadline and letting peers progress.
+  for (const bool opt_in : {false, true}) {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    expect(manager->set_text(sel, "stopped-base") == punto::ClipboardResult::Ok,
+           "baseline for stopped server");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin.has_value(), "origin for stopped server");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    std::jthread rescue{[pid = server.pid] {
+      std::this_thread::sleep_for(150ms);
+      (void)::kill(pid, SIGCONT);
+    }};
+    StderrCapture diagnostics;
+    const auto started = Clock::now();
+    const auto pub = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("stopped-paste"), started + 40ms,
+        opt_in);
+    const auto elapsed = Clock::now() - started;
+    const auto record = diagnostics.finish();
+    (void)::kill(server.pid, SIGCONT);
+    rescue.join();
+    const std::string_view expected_log =
+        opt_in ? "[punto] Clipboard fence failed stage=grab_release "
+                 "phase=set_payload result=timeout\n"
+               : "[punto] Clipboard fence failed stage=grab_owner "
+                 "phase=set_payload result=timeout\n";
+    expect(guard::consumed && !pub.submitted && !pub.completed &&
+               !pub.retryable_prewrite_timeout && !manager->is_open() &&
+               !guard::held && guard::writes == 0 &&
+               guard::releases == (opt_in ? 1U : 0U) && elapsed < 100ms &&
+               record.find(expected_log) != std::string::npos &&
+               record.find("stopped-paste") == std::string::npos,
+           "stopped server fails closed within caller deadline for default and "
+           "opt-in");
+    Connection peer = connect_to(server.display.c_str());
+    auto peer_reply = xcb_ptr(xcb_get_input_focus_reply(
+        peer.value, xcb_get_input_focus(peer.value), nullptr));
+    expect(peer_reply != nullptr,
+           "peer progresses after stopped-server release/disconnect");
+    xcb_disconnect(peer.value);
+    guard::reset();
+  }
+
+  // 4c. GrabUnconfirmed and post-Set (SetStop) never mark retryable.
+  for (const auto stage : {guard::Stage::GrabUnconfirmed, guard::Stage::SetStop}) {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    expect(manager->set_text(sel, "fault-base") == punto::ClipboardResult::Ok,
+           "baseline for protocol/post-set fault");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin.has_value(), "origin for protocol/post-set fault");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = stage;
+    guard::server = server.pid;
+    std::jthread rescue{[pid = server.pid, stage] {
+      if (stage == guard::Stage::SetStop) {
+        std::this_thread::sleep_for(120ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto pub = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("fault-paste"),
+        Clock::now() + 200ms, true);
+    (void)::kill(server.pid, SIGCONT);
+    rescue.join();
+    const bool is_set = stage == guard::Stage::SetStop;
+    expect(guard::consumed && pub.submitted == is_set && !pub.completed &&
+               !pub.retryable_prewrite_timeout && !manager->is_open() &&
+               !guard::held && guard::writes == (is_set ? 1U : 0U),
+           "GrabUnconfirmed and post-Set timeout fail closed without retry "
+           "eligibility");
+    guard::reset();
+  }
+
+  // 4d. Regrab after a yielded peer request is never retry-eligible even when
+  // attempt 1 opted in.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    Connection peer = connect_to(server.display.c_str());
+    const auto peer_window = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
+    const auto property = intern_atom(peer.value, "PUNTO_REGRAB_NO_RETRY");
+    expect(manager->set_text(sel, "regrab-old") == punto::ClipboardResult::Ok,
+           "baseline for regrab non-eligibility");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin.has_value(), "origin for regrab non-eligibility");
+    expect(!xcb_ptr(xcb_request_check(
+               peer.value,
+               xcb_convert_selection_checked(peer.value, peer_window, clipboard,
+                                             utf8, property,
+                                             XCB_CURRENT_TIME))),
+           "queue peer request before first grab");
+    auto synced = xcb_ptr(xcb_get_input_focus_reply(
+        peer.value, xcb_get_input_focus(peer.value), nullptr));
+    expect(synced != nullptr, "sync peer request");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::grabs_before_stop = 1; // Let grab 1 succeed and yield; stop grab 2.
+    guard::server = server.pid;
+    std::jthread rescue{[pid = server.pid] {
+      std::this_thread::sleep_for(120ms);
+      (void)::kill(pid, SIGCONT);
+    }};
+    const auto started = Clock::now();
+    const auto pub = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("regrab-new"), started + 200ms,
+        true);
+    const auto elapsed = Clock::now() - started;
+    (void)::kill(server.pid, SIGCONT);
+    rescue.join();
+    expect(guard::consumed && !pub.submitted && !pub.completed &&
+               !pub.retryable_prewrite_timeout && !manager->is_open() &&
+               !guard::held && guard::grabs == 2 && guard::writes == 0 &&
+               elapsed < 80ms,
+           "regrab after yield stays fail-closed and never sets pre-write "
+           "retry eligibility");
+    guard::reset();
+    xcb_disconnect(peer.value);
+  }
+}
+
+void test_guarded_paste_receipt_arm_contract() {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  namespace guard = publication_guard_fault;
+  using Access = punto::ClipboardManagerTestAccess;
+  constexpr auto sel = punto::Selection::Clipboard;
+  NestedXServer server = start_nested_xvfb();
+
+  // 1. 18ms and 26ms delayed arm_paste_receipt & owns_generation succeed under
+  // caller deadline (both context-free and PRIMARY-bound) with zero extra Sets,
+  // while default 10ms overloads retain their existing 10ms bound.
+  for (const auto stall : {18ms, 26ms}) {
+    for (const bool with_primary : {false, true}) {
+      auto manager = raw_manager(server.display.c_str(), 1);
+      Connection editor = connect_to(server.display.c_str());
+      const auto editor_win = create_window(editor.value, editor.screen);
+      const auto clipboard = intern_atom(editor.value, "CLIPBOARD");
+      const auto utf8 = intern_atom(editor.value, "UTF8_STRING");
+      const auto prop = intern_atom(editor.value, "PUNTO_ARM_DELAY_PROP");
+      set_active_window(editor.value, editor.screen, editor_win);
+      std::optional<punto::SelectionRead> primary;
+      if (with_primary) {
+        expect(!xcb_ptr(xcb_request_check(
+                   editor.value,
+                   xcb_set_selection_owner_checked(
+                       editor.value, editor_win, XCB_ATOM_PRIMARY,
+                       XCB_CURRENT_TIME))),
+               "editor owns PRIMARY for delayed arm test");
+        primary = manager->get_selection_identity(punto::Selection::Primary);
+        expect(primary && primary->owner == editor_win,
+               "capture editor PRIMARY");
+      }
+      expect(manager->set_text(sel, "arm-base") == punto::ClipboardResult::Ok,
+             "baseline before delayed arm");
+      const auto saved = manager->capture_payload(sel, Clock::now() + 500ms);
+      expect(saved && saved->payload, "capture saved baseline");
+      const auto pub = manager->set_payload_if_owner(
+          sel, saved->origin, manager->text_payload("arm-replacement"),
+          Clock::now() + 500ms);
+      expect(pub.completed && pub.generation != 0,
+             "publish replacement before delayed arm");
+      Access::request_timeout(*manager, 10ms);
+      guard::reset(Access::connection(*manager));
+      guard::count_all_writes = true;
+
+      // Default 10ms overloads still time out on an 18/26ms stall.
+      expect(::kill(server.pid, SIGSTOP) == 0,
+             "pause server for default-timeout arm control");
+      {
+        std::jthread resume{[pid = server.pid, stall] {
+          std::this_thread::sleep_for(stall);
+          (void)::kill(pid, SIGCONT);
+        }};
+        const auto defaulted =
+            with_primary ? manager->arm_paste_receipt(sel, *primary)
+                         : manager->arm_paste_receipt(sel);
+        (void)::kill(server.pid, SIGCONT);
+        resume.join();
+        expect(!defaulted.has_value() && manager->is_open() &&
+                   guard::writes == 0,
+               "default 10ms arm retains 10ms bound without closing healthy "
+               "connection");
+      }
+      expect(::kill(server.pid, SIGSTOP) == 0,
+             "pause server for default-timeout owns_generation control");
+      {
+        std::jthread resume{[pid = server.pid, stall] {
+          std::this_thread::sleep_for(stall);
+          (void)::kill(pid, SIGCONT);
+        }};
+        const bool default_owns = manager->owns_generation(sel, pub.generation);
+        (void)::kill(server.pid, SIGCONT);
+        resume.join();
+        expect(!default_owns && manager->is_open() && guard::writes == 0,
+               "default 10ms owns_generation retains 10ms bound without "
+               "closing healthy connection");
+      }
+
+      // Caller-deadline owns_generation and arm_paste_receipt succeed on the
+      // exact same generation with zero writes.
+      expect(::kill(server.pid, SIGSTOP) == 0,
+             "pause server for caller-deadline arm");
+      std::optional<punto::PasteReceiptToken> receipt;
+      bool owns_ok = false;
+      {
+        std::jthread resume{[pid = server.pid, stall] {
+          std::this_thread::sleep_for(stall);
+          (void)::kill(pid, SIGCONT);
+        }};
+        const auto deadline = Clock::now() + 200ms;
+        owns_ok = manager->owns_generation(sel, pub.generation, deadline);
+        if (owns_ok) {
+          receipt =
+              with_primary
+                  ? manager->arm_paste_receipt(sel, *primary, pub.generation,
+                                               deadline)
+                  : manager->arm_paste_receipt(sel, pub.generation, deadline);
+        }
+        (void)::kill(server.pid, SIGCONT);
+        resume.join();
+      }
+      expect(owns_ok && receipt.has_value() && manager->is_open() &&
+                 guard::writes == 0 &&
+                 manager->selection_generation(sel) == pub.generation &&
+                 manager->paste_receipt_status(*receipt) ==
+                     punto::PasteReceiptStatus::Pending,
+             "18/26ms delayed caller-deadline arm succeeds on same generation "
+             "with zero Set retries");
+      Access::request_timeout(*manager, 500ms);
+      manager->activate_paste_receipt(*receipt, Clock::now() + 1s);
+      const auto delivered = request_selection(editor.value, editor_win,
+                                               *manager, clipboard, utf8, prop);
+      expect(delivered.property == prop &&
+                 read_property(editor.value, editor_win, prop, utf8) ==
+                     "arm-replacement" &&
+                 manager->paste_receipt_status(*receipt) ==
+                     punto::PasteReceiptStatus::Delivered,
+             "armed receipt delivers exact bytes and confirms receipt");
+      guard::reset();
+      xcb_disconnect(editor.value);
+    }
+  }
+
+  // 2. Negative controls: wrong/stale generation, expired caller deadline,
+  // wrong active client, changed PRIMARY, missing active window, and
+  // superseded clipboard owner (both context-free and PRIMARY-bound) abort
+  // without Set retry and keep rollback safe.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    auto witness2 = raw_manager(server.display.c_str(), 0);
+    Connection editor = connect_to(server.display.c_str());
+    Connection other = connect_to(server.display.c_str());
+    const auto editor_win = create_window(editor.value, editor.screen);
+    const auto other_win = create_window(other.value, other.screen);
+    const auto clipboard = intern_atom(other.value, "CLIPBOARD");
+    set_active_window(editor.value, editor.screen, editor_win);
+    expect(!xcb_ptr(xcb_request_check(
+               editor.value,
+               xcb_set_selection_owner_checked(
+                   editor.value, editor_win, XCB_ATOM_PRIMARY,
+                   XCB_CURRENT_TIME))),
+           "editor owns PRIMARY for negative arm controls");
+    const auto primary =
+        manager->get_selection_identity(punto::Selection::Primary);
+    expect(primary && primary->owner == editor_win,
+           "capture editor PRIMARY for negative arm controls");
+    expect(manager->set_text(sel, "orig-baseline") == punto::ClipboardResult::Ok,
+           "publish original baseline");
+    const auto saved = manager->capture_payload(sel, Clock::now() + 500ms);
+    expect(saved && saved->payload, "save original baseline");
+    const auto pub = manager->set_payload_if_owner(
+        sel, saved->origin, manager->text_payload("temp-paste"),
+        Clock::now() + 500ms);
+    expect(pub.completed, "publish temp paste");
+    guard::reset(Access::connection(*manager));
+    guard::count_all_writes = true;
+
+    // 2a. Stale / zero / future generation rejected.
+    expect(!manager->arm_paste_receipt(sel, 0, Clock::now() + 200ms) &&
+               !manager->arm_paste_receipt(sel, pub.generation + 1,
+                                           Clock::now() + 200ms) &&
+               !manager->arm_paste_receipt(sel, *primary, pub.generation + 1,
+                                           Clock::now() + 200ms) &&
+               guard::writes == 0,
+           "mismatched or zero generation rejects arm with zero writes");
+
+    // 2b. Expired deadline rejected.
+    expect(!manager->arm_paste_receipt(sel, pub.generation, Clock::now()) &&
+               !manager->arm_paste_receipt(sel, *primary, pub.generation,
+                                           Clock::now() - 1ms) &&
+               !manager->owns_generation(sel, pub.generation, Clock::now()) &&
+               guard::writes == 0 && manager->is_open(),
+           "expired caller deadline rejects arm/owns_generation without Set or "
+           "closing connection");
+
+    // 2c. Missing active window and wrong active client rejected.
+    set_active_window(other.value, other.screen, XCB_WINDOW_NONE);
+    expect(!manager->arm_paste_receipt(sel, pub.generation,
+                                       Clock::now() + 200ms) &&
+               !manager->arm_paste_receipt(sel, *primary, pub.generation,
+                                           Clock::now() + 200ms) &&
+               guard::writes == 0,
+           "missing active window rejects guarded arm with zero writes");
+    set_active_window(other.value, other.screen, other_win);
+    expect(!manager->arm_paste_receipt(sel, *primary, pub.generation,
+                                       Clock::now() + 200ms) &&
+               guard::writes == 0,
+           "wrong active client rejects context-bound arm");
+    set_active_window(editor.value, editor.screen, editor_win);
+
+    // 2d. Changed PRIMARY rejected for context-bound arm.
+    guard::count_all_writes = false;
+    expect(!xcb_ptr(xcb_request_check(
+               other.value, xcb_set_selection_owner_checked(
+                                other.value, other_win, XCB_ATOM_PRIMARY,
+                                XCB_CURRENT_TIME))),
+           "foreign client changes PRIMARY");
+    guard::count_all_writes = true;
+    guard::writes = 0;
+    expect(!manager->arm_paste_receipt(sel, *primary, pub.generation,
+                                       Clock::now() + 200ms) &&
+               guard::writes == 0,
+           "changed PRIMARY rejects context-bound arm");
+
+    // 2e. Unsent rollback after failed arm restores saved baseline safely.
+    guard::count_all_writes = false;
+    expect(manager->restore_payload_if_generation(sel, pub.generation, *saved) &&
+               manager->get_text(sel) ==
+                   std::optional<std::string>{"orig-baseline"},
+           "unsent rollback after failed arm restores original baseline");
+
+    // 2f. Superseded clipboard owner (even without calling pump_events first!)
+    // rejects context-free guarded arm via queued XFixes/SelectionClear drain,
+    // and preserves newer peer copy.
+    const auto fresh_saved =
+        manager->capture_payload(sel, Clock::now() + 500ms);
+    expect(fresh_saved && fresh_saved->payload, "capture baseline before steal");
+    Access::attach_witness(*manager, std::move(witness2));
+    const auto pub2 = manager->set_payload_if_owner(
+        sel, fresh_saved->origin, manager->text_payload("temp-paste-2"),
+        Clock::now() + 500ms);
+    expect(pub2.completed, "publish second temp paste");
+    expect(!xcb_ptr(xcb_request_check(
+               other.value, xcb_set_selection_owner_checked(
+                                other.value, other_win, clipboard,
+                                XCB_CURRENT_TIME))),
+           "peer steals clipboard before arm");
+    guard::reset(Access::connection(*manager));
+    guard::count_all_writes = true;
+    expect(!manager->arm_paste_receipt(sel, pub2.generation,
+                                       Clock::now() + 200ms) &&
+               !manager->restore_payload_if_generation(sel, pub2.generation,
+                                                       *fresh_saved) &&
+               guard::writes == 0,
+           "superseded clipboard rejects guarded arm and rollback with zero "
+           "writes");
+    std::exception_ptr serve_error;
+    std::jthread provider{[&] {
+      try {
+        serve_one_text_request(other.value, "peer-won");
+      } catch (...) {
+        serve_error = std::current_exception();
+      }
+    }};
+    const auto winner = manager->get_text(sel);
+    provider.join();
+    if (serve_error)
+      std::rethrow_exception(serve_error);
+    expect(winner == std::optional<std::string>{"peer-won"},
+           "superseded arm preserves peer clipboard");
+    guard::reset();
+    xcb_disconnect(other.value);
+    xcb_disconnect(editor.value);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7154,6 +7892,10 @@ int main(int argc, char **argv) {
         test_conditional_publication_timestamp_services_other_selection();
       } else if (selected == "publication-protected-cap") {
         test_set_payload_protected_cap_and_restore_budget();
+      } else if (selected == "prewrite-timeout-retry") {
+        test_prewrite_timeout_retry_contract();
+      } else if (selected == "paste-receipt-arm") {
+        test_guarded_paste_receipt_arm_contract();
       } else {
         throw std::runtime_error{"unknown focused test"};
       }
@@ -7232,6 +7974,8 @@ int main(int argc, char **argv) {
         test_conditional_publication_timestamp_services_other_selection);
     run("publication-protected-cap",
         test_set_payload_protected_cap_and_restore_budget);
+    run("prewrite-timeout-retry", test_prewrite_timeout_retry_contract);
+    run("paste-receipt-arm", test_guarded_paste_receipt_arm_contract);
     run("publication-grab-uncertain", [] {
       test_conditional_publication_uncertainty_releases_server(
           publication_guard_fault::Stage::GrabStop);

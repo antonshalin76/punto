@@ -27,6 +27,7 @@ namespace punto {
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
 extern "C" void
 punto_e2e_before_clipboard_payload_transfer(std::uint64_t receipt_id);
+extern "C" bool punto_e2e_expire_first_paste_guard();
 #endif
 
 namespace {
@@ -761,26 +762,45 @@ ClipboardManager::selection_request_seq(Selection sel) const noexcept {
 
 std::optional<PasteReceiptToken>
 ClipboardManager::arm_paste_receipt(Selection sel) {
-  return arm_paste_receipt_impl(sel, nullptr);
+  return arm_paste_receipt_impl(sel, nullptr, std::nullopt,
+                                std::chrono::steady_clock::now() + timeout_);
 }
 
 std::optional<PasteReceiptToken>
 ClipboardManager::arm_paste_receipt(Selection sel,
                                     const SelectionRead &source_context) {
-  return arm_paste_receipt_impl(sel, &source_context);
+  return arm_paste_receipt_impl(sel, &source_context, std::nullopt,
+                                std::chrono::steady_clock::now() + timeout_);
 }
 
-std::optional<PasteReceiptToken>
-ClipboardManager::arm_paste_receipt_impl(Selection sel,
-                                         const SelectionRead *source_context) {
-  if (!is_open()) {
+std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt(
+    Selection sel, std::uint64_t expected_generation,
+    std::chrono::steady_clock::time_point deadline) {
+  return arm_paste_receipt_impl(sel, nullptr, expected_generation, deadline);
+}
+
+std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt(
+    Selection sel, const SelectionRead &source_context,
+    std::uint64_t expected_generation,
+    std::chrono::steady_clock::time_point deadline) {
+  return arm_paste_receipt_impl(sel, &source_context, expected_generation,
+                                deadline);
+}
+
+std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
+    Selection sel, const SelectionRead *source_context,
+    std::optional<std::uint64_t> expected_generation,
+    std::chrono::steady_clock::time_point deadline) {
+  if (!is_open() || std::chrono::steady_clock::now() >= deadline) {
     return std::nullopt;
   }
   SelectionState &state = selection_state(sel);
-  if (!state.owns) {
+  if (!state.owns ||
+      (expected_generation &&
+       (*expected_generation == 0 ||
+        state.generation != *expected_generation))) {
     return std::nullopt;
   }
-  const auto deadline = std::chrono::steady_clock::now() + timeout_;
   const auto active = active_window(deadline);
   if (!active) {
     return std::nullopt;
@@ -789,9 +809,26 @@ ClipboardManager::arm_paste_receipt_impl(Selection sel,
   if (active_client == 0) {
     return std::nullopt;
   }
-  if (source_context != nullptr &&
-      !selection_identity_matches(Selection::Primary, *source_context,
-                                  deadline)) {
+  if (source_context != nullptr) {
+    if (expected_generation &&
+        resource_client_id(source_context->owner) != active_client) {
+      return std::nullopt;
+    }
+    if (!selection_identity_matches(Selection::Primary, *source_context,
+                                    deadline)) {
+      return std::nullopt;
+    }
+  } else if (expected_generation) {
+    // Active-window reply already ordered prior server events into XCB's local
+    // queue; drain them with no extra roundtrip before arming.
+    if (!drain_queued_events_to_fence(deadline,
+                                      RequestScan::FinishQueuedHistory)) {
+      return std::nullopt;
+    }
+  }
+  if (!is_open() || !state.owns ||
+      (expected_generation && state.generation != *expected_generation) ||
+      std::chrono::steady_clock::now() >= deadline) {
     return std::nullopt;
   }
   next_receipt_id_ = next_generation(next_receipt_id_);
@@ -2429,7 +2466,9 @@ bool ClipboardManager::publish_selection(
 bool ClipboardManager::publish_payload(
     Selection sel, SelectionPayload payload, xcb_timestamp_t timestamp,
     std::chrono::steady_clock::time_point deadline, PublishPhase phase,
-    const SelectionRead *expected, PayloadPublication *publication) {
+    const SelectionRead *expected, PayloadPublication *publication,
+    bool allow_prewrite_timeout_retry) {
+  const auto caller_deadline = deadline;
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||
       (payload &&
        (payload->size() > kDataTargets ||
@@ -2479,29 +2518,33 @@ bool ClipboardManager::publish_payload(
   const auto original_connection = connection_;
   const auto original_generation = connection_generation_;
   bool grabbed = false;
-  const auto release_guard = [&](std::string_view stage) {
-    if (!grabbed) {
-      return true;
-    }
-    grabbed = false;
-    if (connection_ != original_connection ||
-        connection_generation_ != original_generation) {
-      return false;
-    }
-    if (!is_open()) {
-      log_fence_failure(stage, phase_name, "connection_closed");
-      fail_closed();
-      return false;
-    }
-    x11_detail::XcbOperationResult result{};
-    if (!connection_owner_.check_request(
-            xcb_ungrab_server_checked(connection_), deadline, result)) {
-      log_fence_failure(stage, phase_name, xcb_result_name(result));
-      fail_closed();
-      return false;
-    }
-    return true;
-  };
+  const auto release_guard =
+      [&](std::string_view stage,
+          std::optional<std::chrono::steady_clock::time_point>
+              release_deadline = std::nullopt) {
+        if (!grabbed) {
+          return true;
+        }
+        grabbed = false;
+        if (connection_ != original_connection ||
+            connection_generation_ != original_generation) {
+          return false;
+        }
+        if (!is_open()) {
+          log_fence_failure(stage, phase_name, "connection_closed");
+          fail_closed();
+          return false;
+        }
+        x11_detail::XcbOperationResult result{};
+        if (!connection_owner_.check_request(
+                xcb_ungrab_server_checked(connection_),
+                release_deadline.value_or(deadline), result)) {
+          log_fence_failure(stage, phase_name, xcb_result_name(result));
+          fail_closed();
+          return false;
+        }
+        return true;
+      };
   const auto unlock = [&](xcb_connection_t *) {
     (void)release_guard("exit_release");
   };
@@ -2510,16 +2553,52 @@ bool ClipboardManager::publish_payload(
   // GetSelectionOwner fences the preceding checked request. After Set, queue
   // the checked release behind the query before waiting for either reply.
   const auto owner_after = [&](xcb_void_cookie_t request, bool release,
-                               std::string_view stage)
+                               std::string_view stage,
+                               bool retry_eligible = false)
       -> std::optional<xcb_window_t> {
     const auto query = xcb_get_selection_owner(connection_, selection);
     if (release && !release_guard("set_release"))
       return std::nullopt;
+    auto read_deadline = deadline;
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    if (retry_eligible && punto_e2e_expire_first_paste_guard()) {
+      read_deadline = std::chrono::steady_clock::now();
+    }
+#endif
     x11_detail::XcbOperationResult result{};
     auto owner = xcb_ptr(static_cast<xcb_get_selection_owner_reply_t *>(
-        connection_owner_.wait_for_reply(query.sequence, deadline, result)));
+        retry_eligible
+            ? connection_owner_.wait_for_read_reply(query.sequence,
+                                                    read_deadline, result)
+            : connection_owner_.wait_for_reply(query.sequence, read_deadline,
+                                               result)));
     if (!owner) {
       log_fence_failure(stage, phase_name, xcb_result_name(result));
+      if (retry_eligible &&
+          result == x11_detail::XcbOperationResult::TimedOut &&
+          connection_ == original_connection &&
+          connection_generation_ == original_generation && is_open()) {
+        if (!release_guard("grab_release", caller_deadline)) {
+          return std::nullopt;
+        }
+        x11_detail::XcbOperationResult grab_result =
+            x11_detail::XcbOperationResult::ConnectionFailed;
+        if (connection_ != original_connection ||
+            connection_generation_ != original_generation ||
+            !connection_owner_.check_after_reply(request, grab_result)) {
+          log_fence_failure("grab_check", phase_name,
+                            xcb_result_name(grab_result));
+          fail_closed();
+          return std::nullopt;
+        }
+        if (publication && !publication->submitted && is_open() &&
+            connection_ == original_connection &&
+            connection_generation_ == original_generation &&
+            std::chrono::steady_clock::now() < caller_deadline) {
+          publication->retryable_prewrite_timeout = true;
+        }
+        return std::nullopt;
+      }
       fail_closed();
       return std::nullopt;
     }
@@ -2533,6 +2612,7 @@ bool ClipboardManager::publish_payload(
   };
   if (expected) {
     bool guard_deadline_capped = false;
+    bool first_grab = true;
     for (;;) {
       // A peer's identity fence may defer another old-generation read. Finish
       // those admitted requests before reacquiring the publication guard.
@@ -2559,9 +2639,14 @@ bool ClipboardManager::publish_payload(
           }
         }
       }
+      const bool retry_eligible = first_grab && allow_prewrite_timeout_retry &&
+                                  phase == PublishPhase::SetPayload &&
+                                  publication != nullptr &&
+                                  !publication->submitted;
+      first_grab = false;
       grabbed = true;
       const auto owner = owner_after(xcb_grab_server_checked(connection_),
-                                     false, "grab_owner");
+                                     false, "grab_owner", retry_eligible);
       if (!owner)
         return false;
       xcb_generic_event_t *raw_request = nullptr;
@@ -2761,7 +2846,8 @@ bool ClipboardManager::prepare_publication_witness(
 
 PayloadPublication ClipboardManager::set_payload_if_owner(
     Selection sel, const SelectionRead &expected, SelectionPayload payload,
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline,
+    bool allow_prewrite_timeout_retry) {
   PayloadPublication publication;
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||
       !current_connection(expected) || !payload ||
@@ -2785,7 +2871,7 @@ PayloadPublication ClipboardManager::set_payload_if_owner(
   publication.witness_id = publication_proof_->id;
   (void)publish_payload(sel, std::move(payload), expected.selection_timestamp,
                         deadline, PublishPhase::SetPayload, &expected,
-                        &publication);
+                        &publication, allow_prewrite_timeout_retry);
   if (!publication.submitted)
     cancel_publication_witness(publication);
   return publication;
@@ -3068,14 +3154,20 @@ bool ClipboardManager::restore_selection_after_client_release(
 
 bool ClipboardManager::owns_generation(Selection sel,
                                        std::uint64_t generation) {
-  if (!is_open()) {
+  return owns_generation(sel, generation,
+                         std::chrono::steady_clock::now() + timeout_);
+}
+
+bool ClipboardManager::owns_generation(
+    Selection sel, std::uint64_t generation,
+    std::chrono::steady_clock::time_point deadline) {
+  if (!is_open() || std::chrono::steady_clock::now() >= deadline) {
     return false;
   }
   const SelectionState &state = selection_state(sel);
   if (!state.owns || state.generation != generation) {
     return false;
   }
-  const auto deadline = std::chrono::steady_clock::now() + timeout_;
   const auto cookie = xcb_get_selection_owner(connection_, selection_atom(sel));
   void *raw_owner = nullptr;
   xcb_generic_error_t *raw_error = nullptr;

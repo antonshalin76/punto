@@ -44,6 +44,7 @@ namespace {
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
 extern "C" void punto_e2e_before_paste_receipt_arm();
 extern "C" void punto_e2e_before_paste_publication();
+extern "C" void punto_e2e_before_paste_retry();
 extern "C" void punto_e2e_after_replay_layout(std::int64_t deadline_ns);
 extern "C" void punto_e2e_after_paste_receipt_arm();
 extern "C" void punto_e2e_before_paste_chord();
@@ -3203,19 +3204,54 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!source_matches()) {
       return;
     }
-    pending_ = std::make_unique<PendingPaste>();
-    pending_->previous = *previous_clipboard;
-    pending_->retirement_deadline = Clock::now() +
+    const auto replacement_payload =
+        clipboard_->text_payload(outcome.replacement);
+    // Context validation can pump pending pastes. Keep preparation private
+    // until a submitted publication needs restoration.
+    auto prepared = std::make_unique<PendingPaste>();
+    prepared->previous = *previous_clipboard;
+    prepared->retirement_deadline = Clock::now() +
                                     kPendingPasteNoReceiptBudget +
                                     kPendingPasteReceiptMaxBudget;
     outcome.rejection_stage = "clipboard_ownership";
-    pending_->publication = clipboard_->set_payload_if_owner(
-        Selection::Clipboard, previous_clipboard->origin,
-        clipboard_->text_payload(outcome.replacement), deadline);
-    if (!pending_->publication.submitted) {
-      pending_.reset();
+    prepared->publication = clipboard_->set_payload_if_owner(
+        Selection::Clipboard, prepared->previous.origin, replacement_payload,
+        deadline, !inverse);
+    if (!prepared->publication.submitted &&
+        prepared->publication.retryable_prewrite_timeout) {
+      source_pinned = true;
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+      punto_e2e_before_paste_retry();
+#endif
+      const auto retry_clipboard_valid = [&] {
+        return lease && lease->valid() &&
+               clipboard_session_ == lease->generation() && clipboard_ &&
+               clipboard_->is_open() && !pending_;
+      };
+      const auto current_clipboard =
+          retry_clipboard_valid() && clipboard_time()
+              ? clipboard_->get_selection_identity(Selection::Clipboard,
+                                                   deadline)
+              : std::nullopt;
+      outcome.rejection_stage = "paste_retry_context";
+      if (!retry_clipboard_valid() || !current_clipboard ||
+          !same_selection_identity(prepared->previous.origin,
+                                   *current_clipboard) ||
+          !clipboard_time() || !source_matches() ||
+          hotkey_keys() != HotkeyKeysResult::Clear ||
+          (erase_count != 0 && !terminal_matches()) ||
+          !retry_clipboard_valid() || !clipboard_time()) {
+        return;
+      }
+      outcome.rejection_stage = "clipboard_ownership";
+      prepared->publication = clipboard_->set_payload_if_owner(
+          Selection::Clipboard, prepared->previous.origin, replacement_payload,
+          deadline, false);
+    }
+    if (!prepared->publication.submitted) {
       return;
     }
+    pending_ = std::move(prepared);
     published_paste_generation = pending_->publication.generation;
     pending_->generation = pending_->publication.generation;
     if (!pending_->publication.completed) {
@@ -3226,7 +3262,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const auto generation = pending_->generation;
     const auto owns_pending = [&] {
       return clipboard_ && pending_ && pending_->generation == generation &&
-             clipboard_->owns_generation(Selection::Clipboard, generation);
+             clipboard_->owns_generation(Selection::Clipboard, generation,
+                                         deadline);
     };
     outcome.rejection_stage = "paste_receipt_arm";
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
@@ -3236,9 +3273,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return;
     }
     const auto receipt =
-        confirmed
-            ? clipboard_->arm_paste_receipt(Selection::Clipboard, *confirmed)
-            : clipboard_->arm_paste_receipt(Selection::Clipboard);
+        confirmed ? clipboard_->arm_paste_receipt(Selection::Clipboard,
+                                                  *confirmed, generation,
+                                                  deadline)
+                  : clipboard_->arm_paste_receipt(Selection::Clipboard,
+                                                  generation, deadline);
     if (!receipt) {
       return;
     }

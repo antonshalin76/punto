@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -185,6 +186,25 @@ bool hold_private_paste_boundary(const char *arm, const char *reached,
   return true;
 }
 } // namespace
+
+extern "C" bool punto_e2e_expire_first_paste_guard() {
+  return consume_private_fault_marker("/run/punto-e2e-expire-first-paste-guard");
+}
+
+extern "C" void punto_e2e_before_paste_retry() {
+  const int first = ::open("/run/punto-e2e-before-paste-retry",
+                           O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                           0600);
+  if (first >= 0) {
+    (void)::close(first);
+  } else if (errno == EEXIST) {
+    mark_private_macro_event("/run/punto-e2e-before-paste-retry-extra");
+  }
+  (void)hold_private_paste_boundary(
+      "/run/punto-e2e-arm-before-paste-retry",
+      "/run/punto-e2e-before-paste-retry-held",
+      "/run/punto-e2e-release-before-paste-retry");
+}
 
 extern "C" void punto_e2e_before_paste_publication() {
   macro_ipc_admitted.store(false, std::memory_order_relaxed);

@@ -878,17 +878,44 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
       source_context == nullptr ? 0 : source_context->connection_generation;
   state.confirmed_receipt_id = 0;
   state.receipt_request_sequence = 0;
+  state.receipt_pending_dispatch = expected_generation.has_value();
   state.receipt_deadline = std::chrono::steady_clock::time_point::max();
   return PasteReceiptToken{sel, next_receipt_id_};
 }
 
-void ClipboardManager::activate_paste_receipt(
+bool ClipboardManager::activate_paste_receipt(
     const PasteReceiptToken &token,
-    std::chrono::steady_clock::time_point deadline) noexcept {
+    std::chrono::steady_clock::time_point receipt_deadline,
+    std::chrono::steady_clock::time_point operation_deadline) {
   SelectionState &state = selection_state(token.selection);
-  if (token.id != 0 && state.armed_receipt_id == token.id) {
-    state.receipt_deadline = deadline;
+  if (token.id == 0 || state.armed_receipt_id != token.id) {
+    return false;
   }
+  if (state.receipt_pending_dispatch) {
+    const auto deadline = std::min(operation_deadline, receipt_deadline);
+    // The final ownership reply already ordered prior events on this connection.
+    // Bind queued requests before opening receipt credit, without serving peers.
+    if (handling_selection_request_ ||
+        !drain_queued_events_to_fence(deadline,
+                                      RequestScan::BeforePasteDispatch) ||
+        state.armed_receipt_id != token.id || !state.owns ||
+        state.armed_generation != state.generation ||
+        std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    if (state.receipt_context_owner != XCB_WINDOW_NONE &&
+        !observed_identity_matches(
+            Selection::Primary,
+            SelectionRead{"", state.receipt_context_owner,
+                          state.receipt_context_timestamp,
+                          state.receipt_context_owner_generation,
+                          state.receipt_context_connection_generation})) {
+      return false;
+    }
+    state.receipt_pending_dispatch = false;
+  }
+  state.receipt_deadline = receipt_deadline;
+  return true;
 }
 
 PasteReceiptStatus ClipboardManager::paste_receipt_status(
@@ -933,6 +960,7 @@ void ClipboardManager::cancel_paste_receipt(
     state.receipt_context_owner_generation = 0;
     state.receipt_context_connection_generation = 0;
     state.receipt_request_sequence = 0;
+    state.receipt_pending_dispatch = false;
     state.receipt_deadline = std::chrono::steady_clock::time_point::max();
   }
   if (state.confirmed_receipt_id == token.id) {
@@ -1062,7 +1090,8 @@ bool ClipboardManager::event_precedes_publication(
 
 bool ClipboardManager::handle_selection_request(
     const xcb_selection_request_event_t &request, std::uint32_t sequence,
-    std::chrono::steady_clock::time_point deadline, bool current) {
+    std::chrono::steady_clock::time_point deadline, bool current,
+    bool credits_receipt) {
   if (!connection_healthy()) {
     return false;
   }
@@ -1224,6 +1253,8 @@ bool ClipboardManager::handle_selection_request(
   }
 
   const std::uint64_t generation = state->generation;
+  const std::uint64_t receipt_id = text_target ? state->armed_receipt_id : 0;
+  credits_receipt = credits_receipt && !state->receipt_pending_dispatch;
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   if (request.selection == atom_clipboard_) {
     std::cerr << "[punto-e2e] clipboard_transfer generation=" << generation
@@ -1282,7 +1313,7 @@ bool ClipboardManager::handle_selection_request(
     outgoing_.push_back(IncrementalTransfer{
         sel, request.requestor, property, payload,
         static_cast<std::size_t>(found - payload->begin()), 0, generation,
-        text_target ? state->armed_receipt_id : 0,
+        receipt_id, credits_receipt,
         std::min(std::chrono::steady_clock::now() + kTransferBudget,
                  state->armed_receipt_id
                      ? state->receipt_deadline
@@ -1302,7 +1333,8 @@ bool ClipboardManager::handle_selection_request(
   if (text_target)
     finish_transfer(request.selection == atom_primary_ ? Selection::Primary
                                                        : Selection::Clipboard,
-                    generation, state->armed_receipt_id, request.requestor);
+                    generation, credits_receipt ? receipt_id : 0,
+                    request.requestor);
   return state->owns && state->generation == generation;
 }
 
@@ -1428,7 +1460,8 @@ bool ClipboardManager::handle_incremental_property(
         data.target == atom_text_plain_ || data.target == atom_text_plain_utf8_;
     if (text)
       finish_transfer(transfer.selection, transfer.generation,
-                      transfer.receipt_id, transfer.requestor);
+                      transfer.credits_receipt ? transfer.receipt_id : 0,
+                      transfer.requestor);
     release_transfer_watch(transfer.requestor, deadline);
   } else {
     transfer.offset += count;
@@ -1538,6 +1571,7 @@ void ClipboardManager::handle_selection_clear(
     state->receipt_context_connection_generation = 0;
     state->confirmed_receipt_id = 0;
     state->receipt_request_sequence = 0;
+    state->receipt_pending_dispatch = false;
     state->receipt_deadline = std::chrono::steady_clock::time_point::max();
   }
 }
@@ -1761,7 +1795,7 @@ void ClipboardManager::service_deferred_peer_event(
     xcb_selection_request_event_t request{};
     std::memcpy(&request, &pending.event, sizeof(request));
     (void)handle_selection_request(request, pending.event.full_sequence,
-                                   deadline, current);
+                                   deadline, current, pending.credits_receipt);
   } else {
     xcb_property_notify_event_t event{};
     std::memcpy(&event, &pending.event, sizeof(event));
@@ -1799,6 +1833,7 @@ bool ClipboardManager::process_event(
     return true;
   }
   if ((handling_selection_request_ || !deferred_peer_events_.empty() ||
+       requests == RequestScan::BeforePasteDispatch ||
        (requests == RequestScan::AfterGuardRelease &&
         type == XCB_PROPERTY_NOTIFY)) &&
       (type == XCB_SELECTION_REQUEST || type == XCB_PROPERTY_NOTIFY)) {
@@ -1833,6 +1868,7 @@ bool ClipboardManager::process_event(
           request_event ? state.generation : transfer->generation,
           request_event ? state.armed_receipt_id : transfer->receipt_id,
           request_event ? 0 : transfer->id,
+          request_event && !state.receipt_pending_dispatch,
           std::min({selection_request_deadline,
                     request_event ? state.receipt_deadline : transfer->deadline,
                     std::chrono::steady_clock::now() + timeout_})});
@@ -1886,6 +1922,8 @@ bool ClipboardManager::drain_queued_events_to_fence(
   std::size_t processed = 0;
   while (connection_healthy() && event_budget_available() &&
          processed < kPumpEventBudget &&
+         (requests != RequestScan::BeforePasteDispatch ||
+          deferred_peer_events_.size() < kPumpEventBudget) &&
          std::chrono::steady_clock::now() < deadline) {
     // wait_for_reply() has already read through the fence reply. Only consume
     // events XCB queued before that boundary; newer socket traffic belongs to
@@ -2821,6 +2859,7 @@ bool ClipboardManager::publish_payload(
   state.receipt_context_connection_generation = 0;
   state.confirmed_receipt_id = 0;
   state.receipt_request_sequence = 0;
+  state.receipt_pending_dispatch = false;
   state.receipt_deadline = std::chrono::steady_clock::time_point::max();
 
   const auto confirm_deadline = post_release_deadline();

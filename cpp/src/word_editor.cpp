@@ -1294,7 +1294,7 @@ void WordEditor::pump() {
   if (!clipboard_->is_open() || pending_->uncertain_restore) {
     pending_->uncertain_restore = true;
     if (!pending_->restore_admitted) {
-      if (Clock::now() >= pending_->retirement_deadline) {
+      if (receipt && Clock::now() >= pending_->retirement_deadline) {
         retire_pending();
       }
       return;
@@ -1323,13 +1323,9 @@ void WordEditor::pump() {
     return;
   }
   if (!receipt) {
-    if (!pending_->restore_admitted) {
-      if (Clock::now() >= pending_->retirement_deadline) {
-        retire_pending();
-      }
-      return;
+    if (pending_->restore_admitted) {
+      restore_pending();
     }
-    restore_pending();
     return;
   }
   const auto receipt_status = clipboard_->paste_receipt_status(*receipt);
@@ -1479,12 +1475,17 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return outcome;
   }
   std::optional<std::uint64_t> published_paste_generation;
-  // Cleanup gates restoration. Only pump() times the grace period from
-  // delivery and subsequent requests; restarting it here delays the next edit.
+  // Unsent publications have a cleanup window once the macro releases them.
+  // Sent pastes keep the original receipt deadlines.
   ScopeExit paste_lifetime{[&] {
     if (published_paste_generation && pending_ &&
         pending_->generation == *published_paste_generation) {
       pending_->restore_admitted = true;
+      if (!pending_->receipt) {
+        pending_->retirement_deadline = std::max(
+            pending_->retirement_deadline,
+            Clock::now() + kPendingPasteRestoreReserve);
+      }
     }
   }};
   auto deadline = std::min(Clock::now() + kMacroBudget, hard_deadline);
@@ -1648,7 +1649,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                       replacement_group)
           : std::optional<std::vector<Stroke>>{std::vector<Stroke>{}};
   bool paste_only_inverse = false;
-  bool unrepresentable_paragraph_word = false;
   std::optional<Stroke> validated_paste_space;
   if (expected && replacement) {
     if (!resolve_locked_levels(
@@ -2069,7 +2069,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return prepare_xinput();
   };
   if (!prepare_transition_extensions()) {
-    if (inverse && outcome.rejection_stage == "xinput" && lease->valid() &&
+    if (inverse && !request.repaired_trimmed_space &&
+        outcome.rejection_stage == "xinput" && lease->valid() &&
         (!paste_only_inverse
              ? (valid_expected_position(request.expected_position) &&
                 !request.expected_editor_token.empty())
@@ -3113,9 +3114,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         request.expected.size());
     const AccessibleRange suffix{0, static_cast<gint>(length), hash};
     g_free(hash);
+    const auto &expected_token =
+        terminal_origin ? terminal_origin->token : request.expected_editor_token;
     auto verified = desktop_layout_->observe_editor(
-        lease->info(), *pid, deadline, wait_, request.expected_editor_token,
-        suffix, AccessibleScope::Terminal);
+        lease->info(), *pid, deadline, wait_, expected_token, suffix,
+        AccessibleScope::Terminal);
     if (verified.status != AccessibleStatus::Observed ||
         verified.token.empty() || !context_matches() ||
         (terminal_origin && terminal_origin->caret != verified.caret))
@@ -3134,6 +3137,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       (void)ensure_layout(initial_state->group);
     outcome.rejection_stage = "terminal_echo_changed";
     return false;
+  };
+  const auto terminal_child_matches = [&] {
+    if (!terminal_origin || !lease->valid())
+      return false;
+    const auto observed = desktop_layout_->observe_editor(
+        lease->info(), terminal_origin->provider_pid, deadline, wait_,
+        terminal_origin->token, std::nullopt, AccessibleScope::Child);
+    return observed.status == AccessibleStatus::Observed &&
+           observed.token == terminal_origin->token && context_matches();
   };
   const auto retain_completed_selection = [&](const SelectionRead &source) {
     if (!clipboard_time() || !stable_context_matches(true)) {
@@ -3356,8 +3368,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return TrimmedSpaceSpec{static_cast<std::int32_t>(anchor), body,
                               *space_stroke};
     };
+    if (!terminal && !held_tab_paste && (paragraph_word || selection) &&
+        has_unsupported_trailing_whitespace(outcome.original,
+                                            outcome.replacement)) {
+      outcome.rejection_stage = "trimmed_space_unrepairable";
+      return;
+    }
     const auto trimmed_spec = trimmed_space_spec();
-    if (unrepresentable_paragraph_word && !held_tab_paste &&
+    if (paragraph_word && !terminal && !held_tab_paste && !paste_word &&
+        at_confirmed_paragraph_end() &&
         (ends_with_whitespace(outcome.original) ||
          ends_with_whitespace(outcome.replacement)) &&
         (!trimmed_spec || xinput_opcode == 0)) {
@@ -3419,10 +3438,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     // until a submitted publication needs restoration.
     auto prepared = std::make_unique<PendingPaste>();
     prepared->previous = *previous_clipboard;
-    const auto unsent_retirement_deadline = Clock::now() +
-                                            kPendingPasteNoReceiptBudget +
-                                            kPendingPasteReceiptMaxBudget;
-    prepared->retirement_deadline = unsent_retirement_deadline;
+    prepared->retirement_deadline = Clock::now() + kPendingPasteNoReceiptBudget +
+                                    kPendingPasteReceiptMaxBudget;
     outcome.rejection_stage = "clipboard_ownership";
     prepared->publication = clipboard_->set_payload_if_owner(
         Selection::Clipboard, prepared->previous.origin, replacement_payload,
@@ -3472,11 +3489,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     outcome.status = WordEditStatus::PreparedNotReplayed;
     const auto generation = pending_->generation;
-    const bool late_publication_ack =
-        pending_->publication.confirmed_past_guard_deadline;
-    const auto late_ack_input_idle = [&] {
-      return !late_publication_ack || !input_idle_ || input_idle_();
-    };
     const auto owns_pending = [&](bool allow_macro_deadline = false) {
       const auto ownership_deadline =
           allow_macro_deadline
@@ -3500,19 +3512,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return;
     }
     source_pinned = true;
-    bool erase_started = false;
-    const auto cancel_unsent_receipt = [&] {
-      if (clipboard_) {
+    bool paste_queued = false;
+    ScopeExit unsent_receipt{[&] {
+      if (!paste_queued && clipboard_) {
         clipboard_->cancel_paste_receipt(*receipt);
       }
-      if (pending_ && pending_->generation == generation) {
-        pending_->receipt.reset();
-        pending_->retirement_deadline =
-            erase_started
-                ? std::max(unsent_retirement_deadline, hard_deadline)
-                : unsent_retirement_deadline;
-      }
-    };
+    }};
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     punto_e2e_after_paste_receipt_arm();
 #endif
@@ -3524,7 +3529,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                                                          *confirmed, deadline)
             : source_matches();
     if (!context_ready || !owns_pending()) {
-      cancel_unsent_receipt();
       return;
     }
     if (erase_count != 0) {
@@ -3532,39 +3536,27 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       // not encode replacement characters through the client's input method.
       if (!begin_phase_budget(kTotalMacroBudget,
                               hard_deadline - kDesktopLayoutCleanupBudget)) {
-        cancel_unsent_receipt();
-        return;
-      }
-      // Reserve delivery across valid counted deletion before the first
-      // Backspace; actual receipt and retirement windows anchor to dispatch.
-      pending_->retirement_deadline =
-          std::max(pending_->retirement_deadline, hard_deadline);
-      if (!admit_terminal_erase()) {
-        cancel_unsent_receipt();
         return;
       }
       outcome.rejection_stage = "terminal_erase";
-      outcome.retry_policy = WordEditRetryPolicy::Never;
       for (std::size_t i = 0; i < erase_count; ++i) {
-        if (!source_matches() || !owns_pending() ||
-            (i == 0 && !late_ack_input_idle())) {
-          cancel_unsent_receipt();
+        if (!(i == 0 ? admit_terminal_erase() : terminal_child_matches()) ||
+            !owns_pending() ||
+            (i == 0 && input_idle_ && !input_idle_())) {
           return;
         }
+        outcome.retry_policy = WordEditRetryPolicy::Never;
         bool erase_queued = false;
         const bool accepted =
             tap(connection, kBackspace, false, deadline, false, &erase_queued);
         if (erase_queued) {
-          erase_started = true;
           outcome.status = WordEditStatus::PartialFailure;
         }
         if (!accepted) {
-          cancel_unsent_receipt();
           return;
         }
       }
       if (!begin_phase_budget(kMacroBudget, hard_deadline)) {
-        cancel_unsent_receipt();
         return;
       }
     }
@@ -3577,34 +3569,32 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const bool pre_paste_raw_keys_isolated =
         trimmed_spec && xinput_opcode != 0 &&
         drain_preflight_raw_keys() == RawKeyHistoryResult::Clear;
-    if (!source_matches() || !owns_pending() ||
-        (erase_count == 0 && !late_ack_input_idle())) {
-      cancel_unsent_receipt();
+    std::array<std::uint32_t, 6> paste_sequences{};
+    std::size_t paste_sequence_count = 0;
+    if (!(erase_count != 0 ? terminal_child_matches() : source_matches()) ||
+        !owns_pending() || (erase_count == 0 && input_idle_ && !input_idle_())) {
       return;
     }
     const auto dispatch_at = Clock::now();
-    pending_->retirement_deadline = dispatch_at + kPendingPasteNoReceiptBudget +
-                                    kPendingPasteReceiptMaxBudget;
-    pending_->receipt = *receipt;
-    clipboard_->activate_paste_receipt(
-        *receipt,
-        std::min(dispatch_at + kPendingPasteNoReceiptBudget,
-                 pending_->retirement_deadline - kPendingPasteRestoreReserve));
-    bool paste_queued = false;
-    std::array<std::uint32_t, 6> paste_sequences{};
-    std::size_t paste_sequence_count = 0;
+    if (!clipboard_->activate_paste_receipt(
+            *receipt, dispatch_at + kPendingPasteNoReceiptBudget, deadline)) {
+      return;
+    }
     // VTE's Ctrl+Shift+Insert requests CLIPBOARD without a layout-dependent
     // letter accelerator. Shift+Insert alone would request PRIMARY instead.
     const bool paste_accepted =
         tap(connection, terminal ? kTerminalPaste : kPaste, terminal, deadline,
             true, &paste_queued, &paste_sequences, &paste_sequence_count);
     if (!paste_queued) {
-      cancel_unsent_receipt();
       return;
     }
     retire_retained_context();
     outcome.status = WordEditStatus::PartialFailure;
     if (pending_ && pending_->generation == generation) {
+      pending_->receipt = *receipt;
+      pending_->retirement_deadline =
+          dispatch_at + kPendingPasteNoReceiptBudget +
+          kPendingPasteReceiptMaxBudget;
       pending_->edit_block_deadline =
           Clock::now() + kPendingPasteEditBlockBudget;
     }
@@ -3648,7 +3638,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           !editor_matches()) {
         return;
       }
-    } else if (!editor_matches()) {
+    } else if (erase_count == 0 && !editor_matches()) {
       return;
     }
     if (trimmed_spec && post_paste &&
@@ -3750,10 +3740,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                        context_matches(true) &&
                        hotkey_keys() == HotkeyKeysResult::Clear &&
                        post_paste_raw_keys_clear() && trimmed_input_idle()) {
-              space_sent = tap(connection, kSpace, false, repair_deadline);
-              if (space_sent) {
-                outcome.repaired_trimmed_space = true;
-              }
+              space_sent = tap(connection, kSpace, false, repair_deadline,
+                               false, &outcome.repaired_trimmed_space);
               repair_reason = space_sent ? "sent" : "tap_failed";
             } else {
               repair_reason = "submit_guard";
@@ -3793,7 +3781,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       if (!clipboard_ || !clipboard_->is_open() ||
           clipboard_->locally_owns_generation(Selection::Clipboard,
                                               generation) ||
-          !context_matches()) {
+          !terminal_child_matches()) {
         return;
       }
     }
@@ -4074,7 +4062,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   // that exact receipt after their desktop transition.
   if (terminal) {
     // The PTY echo and its accessibility notification follow the key event.
-    const auto settle = started + kSelectionClientSettle;
+    const auto last_input = request.last_text_input_at == Deadline{}
+                                ? started
+                                : request.last_text_input_at;
+    const auto settle = last_input + kSelectionClientSettle;
     if ((Clock::now() < settle && !wait(settle)) || !terminal_matches()) {
       outcome.rejection_stage = "terminal_echo_unverified";
       return outcome;
@@ -4356,7 +4347,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return outcome;
   }
   if (paste_only_inverse) {
-    unrepresentable_paragraph_word = true;
     if (has_unsupported_trailing_whitespace(request.expected,
                                             request.replacement) ||
         ((ends_with_whitespace(request.expected) ||
@@ -4447,7 +4437,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         request.replacement.ends_with(' ')))) {
     outcome.rejection_stage = "xinput";
     if (!prepare_xinput()) {
-      if (inverse && lease->valid() &&
+      if (inverse && !request.repaired_trimmed_space && lease->valid() &&
           (!paste_only_inverse
                ? (valid_expected_position(request.expected_position) &&
                   !request.expected_editor_token.empty())
@@ -4826,29 +4816,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
             !space_replacement.front().shifted &&
             space_replacement.front().group == outcome.target_layout) {
           validated_paste_space = space_replacement.front();
-        }
-        const int source_layout_for_plan =
-            request.operation == WordEditOperation::CurrentWordLayout
-                ? (1 - outcome.target_layout)
-                : request.source_layout;
-        const bool representable_paragraph =
-            plan_text(outcome.original, keyboard->alphabet,
-                      static_cast<std::uint8_t>(source_layout_for_plan))
-                .has_value() &&
-            plan_text(outcome.replacement, keyboard->alphabet,
-                      static_cast<std::uint8_t>(outcome.target_layout))
-                .has_value();
-        unrepresentable_paragraph_word = !representable_paragraph;
-        if (unrepresentable_paragraph_word && !held_tab_paste &&
-            (ends_with_whitespace(outcome.original) ||
-             ends_with_whitespace(outcome.replacement)) &&
-            (has_unsupported_trailing_whitespace(outcome.original,
-                                                 outcome.replacement) ||
-             !validated_paste_space || !at_confirmed_paragraph_end() ||
-             xinput_opcode == 0)) {
-          outcome.rejection_stage = "current_word_text_plan";
-          (void)cleanup_prepared_selection(false);
-          return outcome;
         }
       } else {
         replacement =

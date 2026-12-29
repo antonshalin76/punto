@@ -833,52 +833,7 @@ int EventLoop::run() {
     word_editor_ = std::make_unique<WordEditor>(
         *x11_session_,
         [this](auto deadline) { return wait_and_buffer(deadline); },
-        [this]() {
-          if (stop_requested_.load(std::memory_order_relaxed) ||
-              macro_input_eof_ ||
-              (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()) ||
-              pending_events_.size() >= kMacroEventCapacity ||
-              input_frame_size_ != 0 || !read_frame_events_.empty() ||
-              pause_down_ || modifiers_.any_ctrl() || modifiers_.any_shift() ||
-              modifiers_.any_alt() || modifiers_.any_meta())
-            return false;
-          if (held_tab_ && macro_active_) {
-            if (!held_keys_.test(KEY_TAB) || held_keys_.count() != 1U)
-              return false;
-            if (!pending_events_.empty()) {
-              bool saw_msc = false;
-              bool saw_release = false;
-              bool saw_syn = false;
-              for (const auto &ev : pending_events_) {
-                if (saw_syn)
-                  return false;
-                if (ev.type == EV_MSC && ev.code == MSC_SCAN) {
-                  if (saw_msc || saw_release)
-                    return false;
-                  saw_msc = true;
-                } else if (ev.type == EV_KEY && ev.code == KEY_TAB &&
-                           ev.value == 0) {
-                  if (saw_release)
-                    return false;
-                  saw_release = true;
-                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT &&
-                           ev.value == 0) {
-                  if (!saw_release)
-                    return false;
-                  saw_syn = true;
-                } else {
-                  return false;
-                }
-              }
-              if (!saw_release || !saw_syn)
-                return false;
-            }
-          } else if (!pending_events_.empty() || held_keys_.any()) {
-            return false;
-          }
-          pollfd input{STDIN_FILENO, POLLIN, 0};
-          return ::poll(&input, 1, 0) == 0;
-        });
+        [this]() { return macro_input_idle(); });
     sound_manager_ =
         std::make_unique<SoundManager>(*x11_session_, config_->sound);
     // A GUI-session change may alter the authorized ~/.config source. Keep a
@@ -1705,6 +1660,7 @@ void EventLoop::handle_event(const input_event &ev) {
       code == KEY_APOSTROPHE || code == KEY_SLASH || code == KEY_MINUS ||
       is_letter_key(code)) {
     ++text_input_sequence_;
+    last_text_input_at_ = last_key_event_at_;
   }
 
   if (code == KEY_BACKSPACE) {
@@ -2585,7 +2541,7 @@ HotkeyAction EventLoop::determine_hotkey_action() const {
 
 void EventLoop::queue_undo(bool learn) {
   finalize_queued_words();
-  if (!learn)
+  if (!learn && (!undo_request_ || !undo_request_->repaired_trimmed_space))
     undo_exclusion_key_.clear();
   learning_gesture_ = learn ? LearningGesture::Finished : LearningGesture::None;
   raw_word_candidate_ = RawWordCandidate{
@@ -2685,6 +2641,10 @@ void EventLoop::finish_word_candidate(
         pending_is_undo_ = true;
         pending_learning_word_ =
             learn ? std::move(undo_exclusion_key_) : std::string{};
+        if (pending_word_edit_->repaired_trimmed_space) {
+          undo_request_.reset();
+          return;
+        }
       }
       undo_request_.reset();
       undo_exclusion_key_.clear();
@@ -3399,12 +3359,15 @@ void EventLoop::process_pending_word_edit() {
   WordEditRequest request = std::move(*pending_word_edit_);
   pending_word_edit_.reset();
   request.text_input_sequence = text_input_sequence_;
+  request.last_text_input_at = last_text_input_at_;
   const bool undo = pending_is_undo_;
   pending_is_undo_ = false;
   const auto learned_word = std::move(pending_learning_word_);
   pending_learning_word_.clear();
-  if (undo && std::chrono::steady_clock::now() - undo_applied_at_ > kUndoWindow)
+  if (undo && std::chrono::steady_clock::now() - undo_applied_at_ > kUndoWindow) {
+    undo_exclusion_key_.clear();
     return;
+  }
   macro_active_ = true;
   const auto macro_started_at = std::chrono::steady_clock::now();
   WordEditOutcome outcome = word_editor_->execute(request);
@@ -3610,7 +3573,101 @@ void EventLoop::process_pending_word_edit() {
     dispatch_log += std::to_string(static_cast<int>(outcome.retry_policy));
   }
   std::cerr << dispatch_log + '\n';
+  if (undo) {
+    if (request.repaired_trimmed_space &&
+        outcome.status == WordEditStatus::Rejected &&
+        outcome.rejection_stage == "xinput" &&
+        user_input_sequence_ == undo_input_sequence_ &&
+        std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow) {
+      // XInput setup refused before any stroke. Keep the original inverse
+      // for the next physical gesture, including its position and deadline.
+      undo_request_ = std::move(request);
+      if (!learned_word.empty())
+        undo_exclusion_key_ = learned_word;
+    } else {
+      undo_exclusion_key_.clear();
+    }
+  }
   drain_pending_events();
+}
+
+bool EventLoop::macro_input_idle() {
+  if (macro_input_eof_ || pending_events_.size() >= kMacroEventCapacity ||
+      input_frame_size_ != 0 || !read_frame_events_.empty() ||
+      read_frame_passthrough_ || pause_down_ || modifiers_.any_ctrl() ||
+      modifiers_.any_shift() || modifiers_.any_alt() || modifiers_.any_meta())
+    return false;
+
+  const bool held_tab_macro = held_tab_ && macro_active_;
+  if (held_tab_macro) {
+    if (!held_keys_.test(KEY_TAB) || held_keys_.count() != 1U)
+      return false;
+  } else if (!pending_events_.empty() || held_keys_.any()) {
+    return false;
+  }
+
+  std::size_t next_event = 0;
+  bool saw_release = false;
+  bool saw_syn = false;
+  for (;;) {
+    if (next_event == pending_events_.size()) {
+      std::array<pollfd, 2> descriptors{
+          {{STDIN_FILENO, POLLIN, 0}, {stop_signal_fd_, POLLIN, 0}}};
+      const int ready = ::poll(descriptors.data(), descriptors.size(), 0);
+      if (stop_requested_.load(std::memory_order_relaxed) ||
+          descriptors[1].revents != 0 ||
+          (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()))
+        return false;
+      if (ready == 0)
+        return pending_events_.empty() || saw_syn;
+      if (ready < 0 || !held_tab_macro || saw_syn ||
+          descriptors[0].revents != POLLIN ||
+          read_and_buffer_input_event() != MacroReadStatus::Ready ||
+          input_frame_size_ != 0 || next_event == pending_events_.size())
+        return false;
+    }
+
+    const auto &event = pending_events_[next_event++];
+    if (saw_syn)
+      return false;
+    if (next_event == 1 && event.type == EV_MSC && event.code == MSC_SCAN)
+      continue;
+    if (!saw_release && event.type == EV_KEY && event.code == KEY_TAB &&
+        event.value == 0) {
+      saw_release = true;
+    } else if (saw_release && event.type == EV_SYN &&
+               event.code == SYN_REPORT && event.value == 0) {
+      saw_syn = true;
+    } else {
+      return false;
+    }
+  }
+}
+
+EventLoop::MacroReadStatus EventLoop::read_and_buffer_input_event() {
+  input_event event{};
+  const auto status = read_input_event(
+      STDIN_FILENO, event, input_frame_bytes_, input_frame_size_);
+  if (status == ReadEventStatus::Again)
+    return MacroReadStatus::Ready;
+  if (status != ReadEventStatus::Ok) {
+    macro_input_eof_ = true;
+    if (status != ReadEventStatus::Eof)
+      fail_input_pipeline();
+    return MacroReadStatus::Closed;
+  }
+#if defined(PUNTO_DELIVERED_TRIGGER_PROTOTYPE)
+  if (is_source_private_control(event))
+    return MacroReadStatus::Ignored;
+#endif
+  note_input_event_accepted(event);
+  pending_events_.push_back(capture_event(event));
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+  if (pending_events_.size() == kMacroEventCapacity) {
+    std::cerr << "[punto-e2e] macro_event_capacity reached=4096\n";
+  }
+#endif
+  return MacroReadStatus::Ready;
 }
 
 bool EventLoop::wait_and_buffer(
@@ -3640,27 +3697,11 @@ bool EventLoop::wait_and_buffer(
       return false;
     }
     if (descriptors[0].revents & (POLLIN | POLLHUP)) {
-      input_event event{};
-      const auto status = read_input_event(
-          STDIN_FILENO, event, input_frame_bytes_, input_frame_size_);
-      if (status == ReadEventStatus::Ok) {
-#if defined(PUNTO_DELIVERED_TRIGGER_PROTOTYPE)
-        if (is_source_private_control(event))
-          continue;
-#endif
-        note_input_event_accepted(event);
-        pending_events_.push_back(capture_event(event));
-#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-        if (pending_events_.size() == kMacroEventCapacity) {
-          std::cerr << "[punto-e2e] macro_event_capacity reached=4096\n";
-        }
-#endif
-      } else if (status != ReadEventStatus::Again) {
-        macro_input_eof_ = true;
-        if (status != ReadEventStatus::Eof)
-          fail_input_pipeline();
+      const auto status = read_and_buffer_input_event();
+      if (status == MacroReadStatus::Ignored)
+        continue;
+      if (status == MacroReadStatus::Closed)
         return false;
-      }
     } else if (descriptors[0].revents & (POLLERR | POLLNVAL)) {
       fail_input_pipeline();
       return false;

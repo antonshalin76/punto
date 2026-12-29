@@ -64,8 +64,10 @@ struct WordEditRequest {
   std::optional<AutoHistory> before_auto = {};
   // True only when this Inverse undoes a single-paste Selection* operation.
   bool single_paste_selection = false;
-  // True when the completed edit repaired a trimmed trailing space.
+  // True when the edit may have submitted a separate trailing Space tap.
   bool repaired_trimmed_space = false;
+  // Last physical text input for the terminal echo grace period.
+  std::chrono::steady_clock::time_point last_text_input_at{};
 };
 
 enum class WordEditStatus {
@@ -112,7 +114,7 @@ struct WordEditOutcome {
   bool allow_native_undo_fallback = false;
   // True only when a non-terminal Selection* edit completed via a single paste.
   bool single_paste_selection = false;
-  // True when optional trimmed-space repair sent a trailing Space tap.
+  // True when optional repair queued a trailing Space, including uncertain ACK.
   bool repaired_trimmed_space = false;
 };
 

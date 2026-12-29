@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 import warnings
+from collections.abc import Callable
 
 
 SKIP_EXIT = 77
@@ -1745,13 +1746,15 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(parts[0], "OK")
         return response, dict(part.split("=", 1) for part in parts[1:])
 
-    def wait_word_dispatches(self, expected: int, description: str) -> None:
+    def wait_word_dispatches(self, expected: int, description: str, *,
+                             ready: Callable[[], bool] | None = None) -> None:
         def dispatch_count_reached() -> bool:
             try:
-                return int(self.stats_fields()[1]["word_dispatches"]) == expected
+                count = int(self.stats_fields()[1]["word_dispatches"])
             except (ConnectionRefusedError, FileNotFoundError,
                     TimeoutError, socket.timeout):
                 return False
+            return count == expected and (ready is None or ready())
 
         self.pump_until(dispatch_count_reached, description)
 
@@ -11364,6 +11367,13 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: received.exists() and received.read_bytes().endswith(
             "tn привет\n".encode()), "untouched ending and next whole word")
 
+    def wait_vte_word_dispatch(self, terminal: "Vte.Terminal", count: int,
+                               line: str, description: str) -> None:
+        self.wait_word_dispatches(
+            count, description,
+            ready=lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1:] == [line],
+        )
+
     def test_vte_word_layout_correction_reaches_real_pty(self) -> None:
         terminal, received = self.prepare_vte_line_editor()
         self.harness.type_word("ghbdtn")
@@ -11405,9 +11415,8 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "-e", "keycode 118 = Insert Insert Insert Insert"],
                        check=True, timeout=3)
         self.send_chord((KEY_LEFTCTRL,))
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "HellO",
-                        "restored terminal binding works without daemon restart")
+        self.wait_vte_word_dispatch(terminal, 1, "HellO",
+                                    "restored terminal binding works without daemon restart")
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.exists() and received.read_bytes() == b"HellO\n",
                         "exact recovered canonical terminal input")
@@ -11445,9 +11454,8 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "user submits the unchanged actual terminal source")
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_PAUSE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
-                        "plain-word terminal correction recovers with the same custom keypad map")
+        self.wait_vte_word_dispatch(terminal, 1, "привет",
+                                    "terminal correction recovers with the same custom keypad map")
         self.harness.type_word("f")
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.read_bytes() == "g,\nпривета\n".encode(),
@@ -11503,9 +11511,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "ghbdtn",
                         "fresh Shift plus Caps Lock word has current physical history")
         self.harness.send_key(KEY_PAUSE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
-                        "fresh terminal word recovers under the changed locks")
+        self.wait_vte_word_dispatch(terminal, 1, "привет",
+                                    "fresh terminal word recovers under the changed locks")
         self.harness.type_word("F")
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.read_bytes() == "ghbdtn\nпривета\n".encode(),
@@ -11522,13 +11529,11 @@ class EventLoopGtkE2E(unittest.TestCase):
         daemon = (self.harness.process.pid, process_start_time(self.harness.process.pid))
         self.harness.type_word("ghbdtn")
         self.send_chord((KEY_LEFTCTRL,))
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "GHBDTN",
-                        "terminal case correction changes the visible physical levels")
+        self.wait_vte_word_dispatch(terminal, 1, "GHBDTN",
+                                    "terminal case correction changes the visible physical levels")
         self.harness.send_key(KEY_PAUSE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "2"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "ПРИВЕТ",
-                        "layout correction after case change preserves the actual uppercase word")
+        self.wait_vte_word_dispatch(terminal, 2, "ПРИВЕТ",
+                                    "layout correction after case change preserves the uppercase word")
         self.assertFalse(received.exists(), "case and layout corrections do not submit terminal input")
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.keyboard_locks(), 0)
@@ -11550,15 +11555,13 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "terminal source for repeated correction")
         for number, expected in enumerate(("привет", "ghbdtn", "привет"), 1):
             self.harness.send_key(KEY_PAUSE)
-            self.pump_until(lambda: int(self.stats_fields()[1]["word_dispatches"]) == number
-                            and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == expected,
-                            f"terminal reversible correction {number}")
+            self.wait_vte_word_dispatch(terminal, number, expected,
+                                        f"terminal reversible correction {number}")
         self.send_chord((KEY_LEFTCTRL,))
         self.pump_until(lambda: "ПРИВЕТ" in terminal.get_text_format(Vte.Format.TEXT),
                         "terminal case correction uses visible history")
         self.send_chord((KEY_LEFTCTRL,), KEY_Z)
-        self.pump_until(lambda: int(self.stats_fields()[1]["word_dispatches"]) == 5,
-                        "terminal exact inverse undo")
+        self.wait_vte_word_dispatch(terminal, 5, "привет", "terminal exact inverse undo")
         self.assertEqual(self.output_count(KEY_Z), 0,
                          "Punto undo must not send Ctrl+Z to the PTY")
         self.harness.type_word("f")
@@ -11595,8 +11598,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(prefix, b"ghbdtn\x1bOP\n", "only the native F1 sequence accompanies source input")
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_PAUSE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1",
-                        "fresh terminal history correction without restart")
+        self.wait_vte_word_dispatch(terminal, 1, "привет",
+                                    "fresh terminal history correction without restart")
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.read_bytes() == prefix + "привет\n".encode(),
                         "fresh terminal correction exact PTY suffix")
@@ -11635,8 +11638,8 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "user submits unchanged word after rejected correction")
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_PAUSE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1",
-                        "fresh terminal operation recovers after layout refusal")
+        self.wait_vte_word_dispatch(terminal, 1, "привет",
+                                    "fresh terminal operation recovers after layout refusal")
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.read_bytes() == "ghbdtn\nпривет\n".encode(),
                         "fresh canonical input after layout recovery")
@@ -11647,13 +11650,9 @@ class EventLoopGtkE2E(unittest.TestCase):
         assert_restored = self.prepare_portable_clipboard()
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_SPACE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
-                        "terminal automatic Space correction")
+        self.wait_vte_word_dispatch(terminal, 1, "привет", "terminal automatic Space correction")
         self.send_chord((KEY_LEFTCTRL,), KEY_Z)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "2"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "ghbdtn",
-                        "terminal automatic correction inverse")
+        self.wait_vte_word_dispatch(terminal, 2, "ghbdtn", "terminal automatic correction inverse")
         self.assertFalse(received.exists())
         self.assertEqual(self.output_count(KEY_Z), 0)
         self.harness.send_key(KEY_ENTER)
@@ -11669,13 +11668,10 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "руддщ",
                         "physical RU source before terminal automatic correction")
         self.harness.send_key(KEY_SPACE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "hello",
-                        "terminal reverse automatic Space correction")
+        self.wait_vte_word_dispatch(terminal, 1, "hello", "terminal reverse automatic Space correction")
         self.send_chord((KEY_LEFTCTRL,), KEY_Z)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "2"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "руддщ",
-                        "terminal reverse inverse preserves every original UTF-8 character")
+        self.wait_vte_word_dispatch(terminal, 2, "руддщ",
+                                    "terminal reverse inverse preserves every original UTF-8 character")
         self.assertEqual(self.desktop_source_role(), 1)
         self.assertEqual(self.keyboard_group(), 1)
         self.assertFalse(received.exists(), "inverse must not submit terminal input")
@@ -11721,9 +11717,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertNotIn("BackSpace", keys, "no deletion before complete paste admission")
         self.assertFalse(received.exists())
         markers["release-after-paste-receipt"].touch(mode=0o600)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
-                        "admitted UTF-8 paste replaces the counted terminal word")
+        self.wait_vte_word_dispatch(terminal, 1, "привет",
+                                    "admitted UTF-8 paste replaces the counted terminal word")
         self.assertEqual(pastes, [True], "VTE's native CLIPBOARD binding handles the transfer")
         self.assertIn("Insert", keys, "terminal paste uses a layout-independent key")
         self.harness.send_key(KEY_ENTER)
@@ -11823,17 +11818,12 @@ class EventLoopGtkE2E(unittest.TestCase):
         terminal, received = self.prepare_vte_line_editor()
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_SPACE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "1"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
-                        "automatic terminal correction before inverse")
+        self.wait_vte_word_dispatch(terminal, 1, "привет", "automatic terminal correction before inverse")
         self.send_chord((KEY_LEFTCTRL,), KEY_Z)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "2"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "ghbdtn",
-                        "terminal inverse updates visible history")
+        self.wait_vte_word_dispatch(terminal, 2, "ghbdtn", "terminal inverse updates visible history")
         self.harness.send_key(KEY_PAUSE)
-        self.pump_until(lambda: self.stats_fields()[1]["word_dispatches"] == "3"
-                        and terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1] == "привет",
-                        "next manual correction uses the inverse's current word")
+        self.wait_vte_word_dispatch(terminal, 3, "привет",
+                                    "next manual correction uses the inverse's current word")
         self.assertFalse(received.exists())
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.exists() and received.read_bytes() == "привет \n".encode(),

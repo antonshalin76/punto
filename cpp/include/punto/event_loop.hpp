@@ -152,6 +152,9 @@ private:
   void finish_uncorrected_tab();
   void dispatch_read_frame();
   void flush_unfinished_read_frame();
+  bool macro_input_idle();
+  enum class MacroReadStatus { Ready, Ignored, Closed };
+  MacroReadStatus read_and_buffer_input_event();
   bool wait_and_buffer(std::chrono::steady_clock::time_point deadline);
   void drain_pending_events();
   void clear_word_history();
@@ -322,6 +325,7 @@ private:
   std::uint64_t user_input_sequence_ = 0;
   // Scheduling fence only. It never authorizes a selection or text mutation.
   std::uint64_t text_input_sequence_ = 0;
+  std::chrono::steady_clock::time_point last_text_input_at_{};
   std::uint64_t undo_input_sequence_ = 0;
   std::string undo_exclusion_key_;
   std::string pending_learning_word_;

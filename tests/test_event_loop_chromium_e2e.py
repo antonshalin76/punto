@@ -113,6 +113,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                           "hELLo wORld\nmIXed cASe" if "case" in self._testMethodName else
                           "———" if "em_dash_noop" in self._testMethodName else
                           "ghbdtn—ghbdtn " if "em_dash_trimmed_space" in self._testMethodName else
+                          "ghbdtn  " if "double_space" in self._testMethodName else
                           "ghbdtn—ghbdtn" if "em_dash" in self._testMethodName else
                           "ghbdtn-ghbdtn" if "hyphen" in self._testMethodName else
                           "d rfrb[ ghkj;tybz[\nctqxfc yt hf,jnftn dsltktybt b [jnrtb ")
@@ -120,7 +121,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     source = source.replace("\n", " ")
                 prefix = ("before AFTER" if self._testMethodName.endswith("_replay_moves")
                           else "before ")
-                suffix = ("" if "em_dash_trimmed_space" in self._testMethodName
+                suffix = ("" if ("em_dash_trimmed_space" in self._testMethodName or
+                                 "double_space" in self._testMethodName)
                           else " after")
                 self.contenteditable_source = (prefix, source, suffix)
                 contents = ('<div><b>' + prefix + '</b><span>' +
@@ -207,6 +209,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_trimmed_space_long_word",
                 "test_contenteditable_paragraph_trimmed_space_mixed_raw_keys",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space",
+                "test_contenteditable_paragraph_current_word_double_space",
             }:
                 cleanup_script += (
                     'a.addEventListener("paste",e=>{e.preventDefault();'
@@ -891,6 +894,25 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] == [expected + "а", end + 1, end + 1],
                         "next physical key uses RU layout after em-dash space repair")
 
+    def test_contenteditable_paragraph_current_word_double_space(self):
+        original = "".join(self.contenteditable_source)
+        end = len(original)
+        self.set_desktop_layout(0)
+        clipboard = self.plain_clipboard_snapshot()
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+                        "caret after word and both trailing spaces")
+        attempts = self.word_edit_attempts()
+        diag = len(self.full_diagnostic())
+        self.send_chord(())
+        self.pump_until(lambda: self.word_edit_attempts() > attempts,
+                        "manual paragraph edit with two trailing spaces resolved")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "fresh DOM after refusal")
+        self.assertEqual(self.browser_state()[:3], [original, end, end])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertNotIn("clipboard_publish generation=", self.full_diagnostic()[diag:])
+        self.assert_paragraph_clipboard_restored(clipboard)
+
     def test_contenteditable_paragraph_current_word_em_dash_noop(self):
         prefix, source, suffix = self.contenteditable_source
         original = prefix + source + suffix
@@ -952,12 +974,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.check_paragraph_automatic_layout(undo=True, trimmed=True)
 
     def test_contenteditable_paragraph_trimmed_space_manual(self):
-        self.check_paragraph_trimmed_space_manual()
+        self.check_paragraph_trimmed_space_manual(repeat_undo=True)
 
     def test_contenteditable_paragraph_trimmed_space_manual_combobox(self):
         self.check_paragraph_trimmed_space_manual()
 
-    def check_paragraph_trimmed_space_manual(self):
+    def check_paragraph_trimmed_space_manual(self, *, repeat_undo=False):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
         helper_pid = self.session_bridge_process.pid
@@ -984,6 +1006,13 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
         )
         self.assertEqual(self.keyboard_group(), 1)
+
+        if repeat_undo:
+            self.assert_paragraph_case_xinput_refusal(
+                "version", "before привет ", gtk.KEY_Z, check_next_key=False,
+            )
+            self.assertEqual(self.dispatches(), 1)
+            self.assertEqual(self.output_count(gtk.KEY_Z), 0)
 
         diag = len(self.full_diagnostic())
         self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
@@ -1035,7 +1064,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
-    def assert_paragraph_case_xinput_refusal(self, stage, expected_text, trigger_key):
+    def assert_paragraph_case_xinput_refusal(
+        self, stage, expected_text, trigger_key, *, check_next_key=True,
+    ):
         arm = pathlib.Path("/run", f"punto-e2e-fail-initial-xinput-{stage}")
         consumed = pathlib.Path("/run", f"punto-e2e-initial-xinput-{stage}-fault-consumed")
         unsafe = pathlib.Path("/run/punto-e2e-unsafe-xcb-get-setup-after-xinput-failure")
@@ -1060,6 +1091,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         # for both Ctrl+Pause and Ctrl+Z after a repaired trailing space.
         end = len(expected_text)
         self.assertEqual(self.browser_state()[:3], [expected_text, end, end])
+        if not check_next_key:
+            return
         self.harness.type_word("x")
         self.pump_until(lambda: self.browser_state()[:3] == [expected_text + "x", end + 1, end + 1],
                         f"next key appends after {stage} refusal instead of overwriting")
@@ -1633,14 +1666,25 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.type_word("hello")
         self.pump_until(lambda: self.browser_state()[:3] == ["before руддщ", 12, 12],
                         "mode 3 typed word")
+        markers = {name: pathlib.Path("/run", f"punto-e2e-{name}") for name in (
+            "arm-after-paste-delivered",
+            "after-paste-delivered",
+            "release-after-paste-delivered",
+        )}
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(markers["release-after-paste-delivered"].touch, exist_ok=True)
+        markers["arm-after-paste-delivered"].touch(mode=0o600)
+
         diag = len(self.full_diagnostic())
         self.harness.send_key(gtk.KEY_SPACE)
-        self.pump_until(
-            lambda: "[punto-e2e] paste_source_validation stage=paste_submission"
-            in self.full_diagnostic()[diag:],
-            "mode 3 paste chord submitted",
-        )
+        self.pump_until(markers["after-paste-delivered"].exists,
+                        "mode 3 post-paste barrier reached")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before hello", 12, 12],
+                        "mode 3 trimmed paste delivered")
         self.harness.type_word("x")
+        markers["release-after-paste-delivered"].touch(mode=0o600)
         self.wait_word_dispatches(4, "mode 3 paste dispatched")
         self.pump_until(lambda: self.browser_state()[:3] == ["before hellox", 13, 13],
                         "intervening physical key delivered without synthetic space")
@@ -1650,6 +1694,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         ]
         self.assertEqual(len(mode3_repairs), 1)
         self.assertIn(" sent=0 ", mode3_repairs[0])
+        self.assertIn(" reason=preflight", mode3_repairs[0])
         self.assertNotIn(" sent=1 ", mode3_repairs[0])
         self.assertEqual(self.keyboard_group(), 0)
         self.assert_paragraph_clipboard_restored(clipboard)

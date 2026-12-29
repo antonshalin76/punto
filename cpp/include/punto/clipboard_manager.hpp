@@ -218,16 +218,19 @@ public:
   /** Arms a paste receipt bound to the exact PRIMARY context being edited. */
   [[nodiscard]] std::optional<PasteReceiptToken>
   arm_paste_receipt(Selection sel, const SelectionRead &source_context);
-  /** Arms a paste receipt for one verified client and published generation
-   * within caller budget, optionally bound to the exact PRIMARY context. */
+  /** Reserves a receipt for one client and generation until paste dispatch,
+   * optionally bound to the exact PRIMARY context. */
   [[nodiscard]] std::optional<PasteReceiptToken>
   arm_paste_receipt(Selection sel, std::uint32_t expected_client,
                     std::uint64_t expected_generation,
                     std::chrono::steady_clock::time_point deadline,
                     const SelectionRead *source_context = nullptr);
-  void activate_paste_receipt(
+  /** Activate a reserved receipt immediately after the final ownership fence. */
+  bool activate_paste_receipt(
       const PasteReceiptToken &token,
-      std::chrono::steady_clock::time_point deadline) noexcept;
+      std::chrono::steady_clock::time_point receipt_deadline,
+      std::chrono::steady_clock::time_point operation_deadline =
+          std::chrono::steady_clock::time_point::max());
   [[nodiscard]] PasteReceiptStatus
   paste_receipt_status(const PasteReceiptToken &token) const noexcept;
   [[nodiscard]] bool
@@ -309,6 +312,7 @@ private:
     std::uint64_t receipt_context_connection_generation = 0;
     std::uint64_t confirmed_receipt_id = 0;
     std::uint64_t receipt_request_sequence = 0;
+    bool receipt_pending_dispatch = false;
     std::chrono::steady_clock::time_point receipt_deadline =
         std::chrono::steady_clock::time_point::max();
     xcb_window_t observed_owner = XCB_WINDOW_NONE;
@@ -336,6 +340,7 @@ private:
     std::size_t offset = 0;
     std::uint64_t generation = 0;
     std::uint64_t receipt_id = 0;
+    bool credits_receipt = false;
     std::chrono::steady_clock::time_point deadline;
     std::uint64_t id = 0;
   };
@@ -346,6 +351,7 @@ private:
     std::uint64_t generation;
     std::uint64_t receipt_id;
     std::uint64_t transfer_id;
+    bool credits_receipt;
     std::chrono::steady_clock::time_point deadline;
   };
   struct PublicationProof {
@@ -397,7 +403,12 @@ private:
   [[nodiscard]] bool
   observed_identity_matches(Selection sel,
                             const SelectionRead &expected) const noexcept;
-  enum class RequestScan { Yield, FinishQueuedHistory, AfterGuardRelease };
+  enum class RequestScan {
+    Yield,
+    FinishQueuedHistory,
+    AfterGuardRelease,
+    BeforePasteDispatch,
+  };
   enum class ReplyIntent { Fence, Observation };
   [[nodiscard]] bool process_event(
       const xcb_generic_event_t &event,
@@ -440,7 +451,8 @@ private:
 
   [[nodiscard]] bool handle_selection_request(
       const xcb_selection_request_event_t &request, std::uint32_t sequence,
-      std::chrono::steady_clock::time_point deadline, bool current = true);
+      std::chrono::steady_clock::time_point deadline, bool current = true,
+      bool credits_receipt = true);
   struct PeerRequest {
     xcb_void_cookie_t cookie;
     std::uint8_t opcode;

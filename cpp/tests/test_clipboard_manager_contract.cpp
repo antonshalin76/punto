@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -5051,7 +5052,8 @@ read_wire_payload(xcb_connection_t *reader, xcb_window_t window,
                   punto::ClipboardManager &manager, xcb_atom_t clipboard,
                   xcb_atom_t target, xcb_atom_t property,
                   const punto::PasteReceiptToken *receipt = nullptr,
-                  bool withhold_terminator = false) {
+                  bool withhold_terminator = false,
+                  const std::function<void()> &after_incr_header = {}) {
   using namespace std::chrono_literals;
   const auto notify =
       request_selection(reader, window, manager, clipboard, target, property);
@@ -5096,6 +5098,8 @@ read_wire_payload(xcb_connection_t *reader, xcb_window_t window,
                      punto::PasteReceiptStatus::Pending &&
                  manager.paste_receipt_request_seq(*receipt) == 0,
              "header never confirms a completed receipt");
+    if (after_incr_header)
+      after_incr_header();
     acknowledge();
   }
   expect(!withhold_terminator ||
@@ -5150,12 +5154,18 @@ read_wire_payload(xcb_connection_t *reader, xcb_window_t window,
       return data; // Leave the last data property intact: no ACK, therefore no
                    // zero terminator.
     if (!incremental || length == 0) {
-      if (receipt)
+      if (receipt && after_incr_header) {
+        expect(manager.paste_receipt_status(*receipt) ==
+                       punto::PasteReceiptStatus::Pending &&
+                   manager.paste_receipt_request_seq(*receipt) == 0,
+               "a pre-dispatch INCR terminator leaves the receipt pending");
+      } else if (receipt) {
         expect(manager.paste_receipt_status(*receipt) ==
                        punto::PasteReceiptStatus::Delivered &&
                    manager.paste_receipt_request_seq(*receipt) == 1,
                "Delivered only after complete transfer and actual zero "
                "terminator");
+      }
       acknowledge();
       return data;
     }
@@ -5520,6 +5530,9 @@ void test_deferred_incr_lifetime(std::string_view scenario) {
 
 void test_raw_payload_roundtrip_and_incr_receipt() {
   using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  using Access = punto::ClipboardManagerTestAccess;
+  constexpr auto sel = punto::Selection::Clipboard;
   NestedXServer server = start_nested_xvfb();
   auto source = raw_manager(server.display.c_str());
   auto manager = raw_manager(server.display.c_str(), 2);
@@ -5614,10 +5627,25 @@ void test_raw_payload_roundtrip_and_incr_receipt() {
   expect(publication.submitted && publication.completed,
          "raw temporary publication");
   set_active_window(peer.value, peer.screen, window);
-  const auto receipt = manager->arm_paste_receipt(punto::Selection::Clipboard);
-  expect(receipt.has_value(), "arm actual requestor receipt");
-  manager->activate_paste_receipt(*receipt,
-                                  std::chrono::steady_clock::now() + 2s);
+  const auto receipt = manager->arm_paste_receipt(
+      sel, Access::resource_client_id(*manager, window), publication.generation,
+      Clock::now() + 1s);
+  expect(receipt.has_value(), "reserve actual requestor receipt");
+  const auto early = read_wire_payload(
+      peer.value, window, *manager, clipboard, utf8, property, &*receipt,
+      false, [&] {
+        const auto deadline = Clock::now() + 1s;
+        expect(manager->owns_generation(sel, publication.generation, deadline) &&
+                   manager->activate_paste_receipt(*receipt, Clock::now() + 2s,
+                                                   deadline),
+               "dispatch after the pre-paste INCR header and before its ACK");
+      });
+  expect(early.bytes == std::vector<std::uint8_t>(replacement.begin(),
+                                                  replacement.end()) &&
+             manager->paste_receipt_status(*receipt) ==
+                 punto::PasteReceiptStatus::Pending &&
+             manager->paste_receipt_request_seq(*receipt) == 0,
+         "pre-paste INCR completes after dispatch without receipt credit");
   const auto delivered = read_wire_payload(
       peer.value, window, *manager, clipboard, utf8, property, &*receipt);
   expect(delivered.bytes == std::vector<std::uint8_t>(replacement.begin(),
@@ -8909,14 +8937,37 @@ void test_guarded_paste_receipt_arm_contract() {
              "18/26ms delayed caller-deadline arm succeeds on same generation "
              "with zero Set retries");
       Access::request_timeout(*manager, 500ms);
-      manager->activate_paste_receipt(*receipt, Clock::now() + 1s);
+      const auto probe = request_selection(editor.value, editor_win, *manager,
+                                            clipboard, utf8, prop);
+      expect(probe.property == prop && !manager->paste_receipt_seen(*receipt) &&
+                 manager->paste_receipt_request_seq(*receipt) == 0,
+             "same-client probe before Paste cannot confirm delivery");
+      const auto before_dispatch = manager->selection_request_seq(sel);
+      auto error = xcb_ptr(xcb_request_check(
+          editor.value, xcb_convert_selection_checked(
+                            editor.value, editor_win, clipboard, utf8, prop,
+                            XCB_CURRENT_TIME)));
+      const auto dispatch_deadline = Clock::now() + 500ms;
+      expect(!error && manager->owns_generation(sel, pub.generation,
+                                                 dispatch_deadline) &&
+                 manager->activate_paste_receipt(*receipt, Clock::now() + 1s,
+                                                 dispatch_deadline) &&
+                 manager->selection_request_seq(sel) == before_dispatch,
+             "activate after the owner reply orders an unserved same-client "
+             "read");
+      const auto early = await_selection_notify(editor.value, *manager);
+      expect(early.property == prop &&
+                 !manager->paste_receipt_seen(*receipt) &&
+                 manager->paste_receipt_request_seq(*receipt) == 0,
+             "queued pre-paste read can finish after dispatch without credit");
       const auto delivered = request_selection(editor.value, editor_win,
                                                *manager, clipboard, utf8, prop);
       expect(delivered.property == prop &&
                  read_property(editor.value, editor_win, prop, utf8) ==
                      "arm-replacement" &&
                  manager->paste_receipt_status(*receipt) ==
-                     punto::PasteReceiptStatus::Delivered,
+                     punto::PasteReceiptStatus::Delivered &&
+                 manager->paste_receipt_request_seq(*receipt) == 1,
              "armed receipt delivers exact bytes and confirms receipt");
       guard::reset();
       xcb_disconnect(editor.value);
@@ -9015,7 +9066,10 @@ void test_guarded_paste_receipt_arm_contract() {
            "restored");
     manager->cancel_paste_receipt(*restored_arm);
 
-    // 2d. Changed PRIMARY rejected for context-bound arm.
+    // 2d. Changed PRIMARY rejects context-bound dispatch and new arm.
+    const auto pinned_arm = manager->arm_paste_receipt(
+        sel, editor_client, pub.generation, Clock::now() + 500ms, &*primary);
+    expect(pinned_arm.has_value(), "reserve with original PRIMARY context");
     guard::count_all_writes = false;
     expect(!xcb_ptr(xcb_request_check(
                other.value, xcb_set_selection_owner_checked(
@@ -9024,6 +9078,13 @@ void test_guarded_paste_receipt_arm_contract() {
            "foreign client changes PRIMARY");
     guard::count_all_writes = true;
     guard::writes = 0;
+    const auto dispatch_deadline = Clock::now() + 500ms;
+    expect(manager->owns_generation(sel, pub.generation, dispatch_deadline) &&
+               !manager->activate_paste_receipt(*pinned_arm, Clock::now() + 1s,
+                                                dispatch_deadline) &&
+               !manager->paste_receipt_seen(*pinned_arm),
+           "dispatch fence rejects changed PRIMARY despite live CLIPBOARD");
+    manager->cancel_paste_receipt(*pinned_arm);
     expect(!manager->arm_paste_receipt(sel, editor_client, pub.generation,
                                        Clock::now() + 200ms, &*primary) &&
                guard::writes == 0,

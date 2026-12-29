@@ -854,6 +854,37 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         )
         self.assertEqual(self.keyboard_group(), 1)
         self.assert_paragraph_clipboard_restored(clipboard)
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "em-dash trimmed-space inverse dispatch")
+        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+                        "em-dash Ctrl+Z restores original text, trailing space and caret")
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "em-dash trimmed-space inverse fresh DOM")
+        self.assertEqual(self.browser_state()[:3], [original, end, end])
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        diag = len(self.full_diagnostic())
+        self.send_chord(())
+        self.wait_word_dispatches(3, "second em-dash trimmed-space Pause dispatch")
+        self.pump_until(lambda: self.browser_state()[:3] == [expected, end, end],
+                        "second em-dash Pause preserves trimmed trailing space")
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "second em-dash trimmed-space Pause fresh DOM")
+        self.assertEqual(self.browser_state()[:3], [expected, end, end])
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assert_paragraph_clipboard_restored(clipboard)
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] == [expected + "а", end + 1, end + 1],
                         "next physical key uses RU layout after em-dash space repair")

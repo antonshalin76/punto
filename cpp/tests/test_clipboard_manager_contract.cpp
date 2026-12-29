@@ -7427,7 +7427,9 @@ void test_prewrite_timeout_retry_contract() {
       resume.join();
       if (stall.count() == 0) {
         expect(first.submitted && first.completed &&
-                   !first.retryable_prewrite_timeout && first.generation != 0 &&
+                   !first.retryable_prewrite_timeout &&
+                   !first.confirmed_past_guard_deadline &&
+                   first.generation != 0 &&
                    guard::grabs == 1 && guard::releases == 1 &&
                    guard::writes == 1 && !guard::held &&
                    guard::held_barriers == 0 && manager->is_open() &&
@@ -7787,11 +7789,78 @@ void test_prewrite_timeout_retry_contract() {
     resume.join();
     expect(guard::consumed && !guard::held && guard::writes == 1 &&
                pub.submitted && pub.completed &&
+               pub.confirmed_past_guard_deadline &&
                !pub.retryable_prewrite_timeout && manager->is_open(),
            "late confirmation preserves the single committed publication");
     guard::reset();
     expect(manager->restore_payload_if_generation(sel, pub.generation, *snapshot),
            "restore original after delayed acknowledgement");
+  }
+
+  // Conclusive non-NONE ownership loss during post-release confirmation breaks
+  // immediately instead of waiting out the remaining caller deadline; and a
+  // superseding write disposes its replaced witness only after grab release.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    Connection peer = connect_to(server.display.c_str());
+    const auto peer_win = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    expect(manager->set_text(sel, "loss-base") == punto::ClipboardResult::Ok,
+           "baseline for post-release ownership loss");
+    const auto snapshot = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(snapshot.has_value(), "snapshot for post-release ownership loss");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::ReleaseCopy;
+    guard::peer = peer.value;
+    guard::peer_window = peer_win;
+    guard::selection = clipboard;
+    guard::timestamp = XCB_CURRENT_TIME;
+    StderrCapture diagnostics;
+    const auto started = Clock::now();
+    const auto pub = manager->set_payload_if_owner(
+        sel, snapshot->origin, manager->text_payload("loss-temp"),
+        started + 500ms, true);
+    const auto elapsed = Clock::now() - started;
+    const auto record = diagnostics.finish();
+    const auto owner = xcb_ptr(xcb_get_selection_owner_reply(
+        peer.value, xcb_get_selection_owner(peer.value, clipboard), nullptr));
+    expect(guard::consumed && !guard::held && guard::writes == 1 &&
+               pub.submitted && !pub.completed &&
+               !pub.confirmed_past_guard_deadline &&
+               !pub.retryable_prewrite_timeout && !manager->is_open() &&
+               elapsed < 200ms &&
+               record.find("[punto] Clipboard fence failed stage=publish_confirm "
+                           "phase=set_payload result=owner_mismatch\n") !=
+                   std::string::npos &&
+               owner && owner->owner == peer_win,
+           "conclusive post-release ownership loss breaks confirmation "
+           "immediately and preserves peer clipboard");
+    guard::reset();
+    xcb_disconnect(peer.value);
+  }
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    expect(manager->set_text(sel, "superseded-base") ==
+               punto::ClipboardResult::Ok,
+           "baseline for superseded witness disposal");
+    const auto snapshot = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(snapshot.has_value(), "snapshot for superseded witness disposal");
+    const auto pub = manager->set_payload_if_owner(
+        sel, snapshot->origin, manager->text_payload("superseded-temp"),
+        Clock::now() + 200ms, true);
+    expect(pub.submitted && pub.completed && Access::witness(*manager) != nullptr,
+           "live witness present before superseding write");
+    const auto current = manager->get_selection_identity(sel);
+    expect(current.has_value(), "identity before superseding write");
+    guard::reset(Access::connection(*manager));
+    expect(manager->set_text_if_owner(sel, *current, "superseded-next") &&
+               !guard::held && Access::witness(*manager) == nullptr &&
+               manager->is_open() &&
+               manager->get_text(sel) ==
+                   std::optional<std::string>{"superseded-next"},
+           "superseding write disposes old witness outside server grab");
+    guard::reset();
   }
 
   // 4c. GrabUnconfirmed and post-Set (SetStop stalled past caller deadline)
@@ -8076,6 +8145,7 @@ void test_prewrite_timeout_retry_contract() {
       expect(guard::consumed && !guard::held && !guard::waited_before_release &&
                  pub.submitted == !is_grab &&
                  pub.completed == should_complete &&
+                 pub.confirmed_past_guard_deadline == should_complete &&
                  !pub.retryable_prewrite_timeout &&
                  guard::writes == (is_grab ? 0U : 1U) &&
                  manager->is_open() == !past_caller_deadline &&
@@ -8392,9 +8462,16 @@ void test_prewrite_timeout_retry_contract() {
       xcb_disconnect(peer.value);
     }
   }
-  // 9d. Session mismatch -> Terminal.
-  {
+  // 9d. Session mismatch (both revoked and reinitialized fresh generation with
+  // valid write lease) -> Terminal with zero writes from old proof.
+  for (const bool reinitialize : {false, true}) {
     SessionFixture session_fixture{server.display};
+    std::uint64_t old_session_gen = 0;
+    {
+      const auto lease = session_fixture.session->acquire_write_lease();
+      expect(lease && lease->valid(), "initial valid session lease for 9d");
+      old_session_gen = lease->generation();
+    }
     punto::ClipboardManager manager{*session_fixture.session, 10ms};
     expect(manager.open(Clock::now() + 200ms), "open session manager");
     expect(manager.set_text(sel, "session-orig") == punto::ClipboardResult::Ok,
@@ -8412,13 +8489,91 @@ void test_prewrite_timeout_retry_contract() {
     expect(pub.submitted && !pub.completed && !manager.is_open() &&
                Access::witness(manager) != nullptr,
            "uncertain session publication before refresh");
-    // Bump session generation with a changed session id.
+    // Bump session generation; optionally reinitialize with a fresh valid lease.
     session_fixture.session->reset();
+    if (reinitialize) {
+      expect(session_fixture.session->initialize(),
+             "reinitialize session with fresh generation");
+      const auto fresh_lease = session_fixture.session->acquire_write_lease();
+      expect(fresh_lease && fresh_lease->valid() &&
+                 fresh_lease->generation() != old_session_gen,
+             "fresh session generation has valid write lease");
+    }
+    guard::reset(Access::connection(*Access::witness(manager)));
+    guard::count_all_writes = true;
     expect(manager.restore_payload_after_uncertain(
                sel, pub, *saved, Clock::now() + 200ms) ==
                punto::PayloadRestoreStatus::Terminal &&
-               Access::witness(manager) == nullptr,
-           "invalid/mismatched session returns Terminal immediately");
+               Access::witness(manager) == nullptr && guard::writes == 0,
+           "invalid/mismatched session returns Terminal immediately with zero "
+           "writes");
+    guard::reset();
+  }
+  // 9e. Session-backed live restore after a successful publication with closed
+  // spare witness: restores baseline once while still owned, and writes nothing
+  // if a foreign owner took over.
+  for (const bool foreign_takeover : {false, true}) {
+    SessionFixture session_fixture{server.display};
+    auto manager = std::make_unique<punto::ClipboardManager>(
+        *session_fixture.session, 10ms);
+    expect(manager->open(Clock::now() + 200ms),
+           "open session manager for live closed-spare restore");
+    Connection peer = connect_to(server.display.c_str());
+    const auto peer_win = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    expect(manager->set_text(sel, "live-session-base") ==
+               punto::ClipboardResult::Ok,
+           "own baseline for live closed-spare restore");
+    const auto saved = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload, "capture baseline for closed-spare test");
+    const auto pub = manager->set_payload_if_owner(
+        sel, saved->origin, manager->text_payload("live-session-temp"),
+        Clock::now() + 200ms, true);
+    expect(pub.submitted && pub.completed && manager->is_open() &&
+               Access::witness(*manager) != nullptr &&
+               Access::witness(*manager)->is_open(),
+           "successful session publication before closing spare witness");
+    Access::witness(*manager)->close();
+    expect(!Access::witness(*manager)->is_open(),
+           "spare witness closed while publisher still owns clipboard");
+    if (foreign_takeover) {
+      expect(!xcb_ptr(xcb_request_check(
+                 peer.value, xcb_set_selection_owner_checked(
+                                 peer.value, peer_win, clipboard,
+                                 XCB_CURRENT_TIME))),
+             "foreign peer takes clipboard after spare witness closes");
+      guard::reset(Access::connection(*manager));
+      guard::count_all_writes = true;
+      expect(manager->restore_payload_if_generation(
+                 sel, pub.generation, *saved, Clock::now() + 200ms) ==
+                 punto::PayloadRestoreStatus::Terminal &&
+                 guard::writes == 0,
+             "foreign owner rejects live restore with zero writes");
+      const auto owner = xcb_ptr(xcb_get_selection_owner_reply(
+          peer.value, xcb_get_selection_owner(peer.value, clipboard), nullptr));
+      expect(owner && owner->owner == peer_win,
+             "foreign owner preserved when closed-spare restore rejected");
+      guard::reset();
+    } else {
+      guard::reset(Access::connection(*manager));
+      guard::count_all_writes = true;
+      expect(manager->restore_payload_if_generation(
+                 sel, pub.generation, *saved, Clock::now() + 200ms) ==
+                 punto::PayloadRestoreStatus::Restored &&
+                 guard::writes == 1 && manager->is_open() &&
+                 Access::witness(*manager) == nullptr &&
+                 manager->get_text(sel) ==
+                     std::optional<std::string>{"live-session-base"},
+             "closed spare witness recovers on still-owned clipboard and "
+             "restores baseline once");
+      expect(manager->restore_payload_if_generation(
+                 sel, pub.generation, *saved, Clock::now() + 200ms) ==
+                 punto::PayloadRestoreStatus::Terminal &&
+                 guard::writes == 1,
+             "old generation cannot restore a second time");
+      guard::reset();
+    }
+    xcb_disconnect(peer.value);
   }
 }
 

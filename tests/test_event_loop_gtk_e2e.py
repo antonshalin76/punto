@@ -7622,16 +7622,36 @@ class EventLoopGtkE2E(unittest.TestCase):
         )
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
 
-    def delay_selection_paste(self):
+    def delay_selection_paste(self, arm_hold: float = 0.0) -> float:
         self.prepare_selected_case_paste()
-        intercepted = []
+        markers = None
+        if arm_hold > 0.0:
+            marker_names = (
+                "punto-e2e-arm-after-paste-receipt",
+                "punto-e2e-after-paste-receipt",
+                "punto-e2e-release-after-paste-receipt",
+            )
+            markers = {name: pathlib.Path("/run", name) for name in marker_names}
+            for marker in markers.values():
+                marker.unlink(missing_ok=True)
+                self.addCleanup(marker.unlink, missing_ok=True)
+            self.addCleanup(markers["punto-e2e-release-after-paste-receipt"].touch,
+                            exist_ok=True)
+        intercepted: list[float] = []
 
         def delay_paste(editor):
-            intercepted.append(True)
+            intercepted.append(time.monotonic())
             editor.stop_emission_by_name("paste-clipboard")
 
         handler = self.entry.connect("paste-clipboard", delay_paste)
+        if markers is not None:
+            markers["punto-e2e-arm-after-paste-receipt"].touch(mode=0o600)
         self.send_chord((KEY_LEFTALT,))
+        if markers is not None:
+            self.pump_until(markers["punto-e2e-after-paste-receipt"].exists,
+                            "paste receipt armed before delayed activation")
+            self.pump_for(arm_hold)
+            markers["punto-e2e-release-after-paste-receipt"].touch(mode=0o600)
         self.pump_until(lambda: len(intercepted) == 1, "application receives paste chord")
         self.pump_until(lambda: "Word edit dispatch status=3" in self.harness.diagnostic(),
                         "bounded paste transfer wait expires")
@@ -7640,6 +7660,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
         self.assertEqual(ipc_request(b"GET_STATUS\n", timeout=0.2), b"OK ENABLED\n")
         self.entry.disconnect(handler)
+        return intercepted[0]
 
     def test_late_paste_receipt_restores_clipboard_without_false_undo(self) -> None:
         self.delay_selection_paste()
@@ -7790,6 +7811,28 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.assertEqual(observed, PASTE_CASE_REPLACEMENT)
             self.pump_for(0.08)
         self.assertEqual(observed, "startup clipboard baseline")
+
+    def test_late_same_client_probes_restore_clipboard_before_retirement(self) -> None:
+        intercepted_at = self.delay_selection_paste(arm_hold=0.13)
+        remaining = intercepted_at + 1.90 - time.monotonic()
+        if remaining > 0.0:
+            self.pump_for(remaining)
+        reads = 0
+        observed = None
+        deadline = time.monotonic() + 1.4
+        while time.monotonic() < deadline:
+            observed = self.selection_text(Gdk.SELECTION_CLIPBOARD)
+            if observed == "startup clipboard baseline":
+                break
+            self.assertEqual(observed, PASTE_CASE_REPLACEMENT)
+            reads += 1
+            self.pump_for(0.08)
+        self.assertGreaterEqual(
+            reads, 1, "late same-client probe must be admitted before expiry"
+        )
+        self.assertEqual(observed, "startup clipboard baseline")
+        self.assertEqual(self.entry.get_text(), PASTE_CASE_ORIGINAL)
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
 
     def test_same_client_probes_extend_quiet_grace(self) -> None:
         self.delay_selection_paste()

@@ -73,6 +73,7 @@ struct PayloadPublication {
   std::uint64_t generation = 0;
   std::uint64_t witness_id = 0;
   bool retryable_prewrite_timeout = false;
+  bool confirmed_past_guard_deadline = false;
 };
 
 enum class PayloadRestoreStatus {
@@ -181,8 +182,7 @@ public:
                        const SelectionRead *pinned_primary = nullptr,
                        const std::function<bool()> *admit_before_write =
                            nullptr,
-                       std::optional<bool> allow_post_release_caller_deadline =
-                           std::nullopt);
+                       bool allow_post_release_caller_deadline = false);
   [[nodiscard]] bool
   restore_payload_if_generation(Selection sel, std::uint64_t generation,
                                 const SelectionSnapshot &previous);
@@ -484,7 +484,12 @@ private:
   void finish_transfer(Selection sel, std::uint64_t generation,
                        std::uint64_t receipt_id,
                        xcb_window_t requestor) noexcept;
-  [[nodiscard]] bool
+  enum class WitnessPreparation {
+    Ready,
+    Retryable,
+    Terminal,
+  };
+  [[nodiscard]] WitnessPreparation
   prepare_publication_witness(Selection sel, const SelectionRead &expected,
                               std::chrono::steady_clock::time_point deadline,
                               bool reuse = false);

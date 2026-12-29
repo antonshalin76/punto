@@ -112,12 +112,12 @@ private:
   // Обработчики событий
   // =========================================================================
 
-  /// Обрабатывает входящее событие
-  void handle_event(const input_event &ev);
-
   struct CapturedEvent : input_event {
     std::uint32_t source_index = 0;
+    bool captured_during_protected_undo = false;
   };
+  /// Обрабатывает входящее событие
+  void handle_event(const CapturedEvent &ev);
   [[nodiscard]] CapturedEvent capture_event(const input_event &ev) noexcept;
   void handle_captured_event(const CapturedEvent &ev);
   void emit_captured_event(const CapturedEvent &ev);
@@ -367,6 +367,7 @@ private:
   bool protected_undo_active_ = false;
   bool protected_undo_ctrl_guard_ = false;
   bool protected_undo_ctrl_spent_ = false;
+  bool protected_undo_buffered_guard_ = false;
   bool macro_input_eof_ = false;
   std::chrono::steady_clock::time_point last_key_event_at_{};
   std::uint64_t word_dispatches_ = 0;

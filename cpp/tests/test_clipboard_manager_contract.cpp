@@ -116,6 +116,8 @@ enum class Stage {
   ReleaseCopy,
   ReleaseABA,
   ReleaseRecreateWindow,
+  ReleaseProbeTimeout,
+  ReleaseProbeProtocolError,
   GrabUnconfirmed,
   SetUnconfirmed,
   ConnectionErrorAfterSet,
@@ -148,6 +150,9 @@ bool waited_before_release = false;
 unsigned int delay_server_time_ms = 0;
 unsigned int held_barriers = 0;
 unsigned int unconfirmed = 0;
+unsigned int ungrab_sequence = 0;
+unsigned int probe_sequence = 0;
+bool arm_probe = false;
 unsigned int grabs_before_stop = 0;
 unsigned int grabs = 0;
 unsigned int releases = 0;
@@ -177,7 +182,9 @@ void reset(xcb_connection_t *candidate = nullptr) {
   stopped.store(false);
   waited_before_release = false;
   delay_server_time_ms = 0;
-  held_barriers = unconfirmed = grabs_before_stop = 0;
+  held_barriers = unconfirmed = ungrab_sequence = probe_sequence =
+      grabs_before_stop = 0;
+  arm_probe = false;
   grabs = releases = writes = writes_while_held = 0;
   responses = responses_while_held = 0;
 }
@@ -227,6 +234,30 @@ int __wrap_xcb_poll_for_reply(xcb_connection_t *connection,
         error && !*error) {
       consumed = true;
       return 0;
+    }
+    if (ungrab_sequence && sequence == ungrab_sequence && ready && reply &&
+        !*reply && error && !*error) {
+      ungrab_sequence = 0;
+      arm_probe = true;
+    }
+    if (probe_sequence && sequence == probe_sequence && ready) {
+      probe_sequence = 0;
+      if (reply && *reply) {
+        std::free(*reply);
+        *reply = nullptr;
+      }
+      if (error && !*error) {
+        auto *injected = static_cast<xcb_generic_error_t *>(
+            std::calloc(1, sizeof(xcb_generic_error_t)));
+        if (!injected)
+          std::abort();
+        injected->error_code = XCB_VALUE;
+        injected->major_code = XCB_GET_INPUT_FOCUS;
+        injected->sequence = static_cast<std::uint16_t>(sequence);
+        injected->full_sequence = sequence;
+        *error = injected;
+      }
+      consumed = true;
     }
   }
   if (connection == peer_response_fault::connection &&
@@ -309,6 +340,10 @@ __wrap_xcb_ungrab_server_checked(xcb_connection_t *connection) {
     publication_guard_fault::held = false;
     ++publication_guard_fault::releases;
     const auto stage = publication_guard_fault::stage;
+    if (stage == publication_guard_fault::Stage::ReleaseProbeTimeout ||
+        stage == publication_guard_fault::Stage::ReleaseProbeProtocolError) {
+      publication_guard_fault::ungrab_sequence = cookie.sequence;
+    }
     if (stage == publication_guard_fault::Stage::ReleaseCopy ||
         stage == publication_guard_fault::Stage::ReleaseABA ||
         stage == publication_guard_fault::Stage::ReleaseRecreateWindow) {
@@ -426,6 +461,21 @@ __wrap_xcb_get_input_focus(xcb_connection_t *connection) {
   if (connection == publication_guard_fault::connection &&
       publication_guard_fault::held)
     ++publication_guard_fault::held_barriers;
+  if (connection == publication_guard_fault::connection &&
+      publication_guard_fault::arm_probe) {
+    publication_guard_fault::arm_probe = false;
+    const auto stage = publication_guard_fault::stage;
+    publication_guard_fault::stage = publication_guard_fault::Stage::None;
+    if (stage == publication_guard_fault::Stage::ReleaseProbeTimeout) {
+      if (xcb_flush(connection) <= 0)
+        std::abort();
+      std::this_thread::sleep_for(std::chrono::milliseconds{20});
+      publication_guard_fault::consumed = true;
+    } else if (stage ==
+               publication_guard_fault::Stage::ReleaseProbeProtocolError) {
+      publication_guard_fault::probe_sequence = cookie.sequence;
+    }
+  }
   if (connection == peer_response_fault::connection &&
       peer_response_fault::delay_next_barrier) {
     if (peer_response_fault::barriers_before_delay != 0) {
@@ -3432,7 +3482,9 @@ void test_conditional_publication_releases_before_serving_request() {
       2, publication_guard_fault::Stage::None);
   using namespace std::chrono_literals;
   constexpr std::string_view sentinel{"replacement-window-sentinel"};
-  for (const bool recreate_requestor : {false, true}) {
+  enum class Case { Live, RecreateWindow, ProbeTimeout, ProbeProtocolError };
+  for (const auto mode : {Case::Live, Case::RecreateWindow, Case::ProbeTimeout,
+                          Case::ProbeProtocolError}) {
     Connection connection = connect_to();
     auto manager = punto::ClipboardManagerTestAccess::make(connection.value,
                                                            connection.screen);
@@ -3443,6 +3495,12 @@ void test_conditional_publication_releases_before_serving_request() {
     Connection observer2 = connect_to();
     auto witness2 = punto::ClipboardManagerTestAccess::make(observer2.value,
                                                             observer2.screen);
+    std::unique_ptr<punto::ClipboardManager> witness3;
+    if (mode == Case::ProbeTimeout) {
+      Connection observer3 = connect_to();
+      witness3 = punto::ClipboardManagerTestAccess::make(observer3.value,
+                                                         observer3.screen);
+    }
     Connection peer = connect_to();
     const auto window = create_window(peer.value, peer.screen);
     const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
@@ -3500,7 +3558,7 @@ void test_conditional_publication_releases_before_serving_request() {
     publication_guard_fault::reset(connection.value);
     publication_guard_fault::peer_window = window;
     publication_guard_fault::payload_property = property;
-    if (recreate_requestor) {
+    if (mode == Case::RecreateWindow) {
       const auto *screen = screen_at(peer.value, peer.screen);
       publication_guard_fault::stage =
           publication_guard_fault::Stage::ReleaseRecreateWindow;
@@ -3509,39 +3567,109 @@ void test_conditional_publication_releases_before_serving_request() {
       publication_guard_fault::visual = screen->root_visual;
       publication_guard_fault::payload_type = utf8;
       publication_guard_fault::sentinel = sentinel;
+    } else if (mode == Case::ProbeTimeout) {
+      publication_guard_fault::stage =
+          publication_guard_fault::Stage::ReleaseProbeTimeout;
+    } else if (mode == Case::ProbeProtocolError) {
+      publication_guard_fault::stage =
+          publication_guard_fault::Stage::ReleaseProbeProtocolError;
     }
     const auto pub = manager->set_payload_if_owner(
         punto::Selection::Clipboard, *origin,
         manager->text_payload("after-incr"),
         std::chrono::steady_clock::now() + 100ms);
-    expect(pub.submitted && pub.completed && manager->is_open() &&
-               publication_guard_fault::grabs == 2 &&
-               publication_guard_fault::releases == 2 &&
-               !publication_guard_fault::held &&
-               publication_guard_fault::writes == 1 &&
-               publication_guard_fault::writes_while_held == 1 &&
-               publication_guard_fault::responses ==
-                   (recreate_requestor ? 0U : 1U) &&
-               publication_guard_fault::responses_while_held == 0,
-           "guarded publish yields active INCR PropertyDelete outside grab "
-           "without yielding unrelated properties");
-    if (recreate_requestor) {
-      expect(publication_guard_fault::consumed &&
-                 read_property(peer.value, window, property, utf8, false) ==
-                     sentinel &&
-                 punto::ClipboardManagerTestAccess::outgoing_transfer_id(
-                     *manager, window, property) == 0 &&
-                 manager->get_text(punto::Selection::Clipboard) ==
-                     std::optional<std::string>{"after-incr"},
-             "retired requestor closed at yield_release keeps replacement "
-             "sentinel and retires stale transfer");
+    if (mode == Case::Live || mode == Case::RecreateWindow) {
+      expect(pub.submitted && pub.completed && manager->is_open() &&
+                 publication_guard_fault::grabs == 2 &&
+                 publication_guard_fault::releases == 2 &&
+                 !publication_guard_fault::held &&
+                 publication_guard_fault::writes == 1 &&
+                 publication_guard_fault::writes_while_held == 1 &&
+                 publication_guard_fault::responses ==
+                     (mode == Case::RecreateWindow ? 0U : 1U) &&
+                 publication_guard_fault::responses_while_held == 0,
+             "guarded publish yields active INCR PropertyDelete outside grab "
+             "without yielding unrelated properties");
+      if (mode == Case::RecreateWindow) {
+        expect(publication_guard_fault::consumed &&
+                   read_property(peer.value, window, property, utf8, false) ==
+                       sentinel &&
+                   punto::ClipboardManagerTestAccess::outgoing_transfer_id(
+                       *manager, window, property) == 0 &&
+                   manager->get_text(punto::Selection::Clipboard) ==
+                       std::optional<std::string>{"after-incr"},
+               "retired requestor closed at yield_release keeps replacement "
+               "sentinel and retires stale transfer");
+      } else {
+        expect(read_property(peer.value, window, property, utf8) ==
+                   large.substr(0, chunk) &&
+                   manager->get_text(punto::Selection::Clipboard) ==
+                       std::optional<std::string>{"after-incr"},
+               "yielded INCR ACK delivers chunk outside grab and commits new "
+               "value");
+      }
     } else {
-      expect(read_property(peer.value, window, property, utf8) ==
-                 large.substr(0, chunk) &&
-                 manager->get_text(punto::Selection::Clipboard) ==
-                     std::optional<std::string>{"after-incr"},
-             "yielded INCR ACK delivers chunk outside grab and commits new "
-             "value");
+      auto no_chunk = xcb_ptr(xcb_get_property_reply(
+          peer.value,
+          xcb_get_property(peer.value, 0, window, property,
+                           XCB_GET_PROPERTY_TYPE_ANY, 0, 1),
+          nullptr));
+      expect(publication_guard_fault::consumed && !pub.submitted &&
+                 !pub.completed && publication_guard_fault::grabs == 1 &&
+                 publication_guard_fault::releases == 1 &&
+                 !publication_guard_fault::held &&
+                 publication_guard_fault::writes == 0 &&
+                 publication_guard_fault::writes_while_held == 0 &&
+                 publication_guard_fault::responses == 0 &&
+                 publication_guard_fault::responses_while_held == 0 &&
+                 no_chunk && no_chunk->type == XCB_ATOM_NONE &&
+                 xcb_get_property_value_length(no_chunk.get()) == 0 &&
+                 punto::ClipboardManagerTestAccess::outgoing_transfer_id(
+                     *manager, window, property) == 0,
+             "observation fault after yield_release writes no publish or "
+             "stale INCR chunk");
+      if (mode == Case::ProbeTimeout) {
+        const auto captured = manager->capture_payload(
+            punto::Selection::Clipboard,
+            std::chrono::steady_clock::now() + 200ms);
+        expect(manager->is_open() &&
+                   manager->selection_identity_matches(
+                       punto::Selection::Clipboard, *origin) &&
+                   captured && captured->payload &&
+                   !captured->payload->empty() &&
+                   std::string_view{
+                       reinterpret_cast<const char *>(
+                           captured->payload->front().bytes.data()),
+                       captured->payload->front().bytes.size()} == large,
+               "observation probe timeout preserves owned clipboard and "
+               "healthy manager");
+        publication_guard_fault::reset();
+        punto::ClipboardManagerTestAccess::attach_witness(*manager,
+                                                          std::move(witness3));
+        const auto later = manager->set_payload_if_owner(
+            punto::Selection::Clipboard, *origin,
+            manager->text_payload("after-timeout"),
+            std::chrono::steady_clock::now() + 200ms);
+        expect(later.submitted && later.completed && manager->is_open() &&
+                   manager->get_text(punto::Selection::Clipboard) ==
+                       std::optional<std::string>{"after-timeout"},
+               "later guarded edit succeeds after observation probe timeout");
+        manager->cancel_publication_witness(later);
+      } else {
+        expect(!manager->is_open() &&
+                   punto::ClipboardManagerTestAccess::connection(*manager) ==
+                       nullptr &&
+                   punto::ClipboardManagerTestAccess::window(*manager) ==
+                       XCB_WINDOW_NONE &&
+                   punto::ClipboardManagerTestAccess::close_state(*manager)
+                           .find("clipboard_owner=0 clipboard_owns=0") !=
+                       std::string::npos &&
+                   !manager->selection_identity_matches(
+                       punto::Selection::Clipboard, *origin) &&
+                   !manager->get_text(punto::Selection::Clipboard).has_value(),
+               "observation probe protocol failure fail-closes manager and "
+               "invalidates local selection");
+      }
     }
     publication_guard_fault::reset();
     xcb_disconnect(peer.value);

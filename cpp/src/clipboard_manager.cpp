@@ -1723,13 +1723,24 @@ void ClipboardManager::service_deferred_peer_event(
       void *raw_reply = nullptr;
       xcb_generic_error_t *raw_error = nullptr;
       const bool replied =
-          wait_for_reply(fence.sequence, deadline, &raw_reply, &raw_error);
+          wait_for_reply(fence.sequence, deadline, &raw_reply, &raw_error,
+                         ReplyIntent::Observation);
       auto reply =
           xcb_ptr(static_cast<xcb_get_input_focus_reply_t *>(raw_reply));
       auto error = xcb_ptr(raw_error);
+      if (!connection_healthy()) {
+        fail_closed();
+        return;
+      }
       current = replied && reply && !error &&
                 drain_queued_events_to_fence(deadline,
                                              RequestScan::FinishQueuedHistory);
+      if (!connection_healthy()) {
+        if (connection_ != nullptr) {
+          fail_closed();
+        }
+        return;
+      }
     }
   }
   current = current && current_authority();

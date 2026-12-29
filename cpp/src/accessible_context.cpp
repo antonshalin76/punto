@@ -918,22 +918,22 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     auto self = shared_from_this();
     if (request.scope == AccessibleScope::TypingPosition &&
         request.include_typing_span && !request.expected_range) {
-      call(state->bus, observation.provider, path.c_str(), kProperties,
-           "GetAll", g_variant_new("(s)", kText), "(a{sv})",
-           [self, callback = std::move(callback)](GVariant *reply) {
-             GVariant *dictionary = g_variant_get_child_value(reply, 0);
-             gint caret = -1;
-             gint count = -1;
-             const bool valid =
-                 g_variant_lookup(dictionary, "CaretOffset", "i", &caret) &&
-                 g_variant_lookup(dictionary, "CharacterCount", "i", &count);
-             g_variant_unref(dictionary);
-             if (!valid) {
-               self->finish(AccessibleStatus::Unknown);
-               return;
-             }
-             callback(caret, count);
-           });
+      // Qt 5 cannot handle Properties.GetAll on Text. Queue both Get calls
+      // together so rendering can progress without an extra round trip.
+      struct Position {
+        std::optional<gint> count, caret;
+      };
+      auto position = std::make_shared<Position>();
+      text_property(path, "CharacterCount", [position, callback](gint count) {
+        position->count = count;
+        if (position->caret)
+          callback(*position->caret, count);
+      });
+      text_property(path, "CaretOffset", [position, callback](gint caret) {
+        position->caret = caret;
+        if (position->count)
+          callback(caret, *position->count);
+      });
       return;
     }
     text_property(

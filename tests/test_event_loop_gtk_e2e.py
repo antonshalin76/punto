@@ -335,6 +335,7 @@ class NestedX11:
             self.process = subprocess.Popen(
                 [
                     shutil.which("Xvfb") or "Xvfb",
+                    "-noreset",
                     "-displayfd",
                     str(write_fd),
                     "-screen",

@@ -4607,25 +4607,37 @@ NestedXServer start_nested_xvfb() {
       _exit(126);
     }
     ::close(descriptors[1]);
-    ::execl("/usr/bin/Xvfb", "Xvfb", "-displayfd", "1", "-nolisten", "tcp",
-            "-extension", "GLX", static_cast<char *>(nullptr));
+    ::execl("/usr/bin/Xvfb", "Xvfb", "-noreset", "-displayfd", "1",
+            "-nolisten", "tcp", "-extension", "GLX",
+            static_cast<char *>(nullptr));
     _exit(127);
   }
 
   ::close(descriptors[1]);
   pollfd descriptor{descriptors[0], POLLIN, 0};
-  expect(::poll(&descriptor, 1, 2000) == 1, "nested Xvfb startup timeout");
-  std::array<char, 32> buffer{};
-  const ssize_t count =
-      ::read(descriptors[0], buffer.data(), buffer.size() - 1);
-  ::close(descriptors[0]);
-  expect(count > 1, "nested Xvfb did not publish display");
-  std::string number{buffer.data(), static_cast<std::size_t>(count)};
-  while (!number.empty() && (number.back() == '\n' || number.back() == '\r')) {
-    number.pop_back();
+  // Xvfb can write the display number and newline separately.
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + seconds{2};
+  std::string number;
+  while (number.size() < 31) {
+    const auto remaining = ceil<milliseconds>(deadline - steady_clock::now());
+    if (remaining.count() <= 0 ||
+        ::poll(&descriptor, 1, static_cast<int>(remaining.count())) != 1)
+      break;
+    char ch = 0;
+    if (::read(descriptors[0], &ch, 1) != 1)
+      break;
+    if (ch == '\n' && !number.empty()) {
+      ::close(descriptors[0]);
+      return NestedXServer{pid, ":" + number};
+    }
+    if (ch < '0' || ch > '9')
+      break;
+    number += ch;
   }
-  expect(!number.empty(), "nested Xvfb display is empty");
-  return NestedXServer{pid, ":" + number};
+  ::close(descriptors[0]);
+  NestedXServer cleanup{pid, {}};
+  throw std::runtime_error("nested Xvfb did not publish a display line");
 }
 
 void test_conditional_publication_uncertainty_releases_server(
@@ -7066,8 +7078,9 @@ void test_set_payload_protected_cap_and_restore_budget() {
     xcb_disconnect(peer.value);
   }
 
-  // 4. Restore retains its exact guard and full timeout (never narrowed to
-  // 10ms).
+  // 4. Restore caps its server grab at 10ms (releasing cleanly without closing
+  // on pre-write stall) while post-release proof retains the full restore
+  // deadline.
   {
     auto manager = raw_manager(server.display.c_str(), 2);
     expect(manager->set_text(punto::Selection::Clipboard, "saved-baseline") ==
@@ -7083,20 +7096,47 @@ void test_set_payload_protected_cap_and_restore_budget() {
     guard::reset(punto::ClipboardManagerTestAccess::connection(*manager));
     guard::stage = guard::Stage::GrabStop;
     guard::server = server.pid;
-    std::jthread rescue{[pid = server.pid] {
-      std::this_thread::sleep_for(25ms);
-      (void)::kill(pid, SIGCONT);
+    std::jthread grab_rescue{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested())
+        std::this_thread::sleep_for(100us);
+      if (guard::stopped.load()) {
+        std::this_thread::sleep_for(25ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto grab_status = manager->restore_payload_if_generation(
+        punto::Selection::Clipboard, published.generation, *saved,
+        Clock::now() + 500ms);
+    (void)::kill(server.pid, SIGCONT);
+    grab_rescue.request_stop();
+    grab_rescue.join();
+    expect(guard::consumed &&
+               grab_status == punto::PayloadRestoreStatus::Retryable &&
+               guard::writes == 0 && manager->is_open() && !guard::held,
+           "restore caps its grab at 10ms and releases cleanly without closing");
+    guard::reset(punto::ClipboardManagerTestAccess::connection(*manager));
+    guard::stage = guard::Stage::ReleaseStop;
+    guard::server = server.pid;
+    std::jthread release_rescue{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested())
+        std::this_thread::sleep_for(100us);
+      if (guard::stopped.load()) {
+        std::this_thread::sleep_for(25ms);
+        (void)::kill(pid, SIGCONT);
+      }
     }};
     const auto started = Clock::now();
     const bool restored = manager->restore_payload_if_generation(
         punto::Selection::Clipboard, published.generation, *saved);
     const auto elapsed = Clock::now() - started;
     (void)::kill(server.pid, SIGCONT);
+    release_rescue.request_stop();
+    release_rescue.join();
     expect(guard::consumed && restored && manager->is_open() &&
-               !guard::held && elapsed >= 20ms &&
+               !guard::held && guard::writes == 1 && elapsed >= 20ms &&
                manager->get_text(punto::Selection::Clipboard) ==
                    std::optional<std::string>{"saved-baseline"},
-           "restore keeps its full guard timeout and is not narrowed to 10ms");
+           "restore post-release proof keeps full restore deadline");
     guard::reset();
   }
 
@@ -7256,23 +7296,28 @@ void test_raw_uncertain_publication_preserves_baseline(
   }
   publication_guard_fault::reset();
   publication_guard_fault::count_all_writes = true;
-  const bool restored = manager->restore_payload_after_uncertain(
+  const auto restore_status = manager->restore_payload_after_uncertain(
       punto::Selection::Clipboard, publication, *saved,
       std::chrono::steady_clock::now() + 500ms);
   const auto restore_writes = publication_guard_fault::writes;
   publication_guard_fault::reset();
-  expect(restored == (foreign == ForeignDisposition::Absent),
-         "continuous own-release proof required; foreign copy/release never "
-         "rehabilitates NONE");
+  expect(restore_status ==
+             (foreign == ForeignDisposition::Absent
+                  ? punto::PayloadRestoreStatus::Restored
+                  : punto::PayloadRestoreStatus::Terminal),
+         "continuous own-release proof required; foreign copy/release returns "
+         "Terminal without rehabilitating NONE");
   if (foreign != ForeignDisposition::Absent) {
     auto owner = xcb_ptr(xcb_get_selection_owner_reply(
         peer.value, xcb_get_selection_owner(peer.value, clipboard), nullptr));
-    expect(restore_writes == 0 && !manager->is_open() && owner &&
+    expect(restore_writes == 0 && !manager->is_open() &&
+               punto::ClipboardManagerTestAccess::witness(*manager) == nullptr &&
+               owner &&
                owner->owner == (foreign == ForeignDisposition::Owned
                                     ? window
                                     : xcb_window_t{XCB_WINDOW_NONE}),
-           "foreign history denies restoration with ZERO Set calls, preserving "
-           "actual owner/NONE");
+           "foreign history denies restoration with ZERO Set calls, cancels "
+           "witness, and preserves actual owner/NONE");
     if (foreign == ForeignDisposition::Owned) {
       std::exception_ptr failure;
       std::jthread provider{[&] {
@@ -7716,7 +7761,41 @@ void test_prewrite_timeout_retry_contract() {
     guard::reset();
   }
 
-  // 4c. GrabUnconfirmed and post-Set (SetStop) never mark retryable.
+  // A late reply after the checked release must not discard a committed Set.
+  for (const auto stage : {guard::Stage::ReleaseStop, guard::Stage::SetStop}) {
+    auto manager = raw_manager(server.display.c_str(), 2);
+    expect(manager->set_text(sel, "original") == punto::ClipboardResult::Ok,
+           "baseline for delayed acknowledgement");
+    const auto snapshot = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(snapshot.has_value(), "snapshot before delayed acknowledgement");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = stage;
+    guard::server = server.pid;
+    std::jthread resume{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested())
+        std::this_thread::sleep_for(100us);
+      if (guard::stopped.load()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto pub = manager->set_payload_if_owner(
+        sel, snapshot->origin, manager->text_payload("replacement"),
+        Clock::now() + 200ms, true);
+    resume.request_stop();
+    resume.join();
+    expect(guard::consumed && !guard::held && guard::writes == 1 &&
+               pub.submitted && pub.completed &&
+               !pub.retryable_prewrite_timeout && manager->is_open(),
+           "late confirmation preserves the single committed publication");
+    guard::reset();
+    expect(manager->restore_payload_if_generation(sel, pub.generation, *snapshot),
+           "restore original after delayed acknowledgement");
+  }
+
+  // 4c. GrabUnconfirmed and post-Set (SetStop stalled past caller deadline)
+  // fail closed without marking retryable.
   for (const auto stage : {guard::Stage::GrabUnconfirmed, guard::Stage::SetStop}) {
     auto manager = raw_manager(server.display.c_str(), 1);
     expect(manager->set_text(sel, "fault-base") == punto::ClipboardResult::Ok,
@@ -7735,22 +7814,24 @@ void test_prewrite_timeout_retry_contract() {
     }};
     const auto pub = manager->set_payload_if_owner(
         sel, *origin, manager->text_payload("fault-paste"),
-        Clock::now() + 200ms, true);
+        Clock::now() + 50ms, true);
     (void)::kill(server.pid, SIGCONT);
     rescue.join();
     const bool is_set = stage == guard::Stage::SetStop;
     expect(guard::consumed && pub.submitted == is_set && !pub.completed &&
                !pub.retryable_prewrite_timeout && !manager->is_open() &&
                !guard::held && guard::writes == (is_set ? 1U : 0U),
-           "GrabUnconfirmed and post-Set timeout fail closed without retry "
-           "eligibility");
+           "GrabUnconfirmed and post-Set timeout past caller deadline fail "
+           "closed without retry eligibility");
     guard::reset();
   }
 
   // 4d. Regrab after a yielded peer request is never retry-eligible even when
-  // attempt 1 opted in.
-  {
+  // attempt 1 opted in: a brief 18ms stall releases cleanly without needless
+  // disconnect, while stalling beyond caller deadline fails closed.
+  for (const bool past_caller_deadline : {false, true}) {
     auto manager = raw_manager(server.display.c_str(), 1);
+    auto witness2 = raw_manager(server.display.c_str(), 0);
     Connection peer = connect_to(server.display.c_str());
     const auto peer_window = create_window(peer.value, peer.screen);
     const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
@@ -7774,24 +7855,43 @@ void test_prewrite_timeout_retry_contract() {
     guard::stage = guard::Stage::GrabStop;
     guard::grabs_before_stop = 1; // Let grab 1 succeed and yield; stop grab 2.
     guard::server = server.pid;
-    std::jthread rescue{[pid = server.pid] {
-      std::this_thread::sleep_for(120ms);
-      (void)::kill(pid, SIGCONT);
+    std::jthread rescue{[pid = server.pid, past_caller_deadline](
+                            std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested())
+        std::this_thread::sleep_for(100us);
+      if (guard::stopped.load()) {
+        std::this_thread::sleep_for(past_caller_deadline ? 120ms : 18ms);
+        (void)::kill(pid, SIGCONT);
+      }
     }};
     const auto started = Clock::now();
     const auto pub = manager->set_payload_if_owner(
-        sel, *origin, manager->text_payload("regrab-new"), started + 200ms,
-        true);
+        sel, *origin, manager->text_payload("regrab-new"),
+        started + (past_caller_deadline ? 50ms : 200ms), true);
     const auto elapsed = Clock::now() - started;
     (void)::kill(server.pid, SIGCONT);
+    rescue.request_stop();
     rescue.join();
     expect(guard::consumed && !pub.submitted && !pub.completed &&
-               !pub.retryable_prewrite_timeout && !manager->is_open() &&
-               !guard::held && guard::grabs == 2 && guard::writes == 0 &&
-               elapsed < 80ms,
-           "regrab after yield stays fail-closed and never sets pre-write "
-           "retry eligibility");
+               !pub.retryable_prewrite_timeout &&
+               manager->is_open() == !past_caller_deadline && !guard::held &&
+               guard::grabs == 2 && guard::writes == 0 &&
+               (!past_caller_deadline || elapsed < 100ms),
+           "regrab after yield never sets retry eligibility and bounds release "
+           "to caller deadline");
     guard::reset();
+    if (!past_caller_deadline) {
+      Access::attach_witness(*manager, std::move(witness2));
+      const auto fresh = manager->get_selection_identity(sel);
+      expect(fresh.has_value(), "fresh identity after non-closing regrab");
+      const auto next = manager->set_payload_if_owner(
+          sel, *fresh, manager->text_payload("after-regrab"),
+          Clock::now() + 200ms, false, nullptr, nullptr, true);
+      expect(next.submitted && next.completed && manager->is_open() &&
+                 manager->get_text(sel) ==
+                     std::optional<std::string>{"after-regrab"},
+             "subsequent fresh operation succeeds after non-closing regrab");
+    }
     xcb_disconnect(peer.value);
   }
 
@@ -7935,6 +8035,390 @@ void test_prewrite_timeout_retry_contract() {
            "admission verdict");
     guard::reset();
     xcb_disconnect(peer.value);
+  }
+
+  // 7. Attempt-2 explicit post-release caller deadline (retry disabled) and
+  // non-closing pre-write release across stage x timing matrix.
+  for (const auto stage : {guard::Stage::GrabStop, guard::Stage::SetStop,
+                           guard::Stage::ReleaseStop}) {
+    for (const bool past_caller_deadline : {false, true}) {
+      auto manager = raw_manager(server.display.c_str(), 2);
+      auto witness2 = raw_manager(server.display.c_str(), 0);
+      expect(manager->set_text(sel, "attempt2-base") ==
+                 punto::ClipboardResult::Ok,
+             "baseline for attempt-2 post-release contract");
+      const auto snapshot = manager->capture_payload(sel, Clock::now() + 200ms);
+      expect(snapshot.has_value(), "snapshot for attempt-2 matrix");
+      Access::request_timeout(*manager, 10ms);
+      guard::reset(Access::connection(*manager));
+      guard::stage = stage;
+      guard::server = server.pid;
+      std::jthread resume{[pid = server.pid, past_caller_deadline](
+                              std::stop_token stop) {
+        while (!guard::stopped.load() && !stop.stop_requested())
+          std::this_thread::sleep_for(100us);
+        if (guard::stopped.load()) {
+          std::this_thread::sleep_for(past_caller_deadline ? 120ms : 18ms);
+          (void)::kill(pid, SIGCONT);
+        }
+      }};
+      const auto started = Clock::now();
+      const auto pub = manager->set_payload_if_owner(
+          sel, snapshot->origin, manager->text_payload("attempt2-value"),
+          started + (past_caller_deadline ? 40ms : 200ms), false, nullptr,
+          nullptr, true);
+      const auto elapsed = Clock::now() - started;
+      (void)::kill(server.pid, SIGCONT);
+      resume.request_stop();
+      resume.join();
+      const bool is_grab = stage == guard::Stage::GrabStop;
+      const bool should_complete = !is_grab && !past_caller_deadline;
+      expect(guard::consumed && !guard::held && !guard::waited_before_release &&
+                 pub.submitted == !is_grab &&
+                 pub.completed == should_complete &&
+                 !pub.retryable_prewrite_timeout &&
+                 guard::writes == (is_grab ? 0U : 1U) &&
+                 manager->is_open() == !past_caller_deadline &&
+                 (!past_caller_deadline || elapsed < 100ms),
+             "attempt-2 explicit post-release flag handles 18ms vs "
+             "past-deadline stalls without third retry");
+      guard::reset();
+      if (should_complete) {
+        expect(manager->restore_payload_if_generation(
+                   sel, pub.generation, *snapshot, Clock::now() + 200ms) ==
+                   punto::PayloadRestoreStatus::Restored,
+               "restore snapshot after attempt-2 late confirmation");
+      } else if (is_grab && !past_caller_deadline) {
+        Access::attach_witness(*manager, std::move(witness2));
+        const auto fresh = manager->get_selection_identity(sel);
+        expect(fresh.has_value(), "fresh identity after attempt-2 grab stall");
+        const auto next = manager->set_payload_if_owner(
+            sel, *fresh, manager->text_payload("attempt2-fresh"),
+            Clock::now() + 200ms, false, nullptr, nullptr, true);
+        expect(next.submitted && next.completed && manager->is_open(),
+               "fresh operation succeeds after attempt-2 non-closing grab");
+      }
+    }
+  }
+
+  // 8. Bounded restore status contract: GrabStop (18ms) -> Retryable without
+  // closing, SetStop/ReleaseStop (18ms) -> Restored under caller deadline,
+  // foreign takeover -> Terminal with zero writes.
+  for (const auto stage : {guard::Stage::GrabStop, guard::Stage::SetStop,
+                           guard::Stage::ReleaseStop}) {
+    auto manager = raw_manager(server.display.c_str(), 2);
+    expect(manager->set_text(sel, "restore-orig") == punto::ClipboardResult::Ok,
+           "baseline for bounded restore status");
+    const auto snapshot = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(snapshot.has_value(), "snapshot for bounded restore status");
+    const auto pub = manager->set_payload_if_owner(
+        sel, snapshot->origin, manager->text_payload("restore-temp"),
+        Clock::now() + 200ms, true);
+    expect(pub.submitted && pub.completed, "publish temp before restore check");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = stage;
+    guard::server = server.pid;
+    std::jthread resume{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested())
+        std::this_thread::sleep_for(100us);
+      if (guard::stopped.load()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto status = manager->restore_payload_if_generation(
+        sel, pub.generation, *snapshot, Clock::now() + 200ms);
+    (void)::kill(server.pid, SIGCONT);
+    resume.request_stop();
+    resume.join();
+    const bool is_grab = stage == guard::Stage::GrabStop;
+    expect(guard::consumed && !guard::held && !guard::waited_before_release &&
+               manager->is_open() && guard::writes == (is_grab ? 0U : 1U) &&
+               status == (is_grab ? punto::PayloadRestoreStatus::Retryable
+                                  : punto::PayloadRestoreStatus::Restored),
+           "bounded restore separates 10ms pre-write Retryable from "
+           "post-release Restored");
+    guard::reset();
+    if (is_grab) {
+      expect(manager->restore_payload_if_generation(
+                 sel, pub.generation, *snapshot, Clock::now() + 200ms) ==
+                 punto::PayloadRestoreStatus::Restored,
+             "retry after Retryable restore succeeds");
+    }
+    expect(manager->get_text(sel) == std::optional<std::string>{"restore-orig"},
+           "original baseline restored");
+  }
+  {
+    auto manager = raw_manager(server.display.c_str(), 2);
+    Connection peer = connect_to(server.display.c_str());
+    const auto peer_win = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    expect(manager->set_text(sel, "live-base") == punto::ClipboardResult::Ok,
+           "baseline before foreign restore Terminal check");
+    const auto snapshot = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(snapshot.has_value(), "snapshot before foreign restore check");
+    const auto pub = manager->set_payload_if_owner(
+        sel, snapshot->origin, manager->text_payload("live-temp"),
+        Clock::now() + 200ms, true);
+    expect(pub.completed, "publish temp before foreign takeover");
+    expect(!xcb_ptr(xcb_request_check(
+               peer.value, xcb_set_selection_owner_checked(
+                               peer.value, peer_win, clipboard,
+                               XCB_CURRENT_TIME))),
+           "foreign peer steals clipboard");
+    guard::reset(Access::connection(*manager));
+    guard::count_all_writes = true;
+    expect(manager->restore_payload_if_generation(
+               sel, pub.generation, *snapshot, Clock::now() + 200ms) ==
+               punto::PayloadRestoreStatus::Terminal &&
+               guard::writes == 0,
+           "foreign takeover makes live restore Terminal with zero writes");
+    guard::reset();
+    xcb_disconnect(peer.value);
+  }
+
+  // 9. Uncertain restore typed status: AwaitingProof while waiting on witness,
+  // wrong/dead witness -> Terminal, holder loss during RestoreUncertain keeps
+  // witness_id ownership and recovers on observer #2, and post-adoption
+  // Retryable + foreign copy safety -> Terminal without overwriting peer.
+  {
+    // 9a. AwaitingProof while server paused, wrong witness_id, dead witness,
+    // and holder loss during RestoreUncertain (depth-3 witness chain).
+    auto manager = raw_manager(server.display.c_str(), 3);
+    expect(manager->set_text(sel, "uncertain-base") ==
+               punto::ClipboardResult::Ok,
+           "baseline for uncertain typed status");
+    const auto saved = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload, "snapshot for uncertain typed status");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::SetStop;
+    guard::server = server.pid;
+    const auto pub = manager->set_payload_if_owner(
+        sel, saved->origin, manager->text_payload("uncertain-temp"),
+        Clock::now() + 30ms, true);
+    expect(guard::consumed && pub.submitted && !pub.completed &&
+               !manager->is_open() && Access::witness(*manager) != nullptr,
+           "first uncertain Set closes publisher while server stays paused");
+    guard::reset();
+    // Server is still SIGSTOPped: witness read times out transiently while
+    // history is still G0 -> AwaitingProof (never Terminal!).
+    const auto wrong_id = punto::PayloadPublication{true, false, 0,
+                                                    pub.witness_id + 99, false};
+    expect(manager->restore_payload_after_uncertain(
+               sel, wrong_id, *saved, Clock::now() + 10ms) ==
+               punto::PayloadRestoreStatus::Terminal &&
+               Access::witness(*manager) != nullptr,
+           "mismatched witness_id returns Terminal without cancelling live "
+           "witness");
+    expect(manager->restore_payload_after_uncertain(
+               sel, pub, *saved, Clock::now() + 10ms) ==
+               punto::PayloadRestoreStatus::AwaitingProof &&
+               Access::witness(*manager) != nullptr,
+           "delayed witness observation at G returns AwaitingProof");
+    (void)::kill(server.pid, SIGCONT);
+
+    // Trigger holder loss DURING RestoreUncertain on observer #1!
+    auto *observer1 = Access::witness(*manager);
+    expect(observer1 != nullptr && observer1->is_open(),
+           "observer #1 ready for adoption");
+    Access::request_timeout(*observer1, 10ms);
+    guard::reset(Access::connection(*observer1));
+    guard::stage = guard::Stage::SetStop;
+    guard::server = server.pid;
+    const auto mid_restore = manager->restore_payload_after_uncertain(
+        sel, pub, *saved, Clock::now() + 40ms);
+    (void)::kill(server.pid, SIGCONT);
+    expect(guard::consumed && guard::writes == 1 && !manager->is_open() &&
+               mid_restore == punto::PayloadRestoreStatus::AwaitingProof &&
+               Access::witness(*manager) != nullptr &&
+               Access::witness(*manager)->is_open(),
+           "holder loss during RestoreUncertain keeps witness_id ownership and "
+           "returns AwaitingProof with observer #2 alive");
+    guard::reset();
+    const auto recovered = manager->restore_payload_after_uncertain(
+        sel, pub, *saved, Clock::now() + 300ms);
+    expect(recovered == punto::PayloadRestoreStatus::Restored &&
+               manager->is_open() && Access::witness(*manager) == nullptr &&
+               manager->get_text(sel) ==
+                   std::optional<std::string>{"uncertain-base"},
+           "observer #2 completes RestoreUncertain under the same witness_id");
+  }
+  // 9b. Dead witness -> Terminal.
+  {
+    auto manager = raw_manager(server.display.c_str(), 2);
+    expect(manager->set_text(sel, "dead-witness-base") ==
+               punto::ClipboardResult::Ok,
+           "baseline for dead witness");
+    const auto saved = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload, "snapshot for dead witness");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::SetStop;
+    guard::server = server.pid;
+    const auto pub = manager->set_payload_if_owner(
+        sel, saved->origin, manager->text_payload("dead-witness-temp"),
+        Clock::now() + 30ms, true);
+    (void)::kill(server.pid, SIGCONT);
+    guard::reset();
+    expect(pub.submitted && !pub.completed && !manager->is_open() &&
+               Access::witness(*manager) != nullptr,
+           "uncertain publication before closing witness");
+    Access::witness(*manager)->close();
+    expect(manager->restore_payload_after_uncertain(
+               sel, pub, *saved, Clock::now() + 200ms) ==
+               punto::PayloadRestoreStatus::Terminal &&
+               Access::witness(*manager) == nullptr,
+           "dead witness returns Terminal immediately");
+  }
+  struct SessionFixture {
+    struct PrivateAuthority {
+      char path[48] = "/tmp/punto-clipboard-session-XXXXXX";
+      ~PrivateAuthority() { (void)::unlink(path); }
+    } authority;
+    std::unique_ptr<punto::X11Session> session;
+    explicit SessionFixture(const std::string &display) {
+      const int fd = ::mkstemp(authority.path);
+      expect(fd >= 0 && ::close(fd) == 0,
+             "create private Xauthority for session test");
+      session = std::make_unique<punto::X11Session>([this, display] {
+        punto::X11SessionInfo info;
+        info.uid = static_cast<std::uint32_t>(::geteuid());
+        info.gid = static_cast<std::uint32_t>(::getegid());
+        info.display = display;
+        info.xauthority_path = authority.path;
+        return punto::x11_detail::ProbeResult{
+            punto::x11_detail::ProbeStatus::Healthy, std::move(info)};
+      });
+      expect(session->initialize(), "initialize test X11Session");
+    }
+    SessionFixture(const SessionFixture &) = delete;
+    SessionFixture &operator=(const SessionFixture &) = delete;
+  };
+  // 9c. Post-adoption transient GrabStop -> Retryable (both raw and
+  // X11Session-backed with closed replacement witness); then either clean
+  // recovery (Restored) or foreign copy after adoption (Terminal, 0 writes).
+  for (const bool session_backed : {false, true}) {
+    for (const bool foreign_after_adoption : {false, true}) {
+      std::optional<SessionFixture> session_fixture;
+      std::unique_ptr<punto::ClipboardManager> manager;
+      if (session_backed) {
+        session_fixture.emplace(server.display);
+        manager = std::make_unique<punto::ClipboardManager>(
+            *session_fixture->session, 10ms);
+        expect(manager->open(Clock::now() + 200ms), "open session manager");
+      } else {
+        manager = raw_manager(server.display.c_str(), 2);
+      }
+      Connection peer = connect_to(server.display.c_str());
+      const auto peer_win = create_window(peer.value, peer.screen);
+      const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+      expect(manager->set_text(sel, "adopted-base") ==
+                 punto::ClipboardResult::Ok,
+             "baseline for post-adoption retry");
+      const auto saved = manager->capture_payload(sel, Clock::now() + 200ms);
+      expect(saved && saved->payload, "snapshot for post-adoption retry");
+      Access::request_timeout(*manager, 10ms);
+      guard::reset(Access::connection(*manager));
+      guard::stage = guard::Stage::SetStop;
+      guard::server = server.pid;
+      const auto pub = manager->set_payload_if_owner(
+          sel, saved->origin, manager->text_payload("adopted-temp"),
+          Clock::now() + 30ms, true);
+      (void)::kill(server.pid, SIGCONT);
+      guard::reset();
+      expect(pub.submitted && !pub.completed && !manager->is_open() &&
+                 Access::witness(*manager) != nullptr,
+             "uncertain publication before adoption");
+      auto *observer1 = Access::witness(*manager);
+      Access::request_timeout(*observer1, 10ms);
+      guard::reset(Access::connection(*observer1));
+      guard::stage = guard::Stage::GrabStop;
+      guard::server = server.pid;
+      std::jthread resume{[pid = server.pid](std::stop_token stop) {
+        while (!guard::stopped.load() && !stop.stop_requested())
+          std::this_thread::sleep_for(100us);
+        if (guard::stopped.load()) {
+          std::this_thread::sleep_for(18ms);
+          (void)::kill(pid, SIGCONT);
+        }
+      }};
+      const auto first = manager->restore_payload_after_uncertain(
+          sel, pub, *saved, Clock::now() + 200ms);
+      (void)::kill(server.pid, SIGCONT);
+      resume.request_stop();
+      resume.join();
+      expect(guard::consumed && guard::writes == 0 && !guard::held &&
+                 first == punto::PayloadRestoreStatus::Retryable &&
+                 manager->is_open(),
+             "post-adoption 10ms grab stall returns Retryable on adopted "
+             "connection with zero writes");
+      guard::reset();
+      if (session_backed) {
+        expect(Access::witness(*manager) != nullptr &&
+                   Access::witness(*manager)->is_open(),
+               "post-adoption Retryable keeps replacement session witness open");
+        Access::witness(*manager)->close();
+      }
+      if (foreign_after_adoption) {
+        expect(!xcb_ptr(xcb_request_check(
+                   peer.value, xcb_set_selection_owner_checked(
+                                   peer.value, peer_win, clipboard,
+                                   XCB_CURRENT_TIME))),
+               "foreign peer copies after witness adoption");
+        guard::reset(Access::connection(*manager));
+        guard::count_all_writes = true;
+        const auto second = manager->restore_payload_after_uncertain(
+            sel, pub, *saved, Clock::now() + 200ms);
+        expect(second == punto::PayloadRestoreStatus::Terminal &&
+                   guard::writes == 0 && Access::witness(*manager) == nullptr,
+               "foreign copy after witness adoption returns Terminal with zero "
+               "writes");
+        guard::reset();
+      } else {
+        guard::reset(Access::connection(*manager));
+        guard::count_all_writes = true;
+        const auto second = manager->restore_payload_after_uncertain(
+            sel, pub, *saved, Clock::now() + 200ms);
+        expect(second == punto::PayloadRestoreStatus::Restored &&
+                   guard::writes == 1 && manager->is_open() &&
+                   Access::witness(*manager) == nullptr &&
+                   manager->get_text(sel) ==
+                       std::optional<std::string>{"adopted-base"},
+               "retry after post-adoption Retryable restores baseline");
+        guard::reset();
+      }
+      xcb_disconnect(peer.value);
+    }
+  }
+  // 9d. Session mismatch -> Terminal.
+  {
+    SessionFixture session_fixture{server.display};
+    punto::ClipboardManager manager{*session_fixture.session, 10ms};
+    expect(manager.open(Clock::now() + 200ms), "open session manager");
+    expect(manager.set_text(sel, "session-orig") == punto::ClipboardResult::Ok,
+           "own session baseline");
+    const auto saved = manager.capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload, "capture session baseline");
+    guard::reset(Access::connection(manager));
+    guard::stage = guard::Stage::SetStop;
+    guard::server = server.pid;
+    const auto pub = manager.set_payload_if_owner(
+        sel, saved->origin, manager.text_payload("session-temp"),
+        Clock::now() + 30ms, true);
+    (void)::kill(server.pid, SIGCONT);
+    guard::reset();
+    expect(pub.submitted && !pub.completed && !manager.is_open() &&
+               Access::witness(manager) != nullptr,
+           "uncertain session publication before refresh");
+    // Bump session generation with a changed session id.
+    session_fixture.session->reset();
+    expect(manager.restore_payload_after_uncertain(
+               sel, pub, *saved, Clock::now() + 200ms) ==
+               punto::PayloadRestoreStatus::Terminal &&
+               Access::witness(manager) == nullptr,
+           "invalid/mismatched session returns Terminal immediately");
   }
 }
 

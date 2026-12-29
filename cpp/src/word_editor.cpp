@@ -1142,6 +1142,7 @@ struct WordEditor::PendingPaste {
   std::optional<Deadline> receipt_restore_deadline;
   std::uint64_t request_sequence = 0;
   bool restore_admitted = false;
+  bool uncertain_restore = false;
   Deadline retirement_deadline{};
 };
 
@@ -1266,27 +1267,47 @@ void WordEditor::pump() {
     clipboard_->cancel_publication_witness(pending_->publication);
     pending_.reset();
   };
+  const auto restore_work_deadline = [&] {
+    return std::min(pending_->retirement_deadline,
+                    Clock::now() + std::chrono::milliseconds{20});
+  };
   const auto restore_pending = [&] {
-    if (!clipboard_->restore_payload_if_generation(
-            Selection::Clipboard, pending_->generation, pending_->previous)) {
-      if (Clock::now() >= pending_->retirement_deadline)
-        retire_pending();
+    const auto status = clipboard_->restore_payload_if_generation(
+        Selection::Clipboard, pending_->generation, pending_->previous,
+        restore_work_deadline());
+    if (status == PayloadRestoreStatus::Restored) {
+      if (receipt) {
+        clipboard_->cancel_paste_receipt(*receipt);
+      }
+      pending_.reset();
       return;
     }
-    if (receipt) {
-      clipboard_->cancel_paste_receipt(*receipt);
+    if (status == PayloadRestoreStatus::AwaitingProof) {
+      pending_->uncertain_restore = true;
     }
-    pending_.reset();
+    if (status == PayloadRestoreStatus::Terminal ||
+        Clock::now() >= pending_->retirement_deadline) {
+      retire_pending();
+    }
   };
-  if (!clipboard_->is_open()) {
-    if (pending_->restore_admitted &&
-        clipboard_->restore_payload_after_uncertain(
-            Selection::Clipboard, pending_->publication, pending_->previous,
-            Clock::now() + std::chrono::milliseconds{20})) {
-      if (receipt)
+  if (!clipboard_->is_open() || pending_->uncertain_restore) {
+    pending_->uncertain_restore = true;
+    if (!pending_->restore_admitted) {
+      if (Clock::now() >= pending_->retirement_deadline) {
+        retire_pending();
+      }
+      return;
+    }
+    const auto status = clipboard_->restore_payload_after_uncertain(
+        Selection::Clipboard, pending_->publication, pending_->previous,
+        restore_work_deadline());
+    if (status == PayloadRestoreStatus::Restored) {
+      if (receipt) {
         clipboard_->cancel_paste_receipt(*receipt);
+      }
       pending_.reset();
-    } else if (Clock::now() >= pending_->retirement_deadline) {
+    } else if (status == PayloadRestoreStatus::Terminal ||
+               Clock::now() >= pending_->retirement_deadline) {
       retire_pending();
     }
     return;
@@ -1297,25 +1318,42 @@ void WordEditor::pump() {
   if (!clipboard_->locally_owns_generation(Selection::Clipboard,
                                            pending_->generation)) {
     // A foreign copy wins, including copy followed by release to NONE.
-    if (clipboard_->is_open())
-      retire_pending();
+    retire_pending();
     return;
   }
   if (!receipt) {
-    if (pending_->restore_admitted) {
-      restore_pending();
+    if (!pending_->restore_admitted) {
+      if (Clock::now() >= pending_->retirement_deadline) {
+        retire_pending();
+      }
+      return;
     }
+    restore_pending();
     return;
   }
   const auto receipt_status = clipboard_->paste_receipt_status(*receipt);
+  if (receipt_status == PasteReceiptStatus::Invalid) {
+    if (pending_->restore_admitted) {
+      restore_pending();
+    } else {
+      retire_pending();
+    }
+    return;
+  }
   if (receipt_status == PasteReceiptStatus::Expired) {
     if (!pending_->restore_admitted) {
+      if (Clock::now() >= pending_->retirement_deadline) {
+        retire_pending();
+      }
       return;
     }
     restore_pending();
     return;
   }
   if (receipt_status != PasteReceiptStatus::Delivered) {
+    if (Clock::now() >= pending_->retirement_deadline) {
+      retire_pending();
+    }
     return;
   }
   const auto request_sequence = clipboard_->paste_receipt_request_seq(*receipt);
@@ -3150,8 +3188,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!renew_budget(kMacroBudget)) {
       return;
     }
-    const auto trimmed_space_spec =
-        [&]() -> std::optional<std::pair<std::int32_t, std::string_view>> {
+    struct TrimmedSpaceSpec {
+      std::int32_t anchor;
+      std::string_view body;
+      Stroke space;
+    };
+    const auto trimmed_space_spec = [&]() -> std::optional<TrimmedSpaceSpec> {
       if (!word || (inverse && !request.expected_position) || !paragraph_word ||
           erase_count != 0 || terminal || kind != ActiveWindowKind::Gui ||
           held_tab_paste || paste_word || !initial_editor || !editor_pid ||
@@ -3160,10 +3202,19 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       if (outcome.replacement.size() < 2 || !outcome.replacement.ends_with(' ') ||
           outcome.original.size() < 2 || !outcome.original.ends_with(' '))
         return std::nullopt;
-      if (!replacement || replacement->empty() ||
-          replacement->back().text != " " ||
-          replacement->back().key != kSpace || replacement->back().shifted ||
-          replacement->back().group != outcome.target_layout)
+      auto space_plan = plan_text(
+          " ", keyboard->alphabet, static_cast<std::uint8_t>(outcome.target_layout));
+      std::vector<Stroke> no_expected;
+      if (!space_plan || space_plan->size() != 1 ||
+          space_plan->front().text != " " ||
+          space_plan->front().key != kSpace || space_plan->front().shifted ||
+          space_plan->front().group != outcome.target_layout ||
+          !resolve_locked_levels(connection, initial_state->locked_mods,
+                                 keyboard->num_lock_mask,
+                                 keyboard->xkb_map_identity, no_expected,
+                                 *space_plan, deadline) ||
+          space_plan->front().key != kSpace || space_plan->front().shifted ||
+          space_plan->front().group != outcome.target_layout)
         return std::nullopt;
       const std::string_view body{outcome.replacement.data(),
                                   outcome.replacement.size() - 1};
@@ -3194,7 +3245,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           body_chars > kAccessibleWordSelectionCharacters || anchor < 0 ||
           anchor + body_chars + 1 > std::numeric_limits<std::int32_t>::max())
         return std::nullopt;
-      return std::pair{static_cast<std::int32_t>(anchor), body};
+      return TrimmedSpaceSpec{static_cast<std::int32_t>(anchor), body,
+                              space_plan->front()};
     };
     const auto trimmed_spec = trimmed_space_spec();
     outcome.rejection_stage = "paste_source_before_publication";
@@ -3216,7 +3268,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage = "clipboard_ownership";
     prepared->publication = clipboard_->set_payload_if_owner(
         Selection::Clipboard, prepared->previous.origin, replacement_payload,
-        deadline, !inverse);
+        deadline, !inverse, nullptr, nullptr, true);
     if (!prepared->publication.submitted &&
         prepared->publication.retryable_prewrite_timeout) {
       source_pinned = true;
@@ -3247,7 +3299,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       prepared->publication = clipboard_->set_payload_if_owner(
           Selection::Clipboard, prepared->previous.origin, replacement_payload,
           deadline, false, confirmed ? &*confirmed : nullptr,
-          input_idle_ ? &input_idle_ : nullptr);
+          input_idle_ ? &input_idle_ : nullptr, true);
     }
     if (!prepared->publication.submitted) {
       return;
@@ -3255,6 +3307,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     pending_ = std::move(prepared);
     published_paste_generation = pending_->publication.generation;
     pending_->generation = pending_->publication.generation;
+    pending_->uncertain_restore = !pending_->publication.completed;
     if (!pending_->publication.completed) {
       outcome.rejection_stage = "clipboard_publication_uncertain";
       return;
@@ -3416,7 +3469,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     if (trimmed_spec && post_paste &&
         post_paste->status == AccessibleStatus::Observed && lease->valid()) {
-      const auto [anchor, body] = *trimmed_spec;
+      const auto anchor = trimmed_spec->anchor;
+      const auto body = trimmed_spec->body;
+      const auto &space_stroke = trimmed_spec->space;
       const auto body_chars = static_cast<std::int32_t>(
           g_utf8_strlen(body.data(), static_cast<gssize>(body.size())));
       const bool same_block =
@@ -3461,12 +3516,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           paste_chord_verified = true;
           return true;
         };
-        const bool plain_space_proven =
-            replacement && !replacement->empty() &&
-            replacement->back().text == " " &&
-            replacement->back().key == kSpace &&
-            !replacement->back().shifted &&
-            replacement->back().group == group;
+        const bool plain_space_proven = space_stroke.text == " " &&
+                                        space_stroke.key == kSpace &&
+                                        !space_stroke.shifted &&
+                                        space_stroke.group == group;
         bool space_sent = false;
         AccessibleStatus confirm_status = AccessibleStatus::Unavailable;
         const char *repair_reason = "preflight";
@@ -4512,18 +4565,42 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       }
       paste_word = outcome.original.find('\t') != std::string::npos ||
                    outcome.replacement.find('\t') != std::string::npos;
-      replacement = plan_text(outcome.replacement, keyboard->alphabet,
-                              static_cast<std::uint8_t>(outcome.target_layout));
+      const bool paste_only_paragraph_word =
+          current_word && !capitalized && paragraph_word && !terminal &&
+          kind == ActiveWindowKind::Gui;
       std::vector<Stroke> no_expected;
-      if (!replacement || replacement->empty() ||
-          outcome.replacement == outcome.original ||
-          !resolve_locked_levels(connection, initial_state->locked_mods,
-                                 keyboard->num_lock_mask,
-                                 keyboard->xkb_map_identity, no_expected,
-                                 *replacement, deadline)) {
-        outcome.rejection_stage = "current_word_text_plan";
-        (void)cleanup_prepared_selection(false);
-        return outcome;
+      if (paste_only_paragraph_word) {
+        std::vector<Stroke> no_replacement;
+        replacement.reset();
+        if (outcome.replacement.empty() ||
+            outcome.replacement == outcome.original ||
+            outcome.replacement.size() > 4096 ||
+            !g_utf8_validate(outcome.replacement.data(),
+                             static_cast<gssize>(outcome.replacement.size()),
+                             nullptr) ||
+            utf8_codepoint_count(outcome.replacement) > kMaxCharacters ||
+            !resolve_locked_levels(connection, initial_state->locked_mods,
+                                   keyboard->num_lock_mask,
+                                   keyboard->xkb_map_identity, no_expected,
+                                   no_replacement, deadline)) {
+          outcome.rejection_stage = "current_word_text_plan";
+          (void)cleanup_prepared_selection(false);
+          return outcome;
+        }
+      } else {
+        replacement =
+            plan_text(outcome.replacement, keyboard->alphabet,
+                      static_cast<std::uint8_t>(outcome.target_layout));
+        if (!replacement || replacement->empty() ||
+            outcome.replacement == outcome.original ||
+            !resolve_locked_levels(connection, initial_state->locked_mods,
+                                   keyboard->num_lock_mask,
+                                   keyboard->xkb_map_identity, no_expected,
+                                   *replacement, deadline)) {
+          outcome.rejection_stage = "current_word_text_plan";
+          (void)cleanup_prepared_selection(false);
+          return outcome;
+        }
       }
     }
     remember_position(*initial_editor);

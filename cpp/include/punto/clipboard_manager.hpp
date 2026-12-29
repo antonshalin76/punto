@@ -75,6 +75,13 @@ struct PayloadPublication {
   bool retryable_prewrite_timeout = false;
 };
 
+enum class PayloadRestoreStatus {
+  Restored,
+  AwaitingProof,
+  Retryable,
+  Terminal,
+};
+
 struct PasteReceiptToken {
   Selection selection = Selection::Clipboard;
   std::uint64_t id = 0;
@@ -173,13 +180,19 @@ public:
                        bool allow_prewrite_timeout_retry = false,
                        const SelectionRead *pinned_primary = nullptr,
                        const std::function<bool()> *admit_before_write =
-                           nullptr);
+                           nullptr,
+                       std::optional<bool> allow_post_release_caller_deadline =
+                           std::nullopt);
   [[nodiscard]] bool
   restore_payload_if_generation(Selection sel, std::uint64_t generation,
                                 const SelectionSnapshot &previous);
+  [[nodiscard]] PayloadRestoreStatus
+  restore_payload_if_generation(Selection sel, std::uint64_t generation,
+                                const SelectionSnapshot &previous,
+                                std::chrono::steady_clock::time_point deadline);
   /** The baseline must be retained by the caller BEFORE set_payload_if_owner.
    * Closed publishing connection or owner NONE alone never authorizes this. */
-  [[nodiscard]] bool restore_payload_after_uncertain(
+  [[nodiscard]] PayloadRestoreStatus restore_payload_after_uncertain(
       Selection sel, const PayloadPublication &publication,
       const SelectionSnapshot &previous,
       std::chrono::steady_clock::time_point deadline);
@@ -342,6 +355,8 @@ private:
     std::uint64_t witness_connection_generation = 0;
     std::uint64_t session_generation = 0;
     std::chrono::steady_clock::time_point deadline;
+    std::uint64_t adopted_connection_generation = 0;
+    std::uint64_t adopted_release_generation = 0;
   };
 
   struct PropertyBytes {
@@ -501,9 +516,12 @@ private:
                   PayloadPublication *publication = nullptr,
                   bool allow_prewrite_timeout_retry = false,
                   const SelectionRead *pinned_primary = nullptr,
-                  const std::function<bool()> *admit_before_write = nullptr);
-  [[nodiscard]] bool restore_payload(Selection sel, std::uint64_t generation,
-                                     SelectionPayload payload);
+                  const std::function<bool()> *admit_before_write = nullptr,
+                  bool allow_post_release_caller_deadline = false);
+  [[nodiscard]] PayloadRestoreStatus
+  restore_payload(Selection sel, std::uint64_t generation,
+                  SelectionPayload payload,
+                  std::chrono::steady_clock::time_point deadline);
 
   X11Session *session_ = nullptr;
   std::chrono::milliseconds timeout_;

@@ -201,6 +201,8 @@ public:
   ClipboardResult set_text(Selection sel, std::string_view text);
   [[nodiscard]] ActiveWindowKind active_window_kind();
   [[nodiscard]] std::optional<std::uint32_t> active_client_id();
+  [[nodiscard]] std::optional<std::uint32_t>
+  active_client_id(std::chrono::steady_clock::time_point deadline);
 
   /**
    * Opaque delivery receipt used by EventLoop. It changes only after a text

@@ -58,6 +58,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_extensionless_first_word_in_another_field",
                 "test_extensionless_physical_tab_preserves_next_field_correction",
                 "test_extensionless_automatic_tab_orders_next_field",
+                "test_extensionless_automatic_tab_first_paste_guard_retry",
+                "test_extensionless_automatic_tab_first_paste_guard_retry_unrelated_input_refuses",
                 "test_extensionless_redundant_status_preserves_automatic_tab",
             } else "ghbdtn")
         layout_sources = {
@@ -1033,7 +1035,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
-    def assert_paragraph_case_xinput_refusal(self, stage, expected_text, trigger_key, *, inverse=False):
+    def assert_paragraph_case_xinput_refusal(self, stage, expected_text, trigger_key):
         arm = pathlib.Path("/run", f"punto-e2e-fail-initial-xinput-{stage}")
         consumed = pathlib.Path("/run", f"punto-e2e-initial-xinput-{stage}-fault-consumed")
         unsafe = pathlib.Path("/run/punto-e2e-unsafe-xcb-get-setup-after-xinput-failure")
@@ -1044,12 +1046,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         arm.touch(mode=0o600)
         self.send_chord((gtk.KEY_LEFTCTRL,), key=trigger_key)
         self.pump_until(consumed.exists, f"paragraph XInput {stage} fault consumed")
-        expected_diag = (
-            "Word edit dispatch status=2" if inverse
-            else "Word edit dispatch status=0 rejection_stage=xinput"
-        )
         self.pump_until(
-            lambda: expected_diag in self.full_diagnostic()[diag:],
+            lambda: "Word edit dispatch status=0 rejection_stage=xinput" in self.full_diagnostic()[diag:],
             f"refused paragraph edit on XInput {stage}",
         )
         self.wait_for_fresh_dom(self.browser_state()[-1], f"fresh state after {stage}")
@@ -1058,19 +1056,15 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         slice_diag = self.full_diagnostic()[diag:]
         self.assertNotIn("[punto-e2e] paste_source_validation ", slice_diag)
         self.assertNotIn("[punto-e2e] clipboard_publish ", slice_diag)
-        # Clean pre-stroke refusal on immediate Ctrl+Z lets EventLoop fall back
-        # to NativeUndo (undoing the repaired trailing space, never selecting
-        # the word). Ctrl+Pause leaves the text and caret completely unchanged.
-        after_text = expected_text[:-1] if inverse else expected_text
-        end = len(after_text)
-        self.assertEqual(self.browser_state()[:3], [after_text, end, end])
+        # Clean pre-stroke refusal leaves text and caret completely unchanged
+        # for both Ctrl+Pause and Ctrl+Z after a repaired trailing space.
+        end = len(expected_text)
+        self.assertEqual(self.browser_state()[:3], [expected_text, end, end])
         self.harness.type_word("x")
-        self.pump_until(lambda: self.browser_state()[:3] == [after_text + "x", end + 1, end + 1],
+        self.pump_until(lambda: self.browser_state()[:3] == [expected_text + "x", end + 1, end + 1],
                         f"next key appends after {stage} refusal instead of overwriting")
         self.harness.send_key(gtk.KEY_BACKSPACE)
-        if inverse:
-            self.harness.send_key(gtk.KEY_SPACE)
-        self.pump_until(lambda: self.browser_state()[:3] == [expected_text, len(expected_text), len(expected_text)],
+        self.pump_until(lambda: self.browser_state()[:3] == [expected_text, end, end],
                         f"restore text after {stage} next-key check")
 
     def test_contenteditable_paragraph_case_xinput_refusal(self):
@@ -1093,16 +1087,16 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.wait_word_dispatches(1, "healthy Ctrl+Pause after XInput refusals")
         self.pump_until(lambda: self.browser_state()[:3] == ["before GHBDTN ", 14, 14],
                         "case inverted after recovery")
-        self.assert_paragraph_case_xinput_refusal("barrier", "before GHBDTN ", gtk.KEY_Z, inverse=True)
+        self.assert_paragraph_case_xinput_refusal("barrier", "before GHBDTN ", gtk.KEY_Z)
 
         # Healthy Ctrl+Pause followed by immediate Ctrl+Z inverse refusal on version.
         self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
-        self.wait_word_dispatches(3, "second healthy Ctrl+Pause before inverse version fault")
+        self.wait_word_dispatches(2, "second healthy Ctrl+Pause before inverse version fault")
         self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
                         "case inverted back before inverse version refusal")
-        self.assert_paragraph_case_xinput_refusal("version", "before ghbdtn ", gtk.KEY_Z, inverse=True)
+        self.assert_paragraph_case_xinput_refusal("version", "before ghbdtn ", gtk.KEY_Z)
 
-        self.assertEqual(self.dispatches(), 4)
+        self.assertEqual(self.dispatches(), 2)
         self.assertEqual(self.output_count(gtk.KEY_Z), 0)
         self.assertEqual(self.keyboard_group(), 0)
         self.assert_paragraph_clipboard_restored(clipboard)
@@ -2976,10 +2970,58 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def test_extensionless_automatic_tab_orders_next_field(self):
         self.assert_automatic_tab_orders_next_field()
 
+    def test_extensionless_automatic_tab_first_paste_guard_retry(self):
+        self.assert_automatic_tab_orders_next_field(first_paste_guard_retry=True)
+
+    def test_extensionless_automatic_tab_first_paste_guard_retry_unrelated_input_refuses(self):
+        daemon_pid = self.harness.process.pid
+        clipboard = self.plain_clipboard_snapshot()
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
+                        "source browser word before refused automatic Tab retry")
+        markers = self.arm_first_paste_guard_retry_markers(hold=True, late=False)
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_TAB)
+        self.pump_until(
+            markers["retry_held"].exists,
+            "automatic Tab paste retry boundary held after checked guard release",
+        )
+        self.harness.send_key(gtk.KEY_LEFTSHIFT)
+        markers["release_retry"].touch(mode=0o600)
+        self.pump_until(
+            lambda: "r37_tab_edit status=0 stage=paste_retry_context"
+            in self.full_diagnostic()[diag:],
+            "unrelated buffered input refuses automatic Tab paste retry",
+        )
+        self.pump_until(
+            lambda: self.output_count(gtk.KEY_TAB, 1) == 1
+            and self.output_count(gtk.KEY_TAB, 0) == 1,
+            "original Tab press and release delivered once after refusal",
+        )
+        self.pump_until(
+            lambda: self.browser_state()[:7] == ["ghbdtn", 6, 6, "", 0, 0, "b"],
+            "uncorrected source preserved and single Tab moves focus to field b",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "fresh DOM after refused automatic Tab retry")
+        self.assertFalse(markers["expire"].exists(), "first paste guard fault must be consumed")
+        self.assertTrue(markers["retry"].exists(), "single paste retry handoff must be reached")
+        self.assertFalse(markers["retry_extra"].exists(), "paste retry must run at most once")
+        self.assertNotIn("[punto-e2e] clipboard_publish", self.full_diagnostic()[diag:])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.browser_state()[9], [1, 1])
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertIsNone(self.harness.process.poll())
+        for key in (gtk.KEY_TAB, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
     def test_extensionless_redundant_status_preserves_automatic_tab(self):
         self.assert_automatic_tab_orders_next_field(redundant_status=True)
 
-    def assert_automatic_tab_orders_next_field(self, *, redundant_status=False):
+    def assert_automatic_tab_orders_next_field(self, *, redundant_status=False,
+                                               first_paste_guard_retry=False):
         self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
         self.harness.type_word("ghbdtn")
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
@@ -2996,6 +3038,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.assertEqual(int(after["status_generation"]),
                              int(before["status_generation"]) + 1)
             self.assertEqual(after["config_generation"], before["config_generation"])
+        markers = None
+        if first_paste_guard_retry:
+            markers = self.arm_first_paste_guard_retry_markers(hold=False)
         sent_at = time.monotonic()
         self.harness.send_key(gtk.KEY_TAB)
         self.pump_until(lambda: self.output_count(gtk.KEY_TAB, 1) == 1,
@@ -3007,6 +3052,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.output_count(gtk.KEY_TAB, 0) == 1,
                         "original browser Tab release")
         self.wait_word_dispatches(1, "automatic Tab dispatch")
+        if markers is not None:
+            self.assertFalse(markers["expire"].exists(), "first paste guard fault must be consumed")
+            self.assertTrue(markers["retry"].exists(), "single paste retry handoff must be reached")
+            self.assertFalse(markers["retry_extra"].exists(), "paste retry must run at most once")
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[3:7] == ["а", 1, 1, "b"],
                         "next key uses Russian in destination field")

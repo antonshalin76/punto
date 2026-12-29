@@ -784,6 +784,14 @@ struct ClipboardManagerTestAccess {
     return manager.publication_witness_.get();
   }
 
+  static void
+  set_publication_proof_deadline(ClipboardManager &manager,
+                                 std::chrono::steady_clock::time_point deadline) {
+    if (manager.publication_proof_) {
+      manager.publication_proof_->deadline = deadline;
+    }
+  }
+
   static std::uint64_t outgoing_transfer_id(const ClipboardManager &manager,
                                             xcb_window_t window,
                                             xcb_atom_t property) {
@@ -7784,7 +7792,7 @@ void test_prewrite_timeout_retry_contract() {
     }};
     const auto pub = manager->set_payload_if_owner(
         sel, snapshot->origin, manager->text_payload("replacement"),
-        Clock::now() + 200ms, true);
+        Clock::now() + 200ms, true, nullptr, nullptr, true);
     resume.request_stop();
     resume.join();
     expect(guard::consumed && !guard::held && guard::writes == 1 &&
@@ -7820,7 +7828,7 @@ void test_prewrite_timeout_retry_contract() {
     const auto started = Clock::now();
     const auto pub = manager->set_payload_if_owner(
         sel, snapshot->origin, manager->text_payload("loss-temp"),
-        started + 500ms, true);
+        started + 500ms, true, nullptr, nullptr, true);
     const auto elapsed = Clock::now() - started;
     const auto record = diagnostics.finish();
     const auto owner = xcb_ptr(xcb_get_selection_owner_reply(
@@ -7883,7 +7891,7 @@ void test_prewrite_timeout_retry_contract() {
     }};
     const auto pub = manager->set_payload_if_owner(
         sel, *origin, manager->text_payload("fault-paste"),
-        Clock::now() + 50ms, true);
+        Clock::now() + 50ms, true, nullptr, nullptr, true);
     (void)::kill(server.pid, SIGCONT);
     rescue.join();
     const bool is_set = stage == guard::Stage::SetStop;
@@ -7936,7 +7944,8 @@ void test_prewrite_timeout_retry_contract() {
     const auto started = Clock::now();
     const auto pub = manager->set_payload_if_owner(
         sel, *origin, manager->text_payload("regrab-new"),
-        started + (past_caller_deadline ? 50ms : 200ms), true);
+        started + (past_caller_deadline ? 50ms : 200ms), true, nullptr,
+        nullptr, true);
     const auto elapsed = Clock::now() - started;
     (void)::kill(server.pid, SIGCONT);
     rescue.request_stop();
@@ -8574,6 +8583,220 @@ void test_prewrite_timeout_retry_contract() {
       guard::reset();
     }
     xcb_disconnect(peer.value);
+  }
+
+  // 9f. Explicit post-release caller-deadline opt-in only: prewrite retry
+  // alone keeps the 10ms post-release cap (no implicit OR), while still
+  // allowing conditional prewrite readmission on GrabStop.
+  for (const auto stage : {guard::Stage::GrabStop, guard::Stage::SetStop,
+                           guard::Stage::ReleaseStop}) {
+    auto manager = raw_manager(server.display.c_str(), 2);
+    expect(manager->set_text(sel, "explicit-optin-base") ==
+               punto::ClipboardResult::Ok,
+           "baseline for explicit post-release opt-in");
+    const auto snapshot = manager->capture_payload(sel, Clock::now() + 200ms);
+    expect(snapshot.has_value(), "snapshot for explicit post-release opt-in");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = stage;
+    guard::server = server.pid;
+    std::jthread resume{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested())
+        std::this_thread::sleep_for(100us);
+      if (guard::stopped.load()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto pub = manager->set_payload_if_owner(
+        sel, snapshot->origin, manager->text_payload("explicit-optin-temp"),
+        Clock::now() + 200ms, true);
+    (void)::kill(server.pid, SIGCONT);
+    resume.request_stop();
+    resume.join();
+    const bool is_grab = stage == guard::Stage::GrabStop;
+    expect(guard::consumed && !guard::held && pub.submitted == !is_grab &&
+               !pub.completed && !pub.confirmed_past_guard_deadline &&
+               pub.retryable_prewrite_timeout == is_grab &&
+               manager->is_open() == is_grab &&
+               guard::writes == (is_grab ? 0U : 1U),
+           "prewrite retry alone does not implicitly opt into post-release "
+           "caller deadline");
+    guard::reset();
+  }
+
+  // 9g. Session peer copy before observer creation: stale expected refuses
+  // without retaining an unproven observer, then fresh peer identity publishes
+  // on the first attempt.
+  for (const bool lose : {false, true}) {
+    SessionFixture session_fixture{server.display};
+    punto::ClipboardManager manager{*session_fixture.session, 10ms};
+    expect(manager.open(Clock::now() + 200ms), "open session manager");
+    punto::ClipboardManager other{*session_fixture.session, 100ms};
+    expect(other.open(Clock::now() + 200ms), "open peer");
+    expect(manager.set_text(sel, "session-orig") == punto::ClipboardResult::Ok,
+           "own session baseline");
+    const auto saved = manager.capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload, "capture session baseline");
+    expect(other.set_text(sel, "peer") == punto::ClipboardResult::Ok,
+           "own peer generation");
+    guard::reset(Access::connection(manager));
+    guard::count_all_writes = true;
+    if (lose) {
+      const auto blocked = manager.set_payload_if_owner(
+          sel, saved->origin, manager.text_payload("old"),
+          Clock::now() + 200ms, true);
+      expect(!blocked.submitted && !blocked.completed && guard::writes == 0 &&
+                 Access::witness(manager) == nullptr && manager.is_open(),
+             "stale expected refuses without submitting or retaining unproven "
+             "observer");
+    }
+    const auto current =
+        manager.get_selection_identity(sel, Clock::now() + 200ms);
+    expect(current && current->owner != saved->origin.owner,
+           "fresh peer identity");
+    const auto pub = manager.set_payload_if_owner(
+        sel, *current, manager.text_payload("new"), Clock::now() + 200ms, true);
+    expect(pub.submitted && pub.completed && guard::writes == 1 &&
+               manager.is_open() &&
+               manager.get_text(sel) == std::optional<std::string>{"new"},
+           "fresh peer identity publishes on first attempt");
+    guard::reset();
+  }
+
+  // 9h. Live proven generation vs disconnected proof expiry without sleeps:
+  // live restore admits a fresh intent even when the prior proof expired,
+  // pre-submission failure retains original expiry without extending
+  // disconnected recovery, and post-submission disconnect recovers via the
+  // fresh restore proof.
+  {
+    SessionFixture session_fixture{server.display};
+    punto::ClipboardManager manager{*session_fixture.session, 10ms};
+    expect(manager.open(Clock::now() + 200ms),
+           "open session manager for live expired proof restore");
+    expect(manager.set_text(sel, "expired-live-base") ==
+               punto::ClipboardResult::Ok,
+           "baseline for live expired proof restore");
+    const auto saved = manager.capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload, "capture live expired proof baseline");
+    const auto pub = manager.set_payload_if_owner(
+        sel, saved->origin, manager.text_payload("expired-live-temp"),
+        Clock::now() + 200ms, true, nullptr, nullptr, true);
+    expect(pub.submitted && pub.completed && manager.is_open(),
+           "publish before expiring live proof");
+    Access::set_publication_proof_deadline(manager, Clock::now() - 1ms);
+    expect(manager.restore_payload_if_generation(sel, pub.generation, *saved,
+                                                 Clock::now() + 200ms) ==
+               punto::PayloadRestoreStatus::Restored &&
+               Access::witness(manager) == nullptr &&
+               manager.get_text(sel) ==
+                   std::optional<std::string>{"expired-live-base"},
+           "live proven generation restores even after prior proof expired");
+  }
+  {
+    SessionFixture session_fixture{server.display};
+    punto::ClipboardManager manager{*session_fixture.session, 10ms};
+    expect(manager.open(Clock::now() + 200ms),
+           "open session manager for pre-submission expired proof retention");
+    expect(manager.set_text(sel, "pre-sub-base") == punto::ClipboardResult::Ok,
+           "baseline for pre-submission expired proof retention");
+    const auto saved = manager.capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload,
+           "capture baseline for pre-submission expired proof retention");
+    const auto pub = manager.set_payload_if_owner(
+        sel, saved->origin, manager.text_payload("pre-sub-temp"),
+        Clock::now() + 200ms, true, nullptr, nullptr, true);
+    expect(pub.submitted && pub.completed && manager.is_open(),
+           "publish before pre-submission expired proof test");
+    Access::set_publication_proof_deadline(manager, Clock::now() - 1ms);
+    // Transient pre-write GrabStop keeps live manager Retryable.
+    guard::reset(Access::connection(manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    std::jthread resume1{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested())
+        std::this_thread::sleep_for(100us);
+      if (guard::stopped.load()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto retryable = manager.restore_payload_if_generation(
+        sel, pub.generation, *saved, Clock::now() + 200ms);
+    (void)::kill(server.pid, SIGCONT);
+    resume1.request_stop();
+    resume1.join();
+    expect(guard::consumed && guard::writes == 0 && manager.is_open() &&
+               retryable == punto::PayloadRestoreStatus::Retryable,
+           "live restore with expired prior proof stays Retryable on transient "
+           "GrabStop");
+    // Pre-submission disconnect past caller deadline retains expired original
+    // proof and refuses disconnected recovery (no expiry extension).
+    guard::reset(Access::connection(manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    std::jthread rescue2{[pid = server.pid] {
+      std::this_thread::sleep_for(120ms);
+      (void)::kill(pid, SIGCONT);
+    }};
+    const auto disconnected = manager.restore_payload_if_generation(
+        sel, pub.generation, *saved, Clock::now() + 35ms);
+    (void)::kill(server.pid, SIGCONT);
+    rescue2.join();
+    expect(guard::consumed && guard::writes == 0 && !manager.is_open() &&
+               disconnected == punto::PayloadRestoreStatus::Terminal,
+           "pre-submission disconnect retains expired original proof without "
+           "extending disconnected recovery");
+    guard::reset();
+    expect(manager.restore_payload_after_uncertain(sel, pub, *saved,
+                                                   Clock::now() + 200ms) ==
+               punto::PayloadRestoreStatus::Terminal,
+           "expired disconnected uncertain restore returns Terminal");
+  }
+  {
+    SessionFixture session_fixture{server.display};
+    punto::ClipboardManager manager{*session_fixture.session, 10ms};
+    expect(manager.open(Clock::now() + 200ms),
+           "open session manager for post-submission fresh restore proof");
+    expect(manager.set_text(sel, "post-sub-base") == punto::ClipboardResult::Ok,
+           "baseline for post-submission fresh restore proof");
+    const auto saved = manager.capture_payload(sel, Clock::now() + 200ms);
+    expect(saved && saved->payload,
+           "capture baseline for post-submission fresh restore proof");
+    const auto pub = manager.set_payload_if_owner(
+        sel, saved->origin, manager.text_payload("post-sub-temp"),
+        Clock::now() + 200ms, true, nullptr, nullptr, true);
+    expect(pub.submitted && pub.completed && manager.is_open(),
+           "publish before post-submission fresh restore proof");
+    Access::set_publication_proof_deadline(manager, Clock::now() - 1ms);
+    guard::reset(Access::connection(manager));
+    guard::stage = guard::Stage::SetStop;
+    guard::server = server.pid;
+    const auto submitted_disconnect = manager.restore_payload_if_generation(
+        sel, pub.generation, *saved, Clock::now() + 35ms);
+    (void)::kill(server.pid, SIGCONT);
+    expect(guard::consumed && guard::writes == 1 && !manager.is_open() &&
+               submitted_disconnect ==
+                   punto::PayloadRestoreStatus::AwaitingProof,
+           "post-submission disconnect keeps fresh restore proof as "
+           "AwaitingProof");
+    guard::reset();
+    const auto recovery_deadline = Clock::now() + 300ms;
+    auto recovered = punto::PayloadRestoreStatus::AwaitingProof;
+    while (recovered == punto::PayloadRestoreStatus::AwaitingProof &&
+           Clock::now() < recovery_deadline) {
+      recovered = manager.restore_payload_after_uncertain(sel, pub, *saved,
+                                                          recovery_deadline);
+      if (recovered == punto::PayloadRestoreStatus::AwaitingProof) {
+        std::this_thread::sleep_for(2ms);
+      }
+    }
+    expect(recovered == punto::PayloadRestoreStatus::Restored &&
+               manager.is_open() &&
+               manager.get_text(sel) ==
+                   std::optional<std::string>{"post-sub-base"},
+           "fresh restore proof completes uncertain recovery after live "
+           "submission");
   }
 }
 

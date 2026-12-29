@@ -2633,7 +2633,7 @@ bool ClipboardManager::publish_payload(
       return std::nullopt;
     auto read_deadline = release ? post_release_deadline() : deadline;
     const bool nonclosing_prewrite_timeout =
-        !release && post_release_uses_caller_deadline;
+        !release && (post_release_uses_caller_deadline || retry_eligible);
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     if (retry_eligible && punto_e2e_expire_first_paste_guard()) {
       read_deadline = std::chrono::steady_clock::now();
@@ -2899,6 +2899,8 @@ ClipboardManager::prepare_publication_witness(
       std::chrono::steady_clock::now() >= publication_proof_->deadline)
     return WitnessPreparation::Terminal;
   std::uint64_t session_generation = 0;
+  std::unique_ptr<ClipboardManager> candidate_observer;
+  ClipboardManager *observer = publication_witness_.get();
   if (session_) {
     auto lease = session_->acquire_write_lease();
     if (!lease || !lease->valid())
@@ -2909,28 +2911,27 @@ ClipboardManager::prepare_publication_witness(
     if (publication_proof_ &&
         publication_proof_->session_generation != session_generation)
       return WitnessPreparation::Terminal;
-    if (!publication_witness_ || !publication_witness_->is_open()) {
-      auto observer = std::make_unique<ClipboardManager>(*session_, timeout_);
-      if (!observer->initialize_connection(
+    if (!observer || !observer->is_open()) {
+      candidate_observer =
+          std::make_unique<ClipboardManager>(*session_, timeout_);
+      if (!candidate_observer->initialize_connection(
               lease->open_bounded_connection(deadline), deadline, false)) {
         return lease->valid() ? WitnessPreparation::Retryable
                               : WitnessPreparation::Terminal;
       }
-      observer->connection_session_generation_ = session_generation;
-      auto &baseline = observer->selection_state(sel);
+      candidate_observer->connection_session_generation_ = session_generation;
+      auto &baseline = candidate_observer->selection_state(sel);
       baseline.observed_owner = expected.owner;
       baseline.observed_selection_timestamp = expected.selection_timestamp;
       baseline.baseline_initialized = true;
-      publication_witness_ = std::move(observer);
+      observer = candidate_observer.get();
     }
   }
-  if (!publication_witness_ || !publication_witness_->is_open())
+  if (!observer || !observer->is_open())
     return WitnessPreparation::Terminal;
-  const auto current =
-      publication_witness_->get_selection_identity(sel, deadline);
+  const auto current = observer->get_selection_identity(sel, deadline);
   if (!current) {
-    if (!session_ &&
-        (!publication_witness_ || !publication_witness_->is_open()))
+    if (!session_ && (!observer || !observer->is_open()))
       return WitnessPreparation::Terminal;
     return WitnessPreparation::Retryable;
   }
@@ -2947,6 +2948,9 @@ ClipboardManager::prepare_publication_witness(
                           : std::chrono::steady_clock::now() + kTransferBudget;
   if (std::chrono::steady_clock::now() >= expiry)
     return WitnessPreparation::Terminal;
+  if (candidate_observer) {
+    publication_witness_ = std::move(candidate_observer);
+  }
   publication_proof_ = PublicationProof{id,
                                         sel,
                                         window_,
@@ -2995,13 +2999,11 @@ PayloadPublication ClipboardManager::set_payload_if_owner(
     punto_e2e_before_paste_retry_guard();
   }
 #endif
-  const bool post_release_caller_deadline =
-      allow_post_release_caller_deadline || allow_prewrite_timeout_retry;
   (void)publish_payload(sel, std::move(payload), expected.selection_timestamp,
                         deadline, PublishPhase::SetPayload, &expected,
                         &publication, allow_prewrite_timeout_retry,
                         pinned_primary, admit_before_write,
-                        post_release_caller_deadline);
+                        allow_post_release_caller_deadline);
   if (!publication.submitted)
     cancel_publication_witness(publication);
   return publication;
@@ -3336,20 +3338,17 @@ PayloadRestoreStatus ClipboardManager::restore_payload(
   std::uint64_t active_witness_id = 0;
   if (publication_proof_ && publication_proof_->selection == sel) {
     const auto id = publication_proof_->id;
-    const bool original_expired =
-        std::chrono::steady_clock::now() >= publication_proof_->deadline;
     if (session_ &&
         publication_proof_->session_generation !=
             connection_session_generation_) {
       return PayloadRestoreStatus::Terminal;
     }
-    if (original_expired) {
-      // The live generation above admits a NEW restore intent. The expired
-      // proof never admits closed-connection recovery or a paste retry.
-      publication_proof_.reset();
-    }
+    // Live generation validation admits a fresh restore intent regardless of
+    // earlier publication-proof expiry. Retain original_proof only for failure
+    // before submission without extending disconnected recovery.
+    publication_proof_.reset();
     const auto prepared =
-        prepare_publication_witness(sel, current, deadline, true);
+        prepare_publication_witness(sel, current, deadline, false);
     if (prepared != WitnessPreparation::Ready || !publication_proof_) {
       publication_proof_ = original_proof;
       if (!is_open()) {
@@ -3357,10 +3356,6 @@ PayloadRestoreStatus ClipboardManager::restore_payload(
       }
       if (!state.owns || state.generation != expected_generation ||
           prepared == WitnessPreparation::Terminal) {
-        return PayloadRestoreStatus::Terminal;
-      }
-      if (!original_expired &&
-          std::chrono::steady_clock::now() >= original_proof->deadline) {
         return PayloadRestoreStatus::Terminal;
       }
       if (session_) {
@@ -3630,10 +3625,14 @@ ActiveWindowKind ClipboardManager::active_window_kind() {
 }
 
 std::optional<std::uint32_t> ClipboardManager::active_client_id() {
-  if (!is_open()) {
+  return active_client_id(std::chrono::steady_clock::now() + timeout_);
+}
+
+std::optional<std::uint32_t> ClipboardManager::active_client_id(
+    std::chrono::steady_clock::time_point deadline) {
+  if (!is_open() || std::chrono::steady_clock::now() >= deadline) {
     return std::nullopt;
   }
-  const auto deadline = std::chrono::steady_clock::now() + timeout_;
   const auto active = active_window(deadline);
   if (!active) {
     return std::nullopt;

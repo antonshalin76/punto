@@ -837,11 +837,45 @@ int EventLoop::run() {
           if (stop_requested_.load(std::memory_order_relaxed) ||
               macro_input_eof_ ||
               (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()) ||
-              !pending_events_.empty() || input_frame_size_ != 0 ||
-              !read_frame_events_.empty() || held_keys_.any() || pause_down_ ||
-              modifiers_.any_ctrl() || modifiers_.any_shift() ||
+              pending_events_.size() >= kMacroEventCapacity ||
+              input_frame_size_ != 0 || !read_frame_events_.empty() ||
+              pause_down_ || modifiers_.any_ctrl() || modifiers_.any_shift() ||
               modifiers_.any_alt() || modifiers_.any_meta())
             return false;
+          if (held_tab_ && macro_active_) {
+            if (!held_keys_.test(KEY_TAB) || held_keys_.count() != 1U)
+              return false;
+            if (!pending_events_.empty()) {
+              bool saw_msc = false;
+              bool saw_release = false;
+              bool saw_syn = false;
+              for (const auto &ev : pending_events_) {
+                if (saw_syn)
+                  return false;
+                if (ev.type == EV_MSC && ev.code == MSC_SCAN) {
+                  if (saw_msc || saw_release)
+                    return false;
+                  saw_msc = true;
+                } else if (ev.type == EV_KEY && ev.code == KEY_TAB &&
+                           ev.value == 0) {
+                  if (saw_release)
+                    return false;
+                  saw_release = true;
+                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT &&
+                           ev.value == 0) {
+                  if (!saw_release)
+                    return false;
+                  saw_syn = true;
+                } else {
+                  return false;
+                }
+              }
+              if (!saw_release || !saw_syn)
+                return false;
+            }
+          } else if (!pending_events_.empty() || held_keys_.any()) {
+            return false;
+          }
           pollfd input{STDIN_FILENO, POLLIN, 0};
           return ::poll(&input, 1, 0) == 0;
         });
@@ -3238,6 +3272,8 @@ void EventLoop::complete_word_edit(const WordEditRequest &request,
                                     outcome.editor_token,
                                     outcome.replacement_keys,
                                     outcome.replacement_position};
+    undo_request_->single_paste_selection = outcome.single_paste_selection;
+    undo_request_->repaired_trimmed_space = outcome.repaired_trimmed_space;
     undo_exclusion_key_ =
         task_id && !outcome.terminal_history && !outcome.editor_token.empty()
             ? exclusion_key
@@ -3384,7 +3420,7 @@ void EventLoop::process_pending_word_edit() {
                                              std::memory_order_relaxed);
   if (undo && learned_word.empty() &&
       outcome.status == WordEditStatus::Rejected &&
-      outcome.allow_native_undo_fallback &&
+      !request.repaired_trimmed_space && outcome.allow_native_undo_fallback &&
       outcome.rejection_stage != "inverse_editor_changed" &&
       request.expected_position &&
       !request.expected_position->object.empty() &&
@@ -3392,18 +3428,23 @@ void EventLoop::process_pending_word_edit() {
       request.expected_position->caret >= 0 &&
       request.expected_position->caret <=
           std::numeric_limits<std::int32_t>::max() &&
-      !request.expected_editor_token.empty() && keyboard_observation_) {
-    WordEditRequest fallback{{},
-                             {},
-                             -1,
-                             keyboard_observation_->group,
-                             keyboard_observation_->session_generation,
-                             WordEditOperation::NativeUndo,
-                             keyboard_observation_->focus_window,
-                             keyboard_observation_->locked_mods,
-                             true,
-                             0,
-                             std::nullopt};
+      !request.expected_editor_token.empty() && keyboard_observation_ &&
+      keyboard_observation_->session_generation == request.session_generation &&
+      (request.expected_focus == 0 ||
+       keyboard_observation_->focus_window == request.expected_focus)) {
+    WordEditRequest fallback{
+        {},
+        {},
+        -1,
+        keyboard_observation_->group,
+        request.session_generation,
+        WordEditOperation::NativeUndo,
+        request.expected_focus != 0 ? request.expected_focus
+                                    : keyboard_observation_->focus_window,
+        keyboard_observation_->locked_mods,
+        true,
+        0,
+        std::nullopt};
     fallback.expected_editor_token = request.expected_editor_token;
     fallback.expected_position = request.expected_position;
     outcome = word_editor_->execute(fallback);

@@ -5081,14 +5081,21 @@ class EventLoopGtkE2E(unittest.TestCase):
         prefix: str,
         typed_word: str,
         trigger: str,
-        stale_caret: int,
-        stale_count: int,
+        stale_caret: int | None = None,
+        stale_count: int | None = None,
+        stale_samples: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
         expect_text: str | None,
         expect_stage: bytes | None = None,
     ) -> None:
         import gi
         gi.require_version("Atk", "1.0")
         from gi.repository import Atk
+
+        if stale_samples is not None:
+            samples = tuple((int(caret), int(count)) for caret, count in stale_samples)
+        else:
+            assert stale_caret is not None and stale_count is not None
+            samples = ((stale_caret, stale_count),)
 
         if not hasattr(type(self), "_typing_span_entry"):
             class TypingSpanAccessible(Gtk.EntryAccessible, Atk.Text):
@@ -5101,9 +5108,10 @@ class EventLoopGtkE2E(unittest.TestCase):
                     if (widget.armed and widget.get_text() == widget.expected_text
                             and widget.get_position() == widget.final_position
                             and not widget.get_selection_bounds()
-                            and widget.stale_caret_reads < widget.stale_limit):
+                            and widget.stale_caret_reads < len(widget.stale_samples)):
+                        value = widget.stale_samples[widget.stale_caret_reads][0]
                         widget.stale_caret_reads += 1
-                        return widget.stale_caret
+                        return value
                     return widget.get_position()
 
                 def do_get_character_count(self):
@@ -5113,9 +5121,10 @@ class EventLoopGtkE2E(unittest.TestCase):
                     if (widget.armed and widget.get_text() == widget.expected_text
                             and widget.get_position() == widget.final_position
                             and not widget.get_selection_bounds()
-                            and widget.stale_count_reads < widget.stale_caret_reads):
+                            and widget.stale_count_reads < len(widget.stale_samples)):
+                        value = widget.stale_samples[widget.stale_count_reads][1]
                         widget.stale_count_reads += 1
-                        return widget.stale_count
+                        return value
                     return len(widget.get_text())
 
             class TypingSpanEntry(Gtk.Entry):
@@ -5131,9 +5140,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.entry.armed = False
         self.entry.expected_text = expected_text
         self.entry.final_position = final_position
-        self.entry.stale_caret = stale_caret
-        self.entry.stale_count = stale_count
-        self.entry.stale_limit = 1
+        self.entry.stale_samples = samples
         self.entry.stale_caret_reads = 0
         self.entry.stale_count_reads = 0
         self.window.add(self.entry)
@@ -5158,8 +5165,8 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.harness.send_key(KEY_PAUSE)
         if expect_text is not None:
             self.wait_word_dispatches(1, "in-job typing span transition succeeds")
-            self.assertEqual(self.entry.stale_caret_reads, 1)
-            self.assertEqual(self.entry.stale_count_reads, 1)
+            self.assertEqual(self.entry.stale_caret_reads, len(samples))
+            self.assertEqual(self.entry.stale_count_reads, len(samples))
             self.assertEqual(self.entry.get_text(), expect_text)
             self.assertEqual(self.entry.get_position(), len(expect_text))
             self.assertEqual(self.keyboard_group(), 1)
@@ -5175,8 +5182,8 @@ class EventLoopGtkE2E(unittest.TestCase):
                 and self.stats_fields()[1]["pending_words"] == "0",
                 "analysis drained after typing span refusal",
             )
-            self.assertEqual(self.entry.stale_caret_reads, 1)
-            self.assertEqual(self.entry.stale_count_reads, 1)
+            self.assertEqual(self.entry.stale_caret_reads, len(samples))
+            self.assertEqual(self.entry.stale_count_reads, len(samples))
             self.assertEqual(int(self.stats_fields()[1]["word_dispatches"]), 0)
             self.assertEqual(self.entry.get_text(), expected_text)
             self.assertEqual(self.entry.get_position(), final_position)
@@ -5251,6 +5258,225 @@ class EventLoopGtkE2E(unittest.TestCase):
             stale_count=6,
             expect_text=None,
             expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_auto_allows_delayed_space_lone_settle_in_first_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 7),),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_delayed_space_lone_settle_across_observations(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 7), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_delayed_space_lone_settle_in_second_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 7), (6, 7), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_delayed_space_opening_and_settle_in_first_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_delayed_space_opening_and_settle_in_second_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (6, 6), (6, 6), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_delayed_space_split_across_observations(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (6, 6), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_delayed_space_opened_in_first_settled_across_join(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (6, 7), (6, 7), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_delayed_space_opened_in_first_settled_in_second(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (6, 7), (6, 7), (6, 7), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_growth_before_delayed_space_in_first_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((4, 4), (6, 6), (6, 6), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_allows_growth_before_delayed_space_across_observations(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((4, 4), (5, 5), (5, 5), (5, 5), (6, 6), (6, 7)),
+            expect_text="привет ",
+        )
+
+    def test_auto_refuses_preexisting_gap_growth_then_settle_in_first_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((5, 6), (6, 7)),
+            expect_text=None,
+            expect_stage=b"editor_context",
+        )
+
+    def test_auto_refuses_preexisting_gap_growth_then_settle_across_join(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((5, 6), (6, 7), (6, 7), (6, 7)),
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_auto_refuses_preexisting_gap_growth_in_join_then_settle_in_second(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((5, 6), (5, 6), (6, 7)),
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_auto_refuses_preexisting_gap_growth_in_first_then_settle_in_second(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((5, 6), (6, 7), (6, 7), (6, 7), (6, 7)),
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_auto_refuses_unresolved_delayed_space_gap_opened_in_first(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (6, 7), (6, 7), (6, 7), (6, 7), (6, 7)),
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_auto_refuses_unresolved_delayed_space_gap_opened_in_second(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (6, 6), (6, 6), (6, 7), (6, 7), (6, 7)),
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_pause_refuses_delayed_space_opening_in_first_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_samples=((5, 5), (5, 6)),
+            expect_text=None,
+            expect_stage=b"current_word_caret_not_ready",
+        )
+
+    def test_pause_refuses_delayed_space_split_across_observations(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_samples=((5, 5), (5, 5), (5, 6)),
+            expect_text=None,
+            expect_stage=b"current_word_caret_not_ready",
+        )
+
+    def test_auto_refuses_growth_after_delayed_space_settle_in_first_observation(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="before ",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((12, 12), (12, 13), (13, 13)),
+            expect_text=None,
+            expect_stage=b"editor_context",
+        )
+
+    def test_auto_refuses_growth_after_delayed_space_settle_across_observations(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="before ",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((12, 12), (12, 13), (13, 13), (13, 13)),
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_auto_refuses_delayed_space_over_typed_bound(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="before ",
+            typed_word="ghbdtn",
+            trigger="auto",
+            stale_samples=((6, 6), (13, 13), (13, 13), (13, 14)),
+            expect_text=None,
+            expect_stage=b"auto_caret_not_ready",
+        )
+
+    def test_pause_refuses_cumulative_typing_span_over_typed_bound(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="before ",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_samples=((6, 6), (9, 9), (9, 9), (9, 9), (9, 9)),
+            expect_text=None,
+            expect_stage=b"current_word_caret_not_ready",
+        )
+
+    def test_pause_allows_cumulative_typing_span_within_typed_bound(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="before ",
+            typed_word="ghbdtn",
+            trigger="pause",
+            stale_samples=((7, 7), (9, 9), (9, 9), (9, 9), (9, 9)),
+            expect_text="before привет",
         )
 
     def test_auto_preserves_editor_initial_capital_and_inverse(self) -> None:

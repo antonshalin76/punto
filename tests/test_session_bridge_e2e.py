@@ -858,11 +858,11 @@ def peer_rebind_and_body_check(socket_path: str, helper_id: str,
         span = c1.call_sync(
             None, PEER_PATH, PEER_IFACE, "ObserveTypingSpan",
             GLib.Variant("(sutsiis)", args),
-            GLib.VariantType("(ustssottuiiiiissiii)"),
+            GLib.VariantType("(ustssottuiiiiissiiiy)"),
             Gio.DBusCallFlags.NONE, 300, None).unpack()
         if (span[0] != expected or span[1] != helper_id or
                 span[14] or span[15] or span[16] != -1 or span[17] != -1 or
-                span[18] != -1):
+                span[18] != -1 or span[19] != 0):
             raise RuntimeError(f"ObserveTypingSpan mismatch for {args!r}: {span!r}")
     for method in ("ObserveTypingPosition", "ObserveTypingSpan"):
         try:

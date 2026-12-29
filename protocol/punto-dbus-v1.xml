@@ -248,6 +248,7 @@
       <arg name="character_count" type="i" direction="out"/>
       <arg name="initial_caret" type="i" direction="out"/>
       <arg name="initial_character_count" type="i" direction="out"/>
+      <arg name="typing_gap_opened" type="y" direction="out"/>
     </method>
     <method name="ObserveWord">
       <arg name="helper_instance" type="s" direction="in"/>

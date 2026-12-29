@@ -91,12 +91,12 @@ GVariant *AccessibleObservation::wire(std::string_view helper,
   if (scope == AccessibleScope::TypingPosition) {
     if (include_typing_span)
       return g_variant_new(
-          "(ustssottuiiiiissiii)", static_cast<guint>(status), identity.c_str(),
-          bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
-          focus_generation, observed_us, provider_pid, caret, selection_start,
-          selection_end, range.start, range.end, range.sha256.c_str(),
-          token.c_str(), character_count, initial_caret,
-          initial_character_count);
+          "(ustssottuiiiiissiiiy)", static_cast<guint>(status),
+          identity.c_str(), bus_epoch, registry_owner.c_str(), provider.c_str(),
+          object.c_str(), focus_generation, observed_us, provider_pid, caret,
+          selection_start, selection_end, range.start, range.end,
+          range.sha256.c_str(), token.c_str(), character_count, initial_caret,
+          initial_character_count, static_cast<guchar>(typing_gap_opened));
     return g_variant_new(
         "(ustssottuiiiiissii)", static_cast<guint>(status), identity.c_str(),
         bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
@@ -180,10 +180,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   std::vector<NativePart> native_parts;
   std::string word_block;
   Meta block_parent;
-  enum class TypingTransition { None, Growth, SingleStepSettle };
   std::optional<Meta> pinned_meta;
   std::optional<Meta> settled_typing_meta;
-  TypingTransition typing_transition = TypingTransition::None;
+  TypingTrajectory typing_trajectory;
   std::string pinned_path;
   std::optional<bool> pinned_native_selection;
   std::vector<Meta> pinned_native_part_meta;
@@ -194,40 +193,16 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            meta.caret <= meta.count && meta.start == meta.caret &&
            meta.end == meta.caret;
   }
-  bool coherent_typing_growth(const Meta &from, const Meta &to) const {
-    if (request.scope != AccessibleScope::TypingPosition ||
-        !request.include_typing_span || request.expected_range ||
-        !collapsed_typing_meta(from) || !collapsed_typing_meta(to))
-      return false;
-    const std::int64_t caret_delta =
-        static_cast<std::int64_t>(to.caret) - from.caret;
-    const std::int64_t count_delta =
-        static_cast<std::int64_t>(to.count) - from.count;
-    return caret_delta > 0 && caret_delta == count_delta;
-  }
-  bool single_step_typing_settle(const Meta &from, const Meta &to) const {
-    return request.scope == AccessibleScope::TypingPosition &&
-           !request.expected_range && collapsed_typing_meta(from) &&
-           collapsed_typing_meta(to) && from.count > 0 &&
-           to.count == from.count &&
-           static_cast<std::int64_t>(from.caret) ==
-               static_cast<std::int64_t>(from.count) - 1 &&
-           to.caret == to.count;
-  }
   bool accept_typing_transition(const Meta &from, const Meta &to) {
     if (from == to)
       return true;
-    if (typing_transition != TypingTransition::SingleStepSettle &&
-        coherent_typing_growth(from, to)) {
-      typing_transition = TypingTransition::Growth;
-      return true;
-    }
-    if (typing_transition == TypingTransition::None &&
-        single_step_typing_settle(from, to)) {
-      typing_transition = TypingTransition::SingleStepSettle;
-      return true;
-    }
-    return false;
+    if (request.scope != AccessibleScope::TypingPosition ||
+        request.expected_range || !collapsed_typing_meta(from) ||
+        !collapsed_typing_meta(to))
+      return false;
+    const bool allow_span = request.include_typing_span;
+    return typing_trajectory.step(from.caret, from.count, to.caret, to.count,
+                                  allow_span, allow_span, true);
   }
   bool pinned_flat_nonempty_range() const {
     return request.scope == AccessibleScope::Range && !request.expected_range &&
@@ -938,55 +913,80 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
            callback(number);
          });
   }
-  void metadata(std::function<void(Meta)> callback, std::string path = {}) {
+  void text_position(const std::string &path,
+                     std::function<void(gint, gint)> callback) {
     auto self = shared_from_this();
-    if (path.empty())
-      path = observation.object;
+    if (request.scope == AccessibleScope::TypingPosition &&
+        request.include_typing_span && !request.expected_range) {
+      call(state->bus, observation.provider, path.c_str(), kProperties,
+           "GetAll", g_variant_new("(s)", kText), "(a{sv})",
+           [self, callback = std::move(callback)](GVariant *reply) {
+             GVariant *dictionary = g_variant_get_child_value(reply, 0);
+             gint caret = -1;
+             gint count = -1;
+             const bool valid =
+                 g_variant_lookup(dictionary, "CaretOffset", "i", &caret) &&
+                 g_variant_lookup(dictionary, "CharacterCount", "i", &count);
+             g_variant_unref(dictionary);
+             if (!valid) {
+               self->finish(AccessibleStatus::Unknown);
+               return;
+             }
+             callback(caret, count);
+           });
+      return;
+    }
     text_property(
         path, "CaretOffset",
         [self, path, callback = std::move(callback)](gint caret) {
           self->text_property(
               path, "CharacterCount",
-              [self, path, caret, callback](gint count) {
-                Meta meta;
-                meta.caret = caret;
-                meta.count = count;
-                const bool valid =
-                    meta.count >= 0 &&
-                    meta.caret >= (path == self->observation.object ? 0 : -1) &&
-                    meta.count >= meta.caret;
-                if (!valid) {
-                  self->finish(AccessibleStatus::Unknown);
+              [caret, callback](gint count) { callback(caret, count); });
+        });
+  }
+  void metadata(std::function<void(Meta)> callback, std::string path = {}) {
+    auto self = shared_from_this();
+    if (path.empty())
+      path = observation.object;
+    text_position(
+        path,
+        [self, path, callback = std::move(callback)](gint caret, gint count) {
+          Meta meta;
+          meta.caret = caret;
+          meta.count = count;
+          const bool valid =
+              meta.count >= 0 &&
+              meta.caret >= (path == self->observation.object ? 0 : -1) &&
+              meta.count >= meta.caret;
+          if (!valid) {
+            self->finish(AccessibleStatus::Unknown);
+            return;
+          }
+          self->call(
+              self->state->bus, self->observation.provider, path.c_str(), kText,
+              "GetNSelections", nullptr, "(i)",
+              [self, path, meta, callback](GVariant *value) mutable {
+                g_variant_get(value, "(i)", &meta.selections);
+                if (meta.selections == 0) {
+                  meta.start = meta.end = meta.caret;
+                  callback(meta);
+                  return;
+                }
+                if (meta.selections != 1) {
+                  self->finish(AccessibleStatus::Unavailable);
                   return;
                 }
                 self->call(
                     self->state->bus, self->observation.provider, path.c_str(),
-                    kText, "GetNSelections", nullptr, "(i)",
-                    [self, path, meta, callback](GVariant *value) mutable {
-                      g_variant_get(value, "(i)", &meta.selections);
-                      if (meta.selections == 0) {
-                        meta.start = meta.end = meta.caret;
-                        callback(meta);
+                    kText, "GetSelection", g_variant_new("(i)", 0), "(ii)",
+                    [self, meta, callback](GVariant *value) mutable {
+                      g_variant_get(value, "(ii)", &meta.start, &meta.end);
+                      if (meta.start < 0 || meta.end < meta.start ||
+                          meta.end > meta.count) {
+                        self->finish(AccessibleStatus::Unknown);
                         return;
                       }
-                      if (meta.selections != 1) {
-                        self->finish(AccessibleStatus::Unavailable);
-                        return;
-                      }
-                      self->call(
-                          self->state->bus, self->observation.provider,
-                          path.c_str(), kText, "GetSelection",
-                          g_variant_new("(i)", 0), "(ii)",
-                          [self, meta, callback](GVariant *value) mutable {
-                            g_variant_get(value, "(ii)", &meta.start,
-                                          &meta.end);
-                            if (meta.start < 0 || meta.end < meta.start ||
-                                meta.end > meta.count) {
-                              self->finish(AccessibleStatus::Unknown);
-                              return;
-                            }
-                            callback(meta);
-                          });
+                      callback(meta);
                     });
               });
         });
@@ -1130,6 +1130,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                 request.include_typing_span && pinned_meta
             ? pinned_meta->count
             : -1;
+    observation.typing_gap_opened =
+        request.scope == AccessibleScope::TypingPosition &&
+        request.include_typing_span && !request.expected_range &&
+        typing_trajectory.gap_opened;
     if (before.end - before.start > kAccessibleRangeCharacters) {
       if (!word_block.empty() || request.expected_range ||
           request.scope == AccessibleScope::Selection) {

@@ -52,6 +52,75 @@ struct AccessibleRequest {
   bool include_typing_span = false;
 };
 
+struct TypingTrajectory {
+  enum class State { Initial, Growing, GapOpened, Settled };
+  State state = State::Initial;
+  bool gap_opened = false;
+
+  bool gap_open() const noexcept { return state == State::GapOpened; }
+
+  bool step(std::int32_t from_caret, std::int32_t from_count,
+            std::int32_t to_caret, std::int32_t to_count, bool allow_growth,
+            bool allow_opening, bool allow_settle) noexcept {
+    if (from_caret < 0 || from_count < 0 || from_caret > from_count ||
+        to_caret < 0 || to_count < 0 || to_caret > to_count)
+      return false;
+    const std::int64_t caret_delta =
+        static_cast<std::int64_t>(to_caret) - from_caret;
+    const std::int64_t count_delta =
+        static_cast<std::int64_t>(to_count) - from_count;
+    if (caret_delta == 0 && count_delta == 0)
+      return true;
+    if (state == State::Settled)
+      return false;
+    if (state == State::GapOpened) {
+      if (allow_settle && caret_delta == 1 && count_delta == 0 &&
+          to_caret == to_count && to_count > 0) {
+        state = State::Settled;
+        return true;
+      }
+      return false;
+    }
+    if (allow_growth && caret_delta > 0 && count_delta == caret_delta) {
+      state = State::Growing;
+      return true;
+    }
+    if (allow_opening && caret_delta == 0 && count_delta == 1 &&
+        from_caret == from_count) {
+      state = State::GapOpened;
+      gap_opened = true;
+      return true;
+    }
+    if (state == State::Initial && allow_settle && caret_delta == 1 &&
+        count_delta == 0 && to_caret == to_count && to_count > 0) {
+      state = State::Settled;
+      return true;
+    }
+    return false;
+  }
+
+  bool apply_summary(std::int32_t initial_caret, std::int32_t initial_count,
+                     std::int32_t final_caret, std::int32_t final_count,
+                     bool witnessed_gap_opening, bool allow_gap) noexcept {
+    if (initial_caret < 0 || initial_count < 0 ||
+        initial_caret > initial_count || final_caret < 0 || final_count < 0 ||
+        final_caret > final_count)
+      return false;
+    if (!witnessed_gap_opening)
+      return step(initial_caret, initial_count, final_caret, final_count, true,
+                  false, allow_gap);
+    if (!allow_gap || final_count <= 0)
+      return false;
+    const std::int32_t n = final_count - 1;
+    if (initial_caret != initial_count || initial_caret > n ||
+        (final_caret != n && final_caret != final_count))
+      return false;
+    return step(initial_caret, initial_count, n, n, true, false, false) &&
+           step(n, n, n, final_count, false, true, false) &&
+           step(n, final_count, final_caret, final_count, false, false, true);
+  }
+};
+
 struct AccessibleObservation {
   AccessibleObservation() = default;
   explicit AccessibleObservation(AccessibleStatus value) : status(value) {}
@@ -62,6 +131,7 @@ struct AccessibleObservation {
   std::int32_t caret = -1, selection_start = -1, selection_end = -1;
   std::int32_t character_count = -1, initial_caret = -1;
   std::int32_t initial_character_count = -1;
+  bool typing_gap_opened = false;
   std::string selection_object = "/";
   std::int32_t selection_start_offset = -1;
   AccessibleRange range;

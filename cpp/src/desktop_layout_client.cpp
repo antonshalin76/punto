@@ -455,6 +455,7 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
   const char *selection_object = "/";
   std::int32_t selection_start_offset = -1;
   std::uint8_t at_word_start = 0;
+  std::uint8_t typing_gap_opened = 0;
   const int read = sd_bus_message_read(
       message, "ustssottuiiiiiss", &status, &helper, &value.bus_epoch,
       &registry, &provider, &object, &value.focus_generation,
@@ -476,9 +477,11 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
   const bool typing_position_read =
       call.scope != AccessibleScope::TypingPosition ||
       (read > 0 &&
-       sd_bus_message_read(message, "iii", &value.character_count,
+       sd_bus_message_read(message, "iiiy", &value.character_count,
                            &value.initial_caret,
-                           &value.initial_character_count) > 0);
+                           &value.initial_character_count,
+                           &typing_gap_opened) > 0 &&
+       typing_gap_opened <= (status == 0 ? 1 : 0));
   if (read > 0 && identity_read && selection_position_read && word_start_read &&
       typing_position_read && sd_bus_message_at_end(message, 1) > 0 &&
       status <= 4 && helper && registry && provider && object && sha && token &&
@@ -497,6 +500,7 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
     value.range.sha256 = sha;
     value.range.identity = identity;
     value.range.at_word_start = at_word_start == 1;
+    value.typing_gap_opened = typing_gap_opened == 1;
     value.token = token;
     call.valid = true;
   }
@@ -730,12 +734,12 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
         value.selection_end > value.character_count ||
         (value.range.end >= 0 && value.range.end > value.character_count))
       return false;
-    const std::int64_t caret_delta =
-        static_cast<std::int64_t>(value.caret) - value.initial_caret;
-    const std::int64_t count_delta =
-        static_cast<std::int64_t>(value.character_count) -
-        value.initial_character_count;
-    if (caret_delta == 0 && count_delta == 0)
+    if (expected_range &&
+        (value.typing_gap_opened || value.caret != value.initial_caret ||
+         value.character_count != value.initial_character_count))
+      return false;
+    if (!value.typing_gap_opened && value.caret == value.initial_caret &&
+        value.character_count == value.initial_character_count)
       return true;
     const bool collapsed = value.selection_start == value.caret &&
                            value.selection_end == value.caret &&
@@ -743,10 +747,11 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                            value.range.end == value.caret;
     if (!collapsed)
       return false;
-    if (caret_delta > 0 && count_delta == caret_delta)
-      return true;
-    return caret_delta == 1 && count_delta == 0 &&
-           value.caret == value.character_count && value.character_count > 0;
+    TypingTrajectory trajectory;
+    return trajectory.apply_summary(value.initial_caret,
+                                    value.initial_character_count, value.caret,
+                                    value.character_count,
+                                    value.typing_gap_opened, true);
   }();
   if (value.provider_pid != provider_pid || value.bus_epoch == 0 ||
       value.focus_generation == 0 ||

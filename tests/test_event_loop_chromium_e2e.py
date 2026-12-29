@@ -160,6 +160,20 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             cleanup_script = (
                 'a.addEventListener("keydown",e=>{if(e.code==="KeyN"){'
                 'const until=performance.now()+20;while(performance.now()<until){}}});')
+        if self._testMethodName in {
+            "test_pause_preserves_inline_completion_with_foreign_primary",
+            "test_pause_preserves_inline_completion_without_primary",
+            "test_pause_preserves_inline_completion_with_same_client_primary",
+        }:
+            cleanup_script = ('a.addEventListener("input",()=>{if(a.value==="ghbd"){'
+                              'a.value="ghbdtn.ru";a.setSelectionRange(4,9,"backward")}});')
+        elif self._testMethodName in {
+            "test_auto_preserves_inline_completion_without_primary",
+            "test_auto_preserves_inline_completion_with_foreign_primary",
+            "test_auto_preserves_inline_completion_with_same_client_primary",
+        }:
+            cleanup_script = ('a.addEventListener("input",()=>{if(a.value==="ghbdtn "){'
+                              'a.value="ghbdtn.ru";a.setSelectionRange(4,9,"backward")}});')
         first_state = "a.value,a.selectionStart,a.selectionEnd,"
         if contenteditable:
             cleanup_script = (
@@ -2458,6 +2472,86 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_extensionless_oversized_word_refuses_and_recovers(self):
         self.assert_oversized_native_word_refuses_and_recovers("a" * 129)
+
+    def assert_inline_completion_preserved(self, *, trigger, primary_mode):
+        expected = ["ghbdtn.ru", 4, 9]
+        automatic = trigger == "auto"
+        if automatic:
+            self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+            hold = pathlib.Path("/run/punto-e2e-hold-word-result")
+            reached = pathlib.Path("/run/punto-e2e-word-result-held")
+            for marker in (hold, reached):
+                self.addCleanup(marker.unlink, missing_ok=True)
+            hold.touch(mode=0o600)
+
+        tries = self.word_edit_attempts()
+        self.harness.type_word("ghbdtn" if automatic else "ghbd")
+        if automatic:
+            self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
+                            "typed word before Space")
+            self.harness.send_key(gtk.KEY_SPACE)
+            self.pump_until(reached.exists, "automatic result held")
+        self.pump_until(lambda: self.browser_state()[:3] == expected,
+                        "completion selected")
+
+        # Chromium claims PRIMARY when the script selects the suggested suffix.
+        self.assertEqual(self.external_selection_text("primary"), "tn.ru")
+        primary = "tn.ru"
+        if primary_mode != "same_client":
+            primary = "foreign PRIMARY"
+            self.set_selection(gtk.Gdk.SELECTION_PRIMARY, primary)
+            if primary_mode == "absent":
+                gtk.Gtk.Clipboard.get(gtk.Gdk.SELECTION_PRIMARY).clear()
+                self.pump_until(lambda: self.selection_owner() == 0,
+                                "PRIMARY unowned")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "selection before command")
+        before = self.browser_state()
+        self.assertEqual(before[:3], expected)
+        self.assertEqual(self.word_edit_attempts(), tries)
+        owner = self.selection_owner()
+        if primary_mode == "absent":
+            self.assertEqual(owner, 0)
+        else:
+            self.assertEqual(self.external_selection_text("primary"), primary)
+
+        if automatic:
+            hold.unlink()
+        else:
+            self.harness.send_key(gtk.KEY_PAUSE)
+        self.pump_until(lambda: self.word_edit_attempts() > tries, "decision")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "updated")
+        after = self.browser_state()
+        self.assertEqual(after[:3], expected)
+        self.assertEqual(after[7], before[7])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.selection_owner(), owner)
+        if primary_mode != "absent":
+            self.assertEqual(self.external_selection_text("primary"), primary)
+
+    def test_pause_preserves_inline_completion_with_foreign_primary(self):
+        self.assert_inline_completion_preserved(trigger="pause",
+                                                primary_mode="foreign")
+
+    def test_pause_preserves_inline_completion_without_primary(self):
+        self.assert_inline_completion_preserved(trigger="pause",
+                                                primary_mode="absent")
+
+    def test_pause_preserves_inline_completion_with_same_client_primary(self):
+        self.assert_inline_completion_preserved(trigger="pause",
+                                                primary_mode="same_client")
+
+    def test_auto_preserves_inline_completion_without_primary(self):
+        self.assert_inline_completion_preserved(trigger="auto",
+                                                primary_mode="absent")
+
+    def test_auto_preserves_inline_completion_with_foreign_primary(self):
+        self.assert_inline_completion_preserved(trigger="auto",
+                                                primary_mode="foreign")
+
+    def test_auto_preserves_inline_completion_with_same_client_primary(self):
+        self.assert_inline_completion_preserved(trigger="auto",
+                                                primary_mode="same_client")
 
     def test_manual_word_after_delayed_last_character(self):
         self.harness.type_word("ghbdtn")

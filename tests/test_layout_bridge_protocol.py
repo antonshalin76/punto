@@ -59,7 +59,7 @@ class LayoutBridgeProtocolTest(unittest.TestCase):
         self.assertEqual(method_signature(peer, "ObserveTypingPosition"),
                          ("sutsiis", "ustssottuiiiiissii"))
         self.assertEqual(method_signature(peer, "ObserveTypingSpan"),
-                         ("sutsiis", "ustssottuiiiiissiii"))
+                         ("sutsiis", "ustssottuiiiiissiiiy"))
         self.assertEqual(method_signature(peer, "ObserveWord"),
                          ("sutsiis", "ustssottuiiiiissy"))
         self.assertEqual(method_signature(peer, "ConfirmTerminalWord"),

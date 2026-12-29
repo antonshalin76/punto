@@ -1774,7 +1774,9 @@ bool ClipboardManager::process_event(
     fail_closed();
     return true;
   }
-  if ((handling_selection_request_ || !deferred_peer_events_.empty()) &&
+  if ((handling_selection_request_ || !deferred_peer_events_.empty() ||
+       (requests == RequestScan::AfterGuardRelease &&
+        type == XCB_PROPERTY_NOTIFY)) &&
       (type == XCB_SELECTION_REQUEST || type == XCB_PROPERTY_NOTIFY)) {
     const auto *request =
         reinterpret_cast<const xcb_selection_request_event_t *>(&event);
@@ -2695,7 +2697,7 @@ bool ClipboardManager::publish_payload(
         if (!release_guard("yield_release") || !request ||
             !connection_healthy() ||
             process_event(*request, deadline,
-                          RequestScan::FinishQueuedHistory)) {
+                          RequestScan::AfterGuardRelease)) {
           return false;
         }
         // Only peer service is repeatable: the next iteration obtains a new

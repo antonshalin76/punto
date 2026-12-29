@@ -115,6 +115,7 @@ enum class Stage {
   PeerCopy,
   ReleaseCopy,
   ReleaseABA,
+  ReleaseRecreateWindow,
   GrabUnconfirmed,
   SetUnconfirmed,
   ConnectionErrorAfterSet,
@@ -133,6 +134,10 @@ xcb_void_cookie_t peer_copy{};
 xcb_atom_t payload_property = XCB_ATOM_NONE;
 xcb_atom_t second_payload_property = XCB_ATOM_NONE;
 xcb_atom_t server_time_atom = XCB_ATOM_NONE;
+xcb_window_t root_window = XCB_WINDOW_NONE;
+xcb_visualid_t visual = 0;
+xcb_atom_t payload_type = XCB_ATOM_NONE;
+std::string_view sentinel{};
 pid_t server = -1;
 bool held = false;
 bool consumed = false;
@@ -163,6 +168,10 @@ void reset(xcb_connection_t *candidate = nullptr) {
   payload_property = XCB_ATOM_NONE;
   second_payload_property = XCB_ATOM_NONE;
   server_time_atom = XCB_ATOM_NONE;
+  root_window = XCB_WINDOW_NONE;
+  visual = 0;
+  payload_type = XCB_ATOM_NONE;
+  sentinel = {};
   server = -1;
   held = consumed = peer_queued_while_held = count_all_writes = false;
   stopped.store(false);
@@ -301,30 +310,65 @@ __wrap_xcb_ungrab_server_checked(xcb_connection_t *connection) {
     ++publication_guard_fault::releases;
     const auto stage = publication_guard_fault::stage;
     if (stage == publication_guard_fault::Stage::ReleaseCopy ||
-        stage == publication_guard_fault::Stage::ReleaseABA) {
+        stage == publication_guard_fault::Stage::ReleaseABA ||
+        stage == publication_guard_fault::Stage::ReleaseRecreateWindow) {
       publication_guard_fault::stage = publication_guard_fault::Stage::None;
       auto *released = xcb_get_input_focus_reply(
           connection, xcb_get_input_focus(connection), nullptr);
       if (!released)
         std::abort();
       std::free(released);
-      auto *error = xcb_request_check(
-          publication_guard_fault::peer,
-          xcb_set_selection_owner_checked(publication_guard_fault::peer,
-                                          publication_guard_fault::peer_window,
-                                          publication_guard_fault::selection,
-                                          publication_guard_fault::timestamp));
-      if (error)
-        std::abort();
-      if (stage == publication_guard_fault::Stage::ReleaseABA) {
-        error = xcb_request_check(publication_guard_fault::peer,
-                                  xcb_set_selection_owner_checked(
-                                      publication_guard_fault::peer,
-                                      publication_guard_fault::original_owner,
-                                      publication_guard_fault::selection,
-                                      publication_guard_fault::timestamp));
+      if (stage == publication_guard_fault::Stage::ReleaseRecreateWindow) {
+        const std::uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+        auto *error = xcb_request_check(
+            publication_guard_fault::peer,
+            xcb_destroy_window_checked(publication_guard_fault::peer,
+                                       publication_guard_fault::peer_window));
         if (error)
           std::abort();
+        error = xcb_request_check(
+            publication_guard_fault::peer,
+            xcb_create_window_checked(
+                publication_guard_fault::peer, XCB_COPY_FROM_PARENT,
+                publication_guard_fault::peer_window,
+                publication_guard_fault::root_window, 0, 0, 1, 1, 0,
+                XCB_WINDOW_CLASS_INPUT_OUTPUT, publication_guard_fault::visual,
+                XCB_CW_EVENT_MASK, &mask));
+        if (error)
+          std::abort();
+        error = xcb_request_check(
+            publication_guard_fault::peer,
+            xcb_change_property_checked(
+                publication_guard_fault::peer, XCB_PROP_MODE_REPLACE,
+                publication_guard_fault::peer_window,
+                publication_guard_fault::payload_property,
+                publication_guard_fault::payload_type, 8,
+                static_cast<std::uint32_t>(
+                    publication_guard_fault::sentinel.size()),
+                publication_guard_fault::sentinel.data()));
+        if (error)
+          std::abort();
+      } else {
+        auto *error = xcb_request_check(
+            publication_guard_fault::peer,
+            xcb_set_selection_owner_checked(
+                publication_guard_fault::peer,
+                publication_guard_fault::peer_window,
+                publication_guard_fault::selection,
+                publication_guard_fault::timestamp));
+        if (error)
+          std::abort();
+        if (stage == publication_guard_fault::Stage::ReleaseABA) {
+          error = xcb_request_check(
+              publication_guard_fault::peer,
+              xcb_set_selection_owner_checked(
+                  publication_guard_fault::peer,
+                  publication_guard_fault::original_owner,
+                  publication_guard_fault::selection,
+                  publication_guard_fault::timestamp));
+          if (error)
+            std::abort();
+        }
       }
       publication_guard_fault::consumed = true;
     }
@@ -3387,90 +3431,121 @@ void test_conditional_publication_releases_before_serving_request() {
   test_conditional_publication_readmission(
       2, publication_guard_fault::Stage::None);
   using namespace std::chrono_literals;
-  Connection connection = connect_to();
-  auto manager = punto::ClipboardManagerTestAccess::make(connection.value,
-                                                         connection.screen);
-  Connection observer = connect_to();
-  punto::ClipboardManagerTestAccess::attach_witness(
-      *manager,
-      punto::ClipboardManagerTestAccess::make(observer.value, observer.screen));
-  Connection observer2 = connect_to();
-  auto witness2 =
-      punto::ClipboardManagerTestAccess::make(observer2.value, observer2.screen);
-  Connection peer = connect_to();
-  const auto window = create_window(peer.value, peer.screen);
-  const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
-  const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
-  const auto incr = intern_atom(peer.value, "INCR");
-  const auto property = intern_atom(peer.value, "PUNTO_GUARD_INCR_ACK");
-  const auto unrelated = intern_atom(peer.value, "PUNTO_GUARD_UNRELATED");
-  const auto absent =
-      manager->get_selection_identity(punto::Selection::Clipboard);
-  expect(absent.has_value(), "capture absent baseline for guarded INCR ACK");
-  const std::size_t chunk =
-      punto::ClipboardManagerTestAccess::maximum_payload_bytes(*manager);
-  const std::string large(chunk + 32, 'i');
-  const auto initial = manager->set_payload_if_owner(
-      punto::Selection::Clipboard, *absent, manager->text_payload(large),
-      std::chrono::steady_clock::now() + 200ms);
-  expect(initial.completed, "publish INCR-sized baseline");
-  manager->cancel_publication_witness(initial);
-  auto req_err = xcb_ptr(xcb_request_check(
-      peer.value, xcb_convert_selection_checked(peer.value, window, clipboard,
-                                                utf8, property,
-                                                XCB_CURRENT_TIME)));
-  expect(!req_err, "start outgoing INCR transfer before guarded publish");
-  const auto notify = await_selection_notify(peer.value, *manager);
-  expect(notify.property == property, "receive INCR header notification");
-  auto header = xcb_ptr(xcb_get_property_reply(
-      peer.value,
-      xcb_get_property(peer.value, 0, window, property,
-                       XCB_GET_PROPERTY_TYPE_ANY, 0, 1),
-      nullptr));
-  expect(header && header->type == incr, "outgoing transfer entered INCR");
-  const auto origin =
-      manager->get_selection_identity(punto::Selection::Clipboard);
-  expect(origin.has_value(), "capture origin while INCR transfer is active");
-  const std::uint32_t marker = 1;
-  expect(!xcb_ptr(xcb_request_check(
-             peer.value, xcb_change_property_checked(
-                             peer.value, XCB_PROP_MODE_REPLACE, window,
-                             unrelated, XCB_ATOM_CARDINAL, 32, 1, &marker))) &&
-             !xcb_ptr(xcb_request_check(
-                 peer.value,
-                 xcb_delete_property_checked(peer.value, window, unrelated))) &&
-             !xcb_ptr(xcb_request_check(
-                 peer.value,
-                 xcb_delete_property_checked(peer.value, window, property))),
-         "queue unrelated and active INCR PropertyDelete before guard");
-  auto synced = xcb_ptr(xcb_get_input_focus_reply(
-      peer.value, xcb_get_input_focus(peer.value), nullptr));
-  expect(synced != nullptr, "server accepted queued INCR PropertyDelete");
-  punto::ClipboardManagerTestAccess::attach_witness(*manager,
-                                                    std::move(witness2));
-  publication_guard_fault::reset(connection.value);
-  publication_guard_fault::peer_window = window;
-  publication_guard_fault::payload_property = property;
-  const auto pub = manager->set_payload_if_owner(
-      punto::Selection::Clipboard, *origin, manager->text_payload("after-incr"),
-      std::chrono::steady_clock::now() + 100ms);
-  expect(pub.submitted && pub.completed && manager->is_open() &&
-             publication_guard_fault::grabs == 2 &&
-             publication_guard_fault::releases == 2 &&
-             !publication_guard_fault::held &&
-             publication_guard_fault::writes == 1 &&
-             publication_guard_fault::writes_while_held == 1 &&
-             publication_guard_fault::responses == 1 &&
-             publication_guard_fault::responses_while_held == 0,
-         "guarded publish yields active INCR PropertyDelete outside grab "
-         "without yielding unrelated properties");
-  expect(read_property(peer.value, window, property, utf8) ==
-             large.substr(0, chunk) &&
-             manager->get_text(punto::Selection::Clipboard) ==
-                 std::optional<std::string>{"after-incr"},
-         "yielded INCR ACK delivers chunk outside grab and commits new value");
-  publication_guard_fault::reset();
-  xcb_disconnect(peer.value);
+  constexpr std::string_view sentinel{"replacement-window-sentinel"};
+  for (const bool recreate_requestor : {false, true}) {
+    Connection connection = connect_to();
+    auto manager = punto::ClipboardManagerTestAccess::make(connection.value,
+                                                           connection.screen);
+    Connection observer = connect_to();
+    punto::ClipboardManagerTestAccess::attach_witness(
+        *manager, punto::ClipboardManagerTestAccess::make(observer.value,
+                                                          observer.screen));
+    Connection observer2 = connect_to();
+    auto witness2 = punto::ClipboardManagerTestAccess::make(observer2.value,
+                                                            observer2.screen);
+    Connection peer = connect_to();
+    const auto window = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
+    const auto incr = intern_atom(peer.value, "INCR");
+    const auto property = intern_atom(peer.value, "PUNTO_GUARD_INCR_ACK");
+    const auto unrelated = intern_atom(peer.value, "PUNTO_GUARD_UNRELATED");
+    const auto absent =
+        manager->get_selection_identity(punto::Selection::Clipboard);
+    expect(absent.has_value(), "capture absent baseline for guarded INCR ACK");
+    const std::size_t chunk =
+        punto::ClipboardManagerTestAccess::maximum_payload_bytes(*manager);
+    const std::string large(chunk + 32, 'i');
+    const auto initial = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, *absent, manager->text_payload(large),
+        std::chrono::steady_clock::now() + 200ms);
+    expect(initial.completed, "publish INCR-sized baseline");
+    manager->cancel_publication_witness(initial);
+    auto req_err = xcb_ptr(xcb_request_check(
+        peer.value, xcb_convert_selection_checked(peer.value, window, clipboard,
+                                                  utf8, property,
+                                                  XCB_CURRENT_TIME)));
+    expect(!req_err, "start outgoing INCR transfer before guarded publish");
+    const auto notify = await_selection_notify(peer.value, *manager);
+    expect(notify.property == property, "receive INCR header notification");
+    auto header = xcb_ptr(xcb_get_property_reply(
+        peer.value,
+        xcb_get_property(peer.value, 0, window, property,
+                         XCB_GET_PROPERTY_TYPE_ANY, 0, 1),
+        nullptr));
+    expect(header && header->type == incr &&
+               punto::ClipboardManagerTestAccess::outgoing_transfer_id(
+                   *manager, window, property) != 0,
+           "outgoing transfer entered INCR");
+    const auto origin =
+        manager->get_selection_identity(punto::Selection::Clipboard);
+    expect(origin.has_value(), "capture origin while INCR transfer is active");
+    const std::uint32_t marker = 1;
+    expect(!xcb_ptr(xcb_request_check(
+               peer.value, xcb_change_property_checked(
+                               peer.value, XCB_PROP_MODE_REPLACE, window,
+                               unrelated, XCB_ATOM_CARDINAL, 32, 1, &marker))) &&
+               !xcb_ptr(xcb_request_check(
+                   peer.value,
+                   xcb_delete_property_checked(peer.value, window, unrelated))) &&
+               !xcb_ptr(xcb_request_check(
+                   peer.value,
+                   xcb_delete_property_checked(peer.value, window, property))),
+           "queue unrelated and active INCR PropertyDelete before guard");
+    auto synced = xcb_ptr(xcb_get_input_focus_reply(
+        peer.value, xcb_get_input_focus(peer.value), nullptr));
+    expect(synced != nullptr, "server accepted queued INCR PropertyDelete");
+    punto::ClipboardManagerTestAccess::attach_witness(*manager,
+                                                      std::move(witness2));
+    publication_guard_fault::reset(connection.value);
+    publication_guard_fault::peer_window = window;
+    publication_guard_fault::payload_property = property;
+    if (recreate_requestor) {
+      const auto *screen = screen_at(peer.value, peer.screen);
+      publication_guard_fault::stage =
+          publication_guard_fault::Stage::ReleaseRecreateWindow;
+      publication_guard_fault::peer = peer.value;
+      publication_guard_fault::root_window = screen->root;
+      publication_guard_fault::visual = screen->root_visual;
+      publication_guard_fault::payload_type = utf8;
+      publication_guard_fault::sentinel = sentinel;
+    }
+    const auto pub = manager->set_payload_if_owner(
+        punto::Selection::Clipboard, *origin,
+        manager->text_payload("after-incr"),
+        std::chrono::steady_clock::now() + 100ms);
+    expect(pub.submitted && pub.completed && manager->is_open() &&
+               publication_guard_fault::grabs == 2 &&
+               publication_guard_fault::releases == 2 &&
+               !publication_guard_fault::held &&
+               publication_guard_fault::writes == 1 &&
+               publication_guard_fault::writes_while_held == 1 &&
+               publication_guard_fault::responses ==
+                   (recreate_requestor ? 0U : 1U) &&
+               publication_guard_fault::responses_while_held == 0,
+           "guarded publish yields active INCR PropertyDelete outside grab "
+           "without yielding unrelated properties");
+    if (recreate_requestor) {
+      expect(publication_guard_fault::consumed &&
+                 read_property(peer.value, window, property, utf8, false) ==
+                     sentinel &&
+                 punto::ClipboardManagerTestAccess::outgoing_transfer_id(
+                     *manager, window, property) == 0 &&
+                 manager->get_text(punto::Selection::Clipboard) ==
+                     std::optional<std::string>{"after-incr"},
+             "retired requestor closed at yield_release keeps replacement "
+             "sentinel and retires stale transfer");
+    } else {
+      expect(read_property(peer.value, window, property, utf8) ==
+                 large.substr(0, chunk) &&
+                 manager->get_text(punto::Selection::Clipboard) ==
+                     std::optional<std::string>{"after-incr"},
+             "yielded INCR ACK delivers chunk outside grab and commits new "
+             "value");
+    }
+    publication_guard_fault::reset();
+    xcb_disconnect(peer.value);
+  }
 }
 
 void test_conditional_publication_readmission_refusals() {

@@ -380,7 +380,7 @@ private:
   [[nodiscard]] bool
   observed_identity_matches(Selection sel,
                             const SelectionRead &expected) const noexcept;
-  enum class RequestScan { Yield, FinishQueuedHistory };
+  enum class RequestScan { Yield, FinishQueuedHistory, AfterGuardRelease };
   enum class ReplyIntent { Fence, Observation };
   [[nodiscard]] bool process_event(
       const xcb_generic_event_t &event,

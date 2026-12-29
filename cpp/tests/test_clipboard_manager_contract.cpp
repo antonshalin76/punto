@@ -7107,19 +7107,22 @@ void test_prewrite_timeout_retry_contract() {
       } else {
         // stop_after_actual_request itself issues 1 held barrier; the library
         // must issue zero held barriers before releasing the grab.
+        const auto fence_pos =
+            record.find("[punto] Clipboard fence failed stage=grab_owner "
+                        "phase=set_payload result=timeout\n");
         expect(!first.submitted && !first.completed &&
                    first.generation == 0 && first.retryable_prewrite_timeout &&
                    guard::consumed && guard::grabs == 1 &&
                    guard::releases == 1 && guard::writes == 0 && !guard::held &&
                    guard::held_barriers == 1 && manager->is_open() &&
                    Access::witness(*manager) == nullptr &&
-                   record.find("[punto] Clipboard fence failed "
-                               "stage=grab_owner phase=set_payload "
-                               "result=timeout\n") != std::string::npos &&
+                   fence_pos != std::string::npos &&
+                   record.find("[punto] Clipboard fence failed",
+                               fence_pos + 1) == std::string::npos &&
                    record.find("secret-prewrite-retry") == std::string::npos,
                "18/26ms pre-write timeout releases outside grab with zero "
-               "writes, cancels witness, keeps healthy connection, and flags "
-               "typed eligibility");
+               "writes, cancels witness, keeps healthy connection, logs "
+               "timeout once, and flags typed eligibility");
         const auto after_timeout = manager->get_selection_identity(sel, deadline);
         expect(after_timeout && after_timeout->owner == origin->owner &&
                    after_timeout->selection_timestamp ==
@@ -7405,14 +7408,17 @@ void test_prewrite_timeout_retry_contract() {
                  "phase=set_payload result=timeout\n"
                : "[punto] Clipboard fence failed stage=grab_owner "
                  "phase=set_payload result=timeout\n";
+    const auto fence_pos = record.find(expected_log);
     expect(guard::consumed && !pub.submitted && !pub.completed &&
                !pub.retryable_prewrite_timeout && !manager->is_open() &&
                !guard::held && guard::writes == 0 &&
                guard::releases == (opt_in ? 1U : 0U) && elapsed < 100ms &&
-               record.find(expected_log) != std::string::npos &&
+               fence_pos != std::string::npos &&
+               record.find("[punto] Clipboard fence failed", fence_pos + 1) ==
+                   std::string::npos &&
                record.find("stopped-paste") == std::string::npos,
            "stopped server fails closed within caller deadline for default and "
-           "opt-in");
+           "opt-in and logs timeout once");
     Connection peer = connect_to(server.display.c_str());
     auto peer_reply = xcb_ptr(xcb_get_input_focus_reply(
         peer.value, xcb_get_input_focus(peer.value), nullptr));
@@ -7500,6 +7506,91 @@ void test_prewrite_timeout_retry_contract() {
     guard::reset();
     xcb_disconnect(peer.value);
   }
+
+  // 5. Pinned PRIMARY identity on attempt 2: same-owner PRIMARY renewal with
+  // changed XFixes generation prevents Set inside the grab (zero writes),
+  // while an intact pinned PRIMARY source succeeds.
+  for (const bool renew_primary : {true, false}) {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    auto witness2 = raw_manager(server.display.c_str(), 0);
+    Connection editor = connect_to(server.display.c_str());
+    const auto editor_win = create_window(editor.value, editor.screen);
+    const auto primary_ts = server_timestamp(editor.value, editor_win);
+    expect(!xcb_ptr(xcb_request_check(
+               editor.value, xcb_set_selection_owner_checked(
+                                 editor.value, editor_win, XCB_ATOM_PRIMARY,
+                                 primary_ts))),
+           "editor owns PRIMARY before pinned retry test");
+    const auto primary =
+        manager->get_selection_identity(punto::Selection::Primary);
+    expect(primary && primary->owner == editor_win &&
+               primary->selection_timestamp == primary_ts,
+           "capture pinned PRIMARY identity");
+    expect(manager->set_text(sel, "pinned-primary-base") ==
+               punto::ClipboardResult::Ok,
+           "publish baseline before pinned PRIMARY retry test");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin.has_value(), "capture CLIPBOARD origin for pinned PRIMARY");
+    Access::request_timeout(*manager, 10ms);
+    guard::reset(Access::connection(*manager));
+    guard::stage = guard::Stage::GrabStop;
+    guard::server = server.pid;
+    std::jthread resume{[pid = server.pid](std::stop_token stop) {
+      while (!guard::stopped.load() && !stop.stop_requested()) {
+        std::this_thread::sleep_for(1ms);
+      }
+      if (!stop.stop_requested()) {
+        std::this_thread::sleep_for(18ms);
+        (void)::kill(pid, SIGCONT);
+      }
+    }};
+    const auto deadline = Clock::now() + 300ms;
+    const auto first = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("pinned-primary-paste"), deadline,
+        true);
+    (void)::kill(server.pid, SIGCONT);
+    resume.request_stop();
+    resume.join();
+    expect(!first.submitted && first.retryable_prewrite_timeout &&
+               guard::writes == 0 && manager->is_open(),
+           "first pre-write timeout before pinned PRIMARY attempt 2");
+    if (renew_primary) {
+      // Same owner and even same timestamp: XFixes still bumps generation.
+      // Do not pre-drain on manager so attempt 2 must catch it inside grab.
+      expect(!xcb_ptr(xcb_request_check(
+                 editor.value, xcb_set_selection_owner_checked(
+                                   editor.value, editor_win, XCB_ATOM_PRIMARY,
+                                   primary_ts))),
+             "same-owner PRIMARY renewal before attempt 2");
+    }
+    Access::attach_witness(*manager, std::move(witness2));
+    const auto second = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("pinned-primary-paste"), deadline,
+        false, &*primary);
+    if (renew_primary) {
+      const auto after_primary =
+          manager->get_selection_identity(punto::Selection::Primary);
+      expect(!second.submitted && !second.completed &&
+                 !second.retryable_prewrite_timeout && guard::writes == 0 &&
+                 !guard::held && manager->is_open() &&
+                 Access::witness(*manager) == nullptr && after_primary &&
+                 after_primary->owner == primary->owner &&
+                 after_primary->owner_generation != primary->owner_generation &&
+                 manager->get_text(sel) ==
+                     std::optional<std::string>{"pinned-primary-base"},
+             "same-owner PRIMARY renewal with changed XFixes generation "
+             "prevents Set on attempt 2 with zero writes");
+    } else {
+      expect(second.submitted && second.completed &&
+                 !second.retryable_prewrite_timeout && guard::writes == 1 &&
+                 !guard::held && manager->is_open() &&
+                 manager->get_text(sel) ==
+                     std::optional<std::string>{"pinned-primary-paste"},
+             "intact pinned PRIMARY source succeeds on attempt 2");
+    }
+    guard::reset();
+    xcb_disconnect(editor.value);
+  }
 }
 
 void test_guarded_paste_receipt_arm_contract() {
@@ -7518,6 +7609,8 @@ void test_guarded_paste_receipt_arm_contract() {
       auto manager = raw_manager(server.display.c_str(), 1);
       Connection editor = connect_to(server.display.c_str());
       const auto editor_win = create_window(editor.value, editor.screen);
+      const auto editor_client = Access::resource_client_id(*manager, editor_win);
+      expect(editor_client != 0, "resolve editor client id for delayed arm");
       const auto clipboard = intern_atom(editor.value, "CLIPBOARD");
       const auto utf8 = intern_atom(editor.value, "UTF8_STRING");
       const auto prop = intern_atom(editor.value, "PUNTO_ARM_DELAY_PROP");
@@ -7594,11 +7687,9 @@ void test_guarded_paste_receipt_arm_contract() {
         const auto deadline = Clock::now() + 200ms;
         owns_ok = manager->owns_generation(sel, pub.generation, deadline);
         if (owns_ok) {
-          receipt =
-              with_primary
-                  ? manager->arm_paste_receipt(sel, *primary, pub.generation,
-                                               deadline)
-                  : manager->arm_paste_receipt(sel, pub.generation, deadline);
+          receipt = manager->arm_paste_receipt(
+              sel, editor_client, pub.generation, deadline,
+              with_primary ? &*primary : nullptr);
         }
         (void)::kill(server.pid, SIGCONT);
         resume.join();
@@ -7636,6 +7727,11 @@ void test_guarded_paste_receipt_arm_contract() {
     Connection other = connect_to(server.display.c_str());
     const auto editor_win = create_window(editor.value, editor.screen);
     const auto other_win = create_window(other.value, other.screen);
+    const auto editor_client = Access::resource_client_id(*manager, editor_win);
+    const auto other_client = Access::resource_client_id(*manager, other_win);
+    expect(editor_client != 0 && other_client != 0 &&
+               editor_client != other_client,
+           "resolve distinct client ids for negative arm controls");
     const auto clipboard = intern_atom(other.value, "CLIPBOARD");
     set_active_window(editor.value, editor.screen, editor_win);
     expect(!xcb_ptr(xcb_request_check(
@@ -7659,38 +7755,58 @@ void test_guarded_paste_receipt_arm_contract() {
     guard::reset(Access::connection(*manager));
     guard::count_all_writes = true;
 
-    // 2a. Stale / zero / future generation rejected.
-    expect(!manager->arm_paste_receipt(sel, 0, Clock::now() + 200ms) &&
-               !manager->arm_paste_receipt(sel, pub.generation + 1,
+    // 2a. Stale / zero / future generation and zero client rejected.
+    expect(!manager->arm_paste_receipt(sel, editor_client, 0,
+                                       Clock::now() + 200ms) &&
+               !manager->arm_paste_receipt(sel, 0, pub.generation,
                                            Clock::now() + 200ms) &&
-               !manager->arm_paste_receipt(sel, *primary, pub.generation + 1,
+               !manager->arm_paste_receipt(sel, 0, pub.generation,
+                                           Clock::now() + 200ms, &*primary) &&
+               !manager->arm_paste_receipt(sel, editor_client,
+                                           pub.generation + 1,
                                            Clock::now() + 200ms) &&
+               !manager->arm_paste_receipt(sel, editor_client,
+                                           pub.generation + 1,
+                                           Clock::now() + 200ms, &*primary) &&
                guard::writes == 0,
-           "mismatched or zero generation rejects arm with zero writes");
+           "mismatched or zero client/generation rejects arm with zero writes");
 
     // 2b. Expired deadline rejected.
-    expect(!manager->arm_paste_receipt(sel, pub.generation, Clock::now()) &&
-               !manager->arm_paste_receipt(sel, *primary, pub.generation,
-                                           Clock::now() - 1ms) &&
+    expect(!manager->arm_paste_receipt(sel, editor_client, pub.generation,
+                                       Clock::now()) &&
+               !manager->arm_paste_receipt(sel, editor_client, pub.generation,
+                                           Clock::now() - 1ms, &*primary) &&
                !manager->owns_generation(sel, pub.generation, Clock::now()) &&
                guard::writes == 0 && manager->is_open(),
            "expired caller deadline rejects arm/owns_generation without Set or "
            "closing connection");
 
-    // 2c. Missing active window and wrong active client rejected.
+    // 2c. Missing active window and wrong active client rejected (including
+    // context-free terminal arm); restoring original active client succeeds.
     set_active_window(other.value, other.screen, XCB_WINDOW_NONE);
-    expect(!manager->arm_paste_receipt(sel, pub.generation,
+    expect(!manager->arm_paste_receipt(sel, editor_client, pub.generation,
                                        Clock::now() + 200ms) &&
-               !manager->arm_paste_receipt(sel, *primary, pub.generation,
-                                           Clock::now() + 200ms) &&
+               !manager->arm_paste_receipt(sel, editor_client, pub.generation,
+                                           Clock::now() + 200ms, &*primary) &&
                guard::writes == 0,
            "missing active window rejects guarded arm with zero writes");
     set_active_window(other.value, other.screen, other_win);
-    expect(!manager->arm_paste_receipt(sel, *primary, pub.generation,
+    expect(!manager->arm_paste_receipt(sel, editor_client, pub.generation,
                                        Clock::now() + 200ms) &&
+               !manager->arm_paste_receipt(sel, editor_client, pub.generation,
+                                           Clock::now() + 200ms, &*primary) &&
                guard::writes == 0,
-           "wrong active client rejects context-bound arm");
+           "wrong active client rejects both context-free and context-bound "
+           "arm");
     set_active_window(editor.value, editor.screen, editor_win);
+    const auto restored_arm = manager->arm_paste_receipt(
+        sel, editor_client, pub.generation, Clock::now() + 200ms);
+    expect(restored_arm.has_value() && guard::writes == 0 &&
+               manager->paste_receipt_status(*restored_arm) ==
+                   punto::PasteReceiptStatus::Pending,
+           "context-free guarded arm succeeds when original active client is "
+           "restored");
+    manager->cancel_paste_receipt(*restored_arm);
 
     // 2d. Changed PRIMARY rejected for context-bound arm.
     guard::count_all_writes = false;
@@ -7701,8 +7817,8 @@ void test_guarded_paste_receipt_arm_contract() {
            "foreign client changes PRIMARY");
     guard::count_all_writes = true;
     guard::writes = 0;
-    expect(!manager->arm_paste_receipt(sel, *primary, pub.generation,
-                                       Clock::now() + 200ms) &&
+    expect(!manager->arm_paste_receipt(sel, editor_client, pub.generation,
+                                       Clock::now() + 200ms, &*primary) &&
                guard::writes == 0,
            "changed PRIMARY rejects context-bound arm");
 
@@ -7731,7 +7847,7 @@ void test_guarded_paste_receipt_arm_contract() {
            "peer steals clipboard before arm");
     guard::reset(Access::connection(*manager));
     guard::count_all_writes = true;
-    expect(!manager->arm_paste_receipt(sel, pub2.generation,
+    expect(!manager->arm_paste_receipt(sel, editor_client, pub2.generation,
                                        Clock::now() + 200ms) &&
                !manager->restore_payload_if_generation(sel, pub2.generation,
                                                        *fresh_saved) &&

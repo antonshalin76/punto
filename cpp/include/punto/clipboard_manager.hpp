@@ -169,7 +169,8 @@ public:
   set_payload_if_owner(Selection sel, const SelectionRead &expected,
                        SelectionPayload payload,
                        std::chrono::steady_clock::time_point deadline,
-                       bool allow_prewrite_timeout_retry = false);
+                       bool allow_prewrite_timeout_retry = false,
+                       const SelectionRead *pinned_primary = nullptr);
   [[nodiscard]] bool
   restore_payload_if_generation(Selection sel, std::uint64_t generation,
                                 const SelectionSnapshot &previous);
@@ -199,15 +200,13 @@ public:
   /** Arms a paste receipt bound to the exact PRIMARY context being edited. */
   [[nodiscard]] std::optional<PasteReceiptToken>
   arm_paste_receipt(Selection sel, const SelectionRead &source_context);
-  /** Arms a paste receipt for one published generation within caller budget. */
+  /** Arms a paste receipt for one verified client and published generation
+   * within caller budget, optionally bound to the exact PRIMARY context. */
   [[nodiscard]] std::optional<PasteReceiptToken>
-  arm_paste_receipt(Selection sel, std::uint64_t expected_generation,
-                    std::chrono::steady_clock::time_point deadline);
-  /** Arms a context-bound paste receipt for one generation within budget. */
-  [[nodiscard]] std::optional<PasteReceiptToken>
-  arm_paste_receipt(Selection sel, const SelectionRead &source_context,
+  arm_paste_receipt(Selection sel, std::uint32_t expected_client,
                     std::uint64_t expected_generation,
-                    std::chrono::steady_clock::time_point deadline);
+                    std::chrono::steady_clock::time_point deadline,
+                    const SelectionRead *source_context = nullptr);
   void activate_paste_receipt(
       const PasteReceiptToken &token,
       std::chrono::steady_clock::time_point deadline) noexcept;
@@ -359,6 +358,7 @@ private:
                         bool initialize_baselines = true);
   [[nodiscard]] std::optional<PasteReceiptToken>
   arm_paste_receipt_impl(Selection sel, const SelectionRead *source_context,
+                         std::optional<std::uint32_t> expected_client,
                          std::optional<std::uint64_t> expected_generation,
                          std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] xcb_atom_t
@@ -374,6 +374,9 @@ private:
   void record_polled_event() noexcept;
   [[nodiscard]] bool
   current_connection(const SelectionRead &read) const noexcept;
+  [[nodiscard]] bool
+  observed_identity_matches(Selection sel,
+                            const SelectionRead &expected) const noexcept;
   enum class RequestScan { Yield, FinishQueuedHistory };
   enum class ReplyIntent { Fence, Observation };
   [[nodiscard]] bool process_event(
@@ -493,7 +496,8 @@ private:
                   PublishPhase phase,
                   const SelectionRead *expected = nullptr,
                   PayloadPublication *publication = nullptr,
-                  bool allow_prewrite_timeout_retry = false);
+                  bool allow_prewrite_timeout_retry = false,
+                  const SelectionRead *pinned_primary = nullptr);
   [[nodiscard]] bool restore_payload(Selection sel, std::uint64_t generation,
                                      SelectionPayload payload);
 

@@ -1669,6 +1669,17 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def test_contenteditable_paragraph_automatic_layout_manual_first_paste_guard_retry(self):
         self.check_paragraph_first_paste_guard_retry(manual=True)
 
+    def test_contenteditable_paragraph_automatic_layout_first_paste_guard_retry_buffered_input_refuses(self):
+        def check_input(before):
+            self.assertEqual(self.browser_state()[0], "before ghbdtn ")
+            self.assertEqual(self.clipboard_owner(), before[0])
+            self.assert_browser_copy_restored(before)
+
+        self.check_paragraph_first_paste_guard_retry_refuses(
+            mutate=lambda: self.harness.send_key(gtk.KEY_LEFTSHIFT),
+            assert_intact=check_input,
+        )
+
     def test_contenteditable_paragraph_automatic_layout_first_paste_guard_retry_foreign_copy_refuses(self):
         def copy_foreign_clipboard():
             self.set_selection(gtk.Gdk.SELECTION_CLIPBOARD, "foreign retry copy")

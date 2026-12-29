@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <poll.h>
+#include <sys/random.h>
 #include <tuple>
 #include <utility>
 #include <xcb/xcbext.h>
@@ -172,6 +173,56 @@ bounded_poll_timeout(std::chrono::steady_clock::time_point deadline) noexcept {
     return 5;
   }
   return std::max(static_cast<int>(remaining.count()) + 1, 1);
+}
+
+using DispatchMarkerData = std::array<std::uint8_t, 20>;
+static_assert(sizeof(xcb_client_message_data_t::data8) ==
+              std::tuple_size_v<DispatchMarkerData>);
+static_assert(sizeof(xcb_client_message_event_t) <=
+              sizeof(xcb_send_event_request_t::event));
+static_assert(sizeof(xcb_client_message_event_t) <=
+              sizeof(xcb_generic_event_t));
+
+[[nodiscard]] bool is_nonzero_marker(const std::uint8_t *bytes,
+                                     std::size_t size) noexcept {
+  std::uint8_t nonzero = 0;
+  for (std::size_t index = 0; index < size; ++index) {
+    nonzero |= bytes[index];
+  }
+  return nonzero != 0;
+}
+
+[[nodiscard]] bool markers_equal(const DispatchMarkerData &expected,
+                                 const std::uint8_t (&actual)[20]) noexcept {
+  std::uint8_t diff = 0;
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    diff |= static_cast<std::uint8_t>(expected[index] ^ actual[index]);
+  }
+  return diff == 0;
+}
+
+[[nodiscard]] std::optional<DispatchMarkerData>
+generate_dispatch_marker() noexcept {
+  DispatchMarkerData bytes{};
+  std::size_t filled = 0;
+  while (filled < bytes.size()) {
+    const ssize_t count = ::getrandom(bytes.data() + filled,
+                                      bytes.size() - filled, GRND_NONBLOCK);
+    if (count < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return std::nullopt;
+    }
+    if (count == 0) {
+      return std::nullopt;
+    }
+    filled += static_cast<std::size_t>(count);
+  }
+  if (!is_nonzero_marker(bytes.data(), bytes.size())) {
+    return std::nullopt;
+  }
+  return bytes;
 }
 
 } // namespace
@@ -424,6 +475,8 @@ void ClipboardManager::close_impl(std::source_location where,
   clipboard_.receipt_context_connection_generation = 0;
   clipboard_.confirmed_receipt_id = 0;
   clipboard_.receipt_request_sequence = 0;
+  clipboard_.receipt_pending_dispatch = false;
+  clipboard_.receipt_dispatch_marker.reset();
   clipboard_.receipt_deadline = std::chrono::steady_clock::time_point::max();
   clipboard_.observed_owner = XCB_WINDOW_NONE;
   clipboard_.observed_selection_timestamp = XCB_CURRENT_TIME;
@@ -443,6 +496,8 @@ void ClipboardManager::close_impl(std::source_location where,
   primary_.receipt_context_connection_generation = 0;
   primary_.confirmed_receipt_id = 0;
   primary_.receipt_request_sequence = 0;
+  primary_.receipt_pending_dispatch = false;
+  primary_.receipt_dispatch_marker.reset();
   primary_.receipt_deadline = std::chrono::steady_clock::time_point::max();
   primary_.observed_owner = XCB_WINDOW_NONE;
   primary_.observed_selection_timestamp = XCB_CURRENT_TIME;
@@ -879,6 +934,7 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
   state.confirmed_receipt_id = 0;
   state.receipt_request_sequence = 0;
   state.receipt_pending_dispatch = expected_generation.has_value();
+  state.receipt_dispatch_marker.reset();
   state.receipt_deadline = std::chrono::steady_clock::time_point::max();
   return PasteReceiptToken{sel, next_receipt_id_};
 }
@@ -892,7 +948,8 @@ bool ClipboardManager::check_pending_paste(
   }
   const SelectionState &state = selection_state(token.selection);
   if (state.armed_receipt_id != token.id || !state.receipt_pending_dispatch ||
-      !state.owns || state.armed_generation == 0 ||
+      state.receipt_dispatch_marker.has_value() || !state.owns ||
+      state.armed_generation == 0 ||
       state.armed_generation != state.generation) {
     return false;
   }
@@ -906,7 +963,8 @@ bool ClipboardManager::check_pending_paste(
     return false;
   }
   if (!is_open() || state.armed_receipt_id != token.id ||
-      !state.receipt_pending_dispatch || !state.owns ||
+      !state.receipt_pending_dispatch ||
+      state.receipt_dispatch_marker.has_value() || !state.owns ||
       state.armed_generation == 0 ||
       state.armed_generation != state.generation ||
       std::chrono::steady_clock::now() >= deadline) {
@@ -927,9 +985,17 @@ bool ClipboardManager::check_pending_paste(
 bool ClipboardManager::activate_paste_receipt(
     const PasteReceiptToken &token,
     std::chrono::steady_clock::time_point receipt_deadline,
-    std::chrono::steady_clock::time_point operation_deadline) {
+    std::chrono::steady_clock::time_point operation_deadline,
+    xcb_client_message_event_t *dispatch_marker) {
+  if (dispatch_marker != nullptr) {
+    *dispatch_marker = {};
+  }
   SelectionState &state = selection_state(token.selection);
-  if (token.id == 0 || state.armed_receipt_id != token.id) {
+  if (token.id == 0 || state.armed_receipt_id != token.id ||
+      state.receipt_dispatch_marker.has_value()) {
+    return false;
+  }
+  if (dispatch_marker != nullptr && !state.receipt_pending_dispatch) {
     return false;
   }
   if (state.receipt_pending_dispatch) {
@@ -937,7 +1003,24 @@ bool ClipboardManager::activate_paste_receipt(
     if (!check_pending_paste(token, deadline)) {
       return false;
     }
-    state.receipt_pending_dispatch = false;
+    if (dispatch_marker != nullptr) {
+      if (window_ == XCB_WINDOW_NONE || atom_clipboard_ == XCB_ATOM_NONE) {
+        return false;
+      }
+      const auto marker = generate_dispatch_marker();
+      if (!marker) {
+        return false;
+      }
+      dispatch_marker->response_type = XCB_CLIENT_MESSAGE;
+      dispatch_marker->format = 8;
+      dispatch_marker->sequence = 0;
+      dispatch_marker->window = window_;
+      dispatch_marker->type = atom_clipboard_;
+      std::memcpy(dispatch_marker->data.data8, marker->data(), marker->size());
+      state.receipt_dispatch_marker = *marker;
+    } else {
+      state.receipt_pending_dispatch = false;
+    }
   }
   state.receipt_deadline = receipt_deadline;
   return true;
@@ -986,6 +1069,7 @@ void ClipboardManager::cancel_paste_receipt(
     state.receipt_context_connection_generation = 0;
     state.receipt_request_sequence = 0;
     state.receipt_pending_dispatch = false;
+    state.receipt_dispatch_marker.reset();
     state.receipt_deadline = std::chrono::steady_clock::time_point::max();
   }
   if (state.confirmed_receipt_id == token.id) {
@@ -1179,6 +1263,11 @@ bool ClipboardManager::handle_selection_request(
   } else if (request.selection == atom_primary_) {
     state = &primary_;
   }
+  // Latch receipt eligibility at first sight before any nested event scan
+  // can consume a later dispatch marker on this connection.
+  if (state != nullptr) {
+    credits_receipt = credits_receipt && !state->receipt_pending_dispatch;
+  }
 
   const xcb_atom_t property =
       request.property == XCB_ATOM_NONE ? request.target : request.property;
@@ -1279,7 +1368,6 @@ bool ClipboardManager::handle_selection_request(
 
   const std::uint64_t generation = state->generation;
   const std::uint64_t receipt_id = text_target ? state->armed_receipt_id : 0;
-  credits_receipt = credits_receipt && !state->receipt_pending_dispatch;
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   if (request.selection == atom_clipboard_) {
     std::cerr << "[punto-e2e] clipboard_transfer generation=" << generation
@@ -1576,6 +1664,41 @@ ClipboardManager::PeerCompletion ClipboardManager::complete_peer_requests(
   return delivered ? PeerCompletion::Delivered : PeerCompletion::Expired;
 }
 
+void ClipboardManager::handle_client_message(
+    const xcb_client_message_event_t &event, std::uint32_t sequence) noexcept {
+  if (!connection_healthy() || window_ == XCB_WINDOW_NONE ||
+      atom_clipboard_ == XCB_ATOM_NONE) {
+    return;
+  }
+  if ((event.response_type & 0x80U) == 0 ||
+      (event.response_type & 0x7fU) != XCB_CLIENT_MESSAGE ||
+      event.window != window_ || event.type != atom_clipboard_ ||
+      event.format != 8 ||
+      !is_nonzero_marker(event.data.data8, sizeof(event.data.data8))) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  for (SelectionState *state : {&clipboard_, &primary_}) {
+    if (!state->owns || state->armed_receipt_id == 0 ||
+        state->armed_generation == 0 ||
+        state->armed_generation != state->generation ||
+        !state->receipt_pending_dispatch ||
+        !state->receipt_dispatch_marker.has_value() ||
+        now >= state->receipt_deadline ||
+        event_precedes_publication(*state, sequence)) {
+      continue;
+    }
+    if (!is_nonzero_marker(state->receipt_dispatch_marker->data(),
+                           state->receipt_dispatch_marker->size()) ||
+        !markers_equal(*state->receipt_dispatch_marker, event.data.data8)) {
+      continue;
+    }
+    state->receipt_pending_dispatch = false;
+    state->receipt_dispatch_marker.reset();
+    return;
+  }
+}
+
 void ClipboardManager::handle_selection_clear(
     const xcb_selection_clear_event_t &event, std::uint32_t sequence) noexcept {
   SelectionState *state = nullptr;
@@ -1597,6 +1720,7 @@ void ClipboardManager::handle_selection_clear(
     state->confirmed_receipt_id = 0;
     state->receipt_request_sequence = 0;
     state->receipt_pending_dispatch = false;
+    state->receipt_dispatch_marker.reset();
     state->receipt_deadline = std::chrono::steady_clock::time_point::max();
   }
 }
@@ -1903,11 +2027,21 @@ bool ClipboardManager::process_event(
   if (type == XCB_SELECTION_REQUEST) {
     // Ordinary scans yield after one request. Restoration finishes only the
     // bounded queued history within its original timestamp/fence deadline.
+    const auto &request =
+        *reinterpret_cast<const xcb_selection_request_event_t *>(&event);
+    const SelectionState *state = nullptr;
+    if (request.selection == atom_clipboard_) {
+      state = &clipboard_;
+    } else if (request.selection == atom_primary_) {
+      state = &primary_;
+    }
+    const bool credits_receipt =
+        state != nullptr && !state->receipt_pending_dispatch;
     (void)handle_selection_request(
-        *reinterpret_cast<const xcb_selection_request_event_t *>(&event),
-        event.full_sequence,
+        request, event.full_sequence,
         std::min(selection_request_deadline,
-                 std::chrono::steady_clock::now() + timeout_));
+                 std::chrono::steady_clock::now() + timeout_),
+        true, credits_receipt);
     return connection_lost() || requests == RequestScan::Yield;
   }
   if (type == XCB_DESTROY_NOTIFY) {
@@ -1930,6 +2064,10 @@ bool ClipboardManager::process_event(
     (void)handle_incremental_property(
         *reinterpret_cast<const xcb_property_notify_event_t *>(&event),
         selection_request_deadline);
+  } else if (type == XCB_CLIENT_MESSAGE) {
+    xcb_client_message_event_t message{};
+    std::memcpy(&message, &event, sizeof(message));
+    handle_client_message(message, event.full_sequence);
   } else if (type == XCB_SELECTION_CLEAR) {
     handle_selection_clear(
         *reinterpret_cast<const xcb_selection_clear_event_t *>(&event),
@@ -2099,6 +2237,10 @@ std::optional<xcb_generic_event_t> ClipboardManager::wait_for_query_event(
           }
           return std::nullopt;
         }
+      } else if (type == XCB_CLIENT_MESSAGE) {
+        xcb_client_message_event_t message{};
+        std::memcpy(&message, event.get(), sizeof(message));
+        handle_client_message(message, event->full_sequence);
       } else if (type == XCB_SELECTION_CLEAR) {
         handle_selection_clear(
             *reinterpret_cast<const xcb_selection_clear_event_t *>(event.get()),
@@ -2913,6 +3055,7 @@ bool ClipboardManager::publish_payload(
   state.confirmed_receipt_id = 0;
   state.receipt_request_sequence = 0;
   state.receipt_pending_dispatch = false;
+  state.receipt_dispatch_marker.reset();
   state.receipt_deadline = std::chrono::steady_clock::time_point::max();
 
   const auto confirm_deadline = post_release_deadline();

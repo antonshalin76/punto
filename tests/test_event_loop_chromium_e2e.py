@@ -124,17 +124,26 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                           "d rfrb[ ghkj;tybz[\nctqxfc yt hf,jnftn dsltktybt b [jnrtb ")
                 if "multiline" not in self._testMethodName:
                     source = source.replace("\n", " ")
+                if self._testMethodName in {
+                    "test_contenteditable_paragraph_selection_layout_multiline_phrase",
+                    "test_contenteditable_paragraph_selection_layout_multiline_native_undo",
+                }:
+                    source = source.rstrip(" ")
                 prefix = ("before AFTER" if self._testMethodName.endswith("_replay_moves")
                           else "before ")
                 suffix = ("" if (("em_dash_trimmed_space" in self._testMethodName and
                                   not self._testMethodName.endswith("_interior")) or
                                  "current_word_double_space" in self._testMethodName)
-                          else "after" if "em_dash_trimmed_space" in self._testMethodName
+                          else "after" if ("em_dash_trimmed_space" in self._testMethodName or
+                                           "multiline_phrase_single_space" in self._testMethodName)
                           else " after")
                 self.contenteditable_source = (prefix, source, suffix)
                 contents = ('<div><b>' + prefix + '</b><span>' +
                             '</span></div><div><span>'.join(source.split("\n")) +
                             '</span>' + (f'<i>{suffix}</i>' if suffix else '') + '</div>')
+                if self._testMethodName == "test_contenteditable_paragraph_selection_layout_phrase_redirect":
+                    contents += '<div><span>safe</span></div>'
+                    self.contenteditable_source = (prefix, source, suffix + "\nsafe")
             else:
                 source = ("привет" if "translit" in self._testMethodName or
                           "ru_to_en" in self._testMethodName else
@@ -216,12 +225,15 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_trimmed_space_long_word",
                 "test_contenteditable_paragraph_trimmed_space_mixed_raw_keys",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo_xinput_refusal",
                 "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo",
                 "test_contenteditable_paragraph_current_word_double_space",
+                "test_contenteditable_paragraph_selection_layout_multiline_phrase_single_space",
                 "test_contenteditable_paragraph_selection_layout_multiline_phrase_double_space",
             }:
                 cleanup_script += (
@@ -255,6 +267,13 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     'let jumps=0;a.addEventListener("input",()=>{'
                     'if(jumps++)return;const t=a.firstChild.querySelector("b").firstChild;'
                     'getSelection().collapse(t,t.length)});')
+                mutation_state = "jumps,"
+            if self._testMethodName == "test_contenteditable_paragraph_selection_layout_phrase_redirect":
+                cleanup_script += (
+                    'let jumps=0;a.addEventListener("input",e=>{'
+                    'if(jumps||e.inputType!=="insertText"||e.data!=="d")return;'
+                    'jumps++;getSelection().collapse('
+                    'a.lastElementChild.querySelector("span").firstChild,0)});')
                 mutation_state = "jumps,"
             if self.contenteditable_mutation:
                 action = ('let p=a.children[1];' if self.contenteditable_mutation == "duplicate" else
@@ -653,6 +672,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def assert_contenteditable_selection(self, expected, modifiers, target_group,
                                          initial_group=0, *, selected=True,
                                          native_undo=False, guarded_undo=False,
+                                         guarded_undo_redirect=False,
                                          expect_refusal=False):
         prefix, source, suffix = self.contenteditable_source
         original = prefix + source + suffix
@@ -720,6 +740,40 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.desktop_source_role(), target_group)
         if guarded_undo:
             self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+            if guarded_undo_redirect:
+                self.assertEqual(self.browser_state()[-2], 0)
+                attempts = self.word_edit_attempts()
+                diag = len(self.full_diagnostic())
+                self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+                self.pump_until(
+                    lambda: self.word_edit_attempts() > attempts,
+                    "redirected guarded selection undo resolved",
+                )
+                self.pump_until(
+                    lambda: self.browser_state()[-2] > 0,
+                    "redirect listener fired on first undo letter",
+                )
+                self.wait_for_fresh_dom(
+                    self.browser_state()[-1],
+                    "fresh DOM after redirected guarded selection undo",
+                )
+                self.assertEqual(self.browser_state()[-2], 1)
+                self.assertIn("Word edit dispatch status=3", self.full_diagnostic()[diag:])
+                self.assertEqual(self.dispatches(), 1)
+                after_text = self.browser_state()[0]
+                self.assertEqual(after_text, prefix + "d" + suffix)
+                self.assertEqual(after_text.splitlines()[-1], "safe")
+                self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+                self.assertEqual(self.output_count(gtk.KEY_Z, 0), 0)
+                self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+                for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_LEFTSHIFT, gtk.KEY_RIGHTSHIFT,
+                            gtk.KEY_LEFTCTRL, gtk.KEY_RIGHTCTRL,
+                            gtk.KEY_LEFTALT, gtk.KEY_RIGHTALT):
+                    self.assertFalse(self.key_is_down(key), f"key {key} remains pressed")
+                self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+                self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+                self.assertIsNone(self.harness.process.poll())
+                return
             self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
             self.wait_word_dispatches(2, "rich editor guarded selection undo")
             original_caret = len(prefix + source)
@@ -821,10 +875,20 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "в каких прложениях сейчас не работает выделение и хоткеи ",
             (gtk.KEY_LEFTSHIFT,), 1, guarded_undo=True)
 
+    def test_contenteditable_paragraph_selection_layout_phrase_redirect(self):
+        self.assert_contenteditable_selection(
+            "в каких прложениях сейчас не работает выделение и хоткеи ",
+            (gtk.KEY_LEFTSHIFT,), 1, guarded_undo=True, guarded_undo_redirect=True)
+
     def test_contenteditable_paragraph_selection_layout_multiline_phrase(self):
         self.assert_contenteditable_selection(
-            "в каких прложениях\nсейчас не работает выделение и хоткеи ",
+            "в каких прложениях\nсейчас не работает выделение и хоткеи",
             (gtk.KEY_LEFTSHIFT,), 1)
+
+    def test_contenteditable_paragraph_selection_layout_multiline_phrase_single_space(self):
+        self.assert_contenteditable_selection(
+            "в каких прложениях\nсейчас не работает выделение и хоткеи ",
+            (gtk.KEY_LEFTSHIFT,), 1, expect_refusal=True)
 
     def test_contenteditable_paragraph_selection_layout_multiline_phrase_double_space(self):
         self.assert_contenteditable_selection(
@@ -833,7 +897,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_contenteditable_paragraph_selection_layout_multiline_native_undo(self):
         self.assert_contenteditable_selection(
-            "в каких прложениях\nсейчас не работает выделение и хоткеи ",
+            "в каких прложениях\nсейчас не работает выделение и хоткеи",
             (gtk.KEY_LEFTSHIFT,), 1, native_undo=True)
 
     def test_contenteditable_paragraph_selection_case_multiline_phrase(self):
@@ -888,10 +952,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                         "native inverse restores em-dash original text")
         self.assertEqual(self.output_count(gtk.KEY_Z), 0)
         self.set_desktop_layout(0)
+        before_navigation = self.browser_state()[7]
         self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
         for _ in suffix:
             self.harness.send_key(gtk.KEY_LEFT)
-        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+        self.pump_until(lambda: self.browser_state()[7] >= before_navigation + 2 + len(suffix) and
+                        self.browser_state()[:3] == [original, end, end],
                         "caret returned before stale-undo check")
         self.send_chord(())
         self.pump_until(lambda: self.browser_state()[:3] == [converted, end, end],
@@ -913,7 +979,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.output_count(gtk.KEY_Z), 0)
         self.assert_paragraph_clipboard_restored(clipboard)
 
-    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space(self):
+    def prepare_paragraph_em_dash_trimmed_space(self):
         prefix, source, suffix = self.contenteditable_source
         original = prefix + source + suffix
         expected = prefix + "привет—привет " + suffix
@@ -936,6 +1002,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
         )
         self.assertEqual(self.keyboard_group(), 1)
+        return original, expected, end, clipboard
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space(self):
+        original, expected, end, clipboard = self.prepare_paragraph_em_dash_trimmed_space()
         self.assert_paragraph_clipboard_restored(clipboard)
         diag = len(self.full_diagnostic())
         self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
@@ -971,6 +1041,70 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] == [expected + "а", end + 1, end + 1],
                         "next physical key uses RU layout after em-dash space repair")
+
+    def assert_paragraph_em_dash_trimmed_space_double_undo(self, original, end, clipboard):
+        self.wait_word_dispatches(2, "em-dash trimmed-space double Ctrl+Z inverse dispatch")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == [original, end, end],
+            "double Ctrl+Z restores original em-dash text, trailing space and caret",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "em-dash trimmed-space double Ctrl+Z fresh DOM")
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "em-dash trimmed-space double Ctrl+Z settled DOM")
+        self.assertEqual(self.dispatches(), 2)
+        self.assertEqual(self.browser_state()[:3], [original, end, end])
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z, 0), 0)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_SPACE,
+                    gtk.KEY_LEFTCTRL, gtk.KEY_RIGHTCTRL,
+                    gtk.KEY_LEFTSHIFT, gtk.KEY_RIGHTSHIFT,
+                    gtk.KEY_LEFTALT, gtk.KEY_RIGHTALT):
+            self.assertFalse(self.key_is_down(key), f"key {key} remains pressed")
+        self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+        self.assertIsNone(self.harness.process.poll())
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo(self):
+        original, _expected, end, clipboard = self.prepare_paragraph_em_dash_trimmed_space()
+        self.assertEqual(self.dispatches(), 1)
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.pump_for(.035)
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.assert_paragraph_em_dash_trimmed_space_double_undo(original, end, clipboard)
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_during_paste(self):
+        original, _expected, end, clipboard = self.prepare_paragraph_em_dash_trimmed_space()
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.dispatches(), 1)
+        boundary = "before-paste-chord"
+        markers = {
+            name: pathlib.Path("/run", f"punto-e2e-{name}-{boundary}")
+            for name in ("arm", "release")
+        }
+        markers["reached"] = pathlib.Path("/run", f"punto-e2e-{boundary}")
+        markers["no_expiry"] = pathlib.Path("/run/punto-e2e-paste-chord-without-expiry")
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(markers["release"].touch, mode=0o600, exist_ok=True)
+        markers["no_expiry"].touch(mode=0o600)
+        markers["arm"].touch(mode=0o600)
+        try:
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+            self.pump_until(
+                markers["reached"].exists,
+                "em-dash trimmed-space inverse reached pre-paste-chord boundary",
+            )
+            self.assertFalse(markers["arm"].exists())
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        finally:
+            markers["release"].touch(mode=0o600, exist_ok=True)
+        self.assert_paragraph_em_dash_trimmed_space_double_undo(original, end, clipboard)
+        self.assertFalse(markers["no_expiry"].exists())
 
     def check_paragraph_em_dash_trimmed_space_interior(self, *, selected):
         prefix, source, suffix = self.contenteditable_source

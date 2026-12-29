@@ -835,7 +835,9 @@ int EventLoop::run() {
         *x11_session_,
         [this](auto deadline) { return wait_and_buffer(deadline); },
         [this]() { return macro_input_idle(); },
-        [this]() { return macro_can_complete_space(); },
+        [this](const std::bitset<KEY_CNT> &printable) {
+          return macro_can_complete_space(printable);
+        },
         [this](auto deadline, int peer_fd, short peer_events) {
           return wait_and_buffer(deadline, peer_fd, peer_events);
         });
@@ -1548,6 +1550,9 @@ void EventLoop::handle_event(const input_event &ev) {
     if (!modifiers_.any_ctrl() || !modifiers_.any_shift() ||
         modifiers_.any_alt() || modifiers_.any_meta())
       learning_gesture_ = LearningGesture::None;
+    if (!modifiers_.any_ctrl() || modifiers_.any_shift() ||
+        modifiers_.any_alt() || modifiers_.any_meta())
+      protected_undo_ctrl_guard_ = false;
     if (layout_hotkey) {
       reset_async_state();
       buffer_.reset_all();
@@ -1608,19 +1613,37 @@ void EventLoop::handle_event(const input_event &ev) {
       swallow_z_until_release_ = false;
     return;
   }
+  const bool active_protected_undo =
+      protected_undo_active_ || protected_undo_ctrl_guard_;
+  const bool pending_protected_undo =
+      pending_is_undo_ && pending_word_edit_ &&
+      pending_word_edit_->protected_space_inverse();
+  const bool raw_protected_undo =
+      raw_word_candidate_ &&
+      (raw_word_candidate_->kind == RawWordCandidate::Kind::Undo ||
+       raw_word_candidate_->kind == RawWordCandidate::Kind::LearnUndo) &&
+      undo_request_ && undo_request_->protected_space_inverse();
+  const WordEditRequest *active_undo =
+      pending_protected_undo ? &*pending_word_edit_
+                             : (undo_request_ ? &*undo_request_ : nullptr);
   if (!is_release && !is_repeat && code == KEY_Z && modifiers_.any_ctrl() &&
       !modifiers_.any_shift() && !modifiers_.any_alt() &&
-      !modifiers_.any_meta() && (undo_request_ || terminal_insert_only_) &&
+      !modifiers_.any_meta() &&
+      (active_undo || active_protected_undo || terminal_insert_only_) &&
       user_input_sequence_ == undo_input_sequence_ &&
-      std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow &&
+      (active_protected_undo ||
+       std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow) &&
       word_editor_ &&
-      (terminal_insert_only_ || !word_editor_->has_pending_paste() ||
-       (undo_request_ && !undo_request_->expected_editor_token.empty()))) {
+      (terminal_insert_only_ || active_protected_undo ||
+       !word_editor_->has_pending_paste() ||
+       (active_undo && !active_undo->expected_editor_token.empty()))) {
     // A terminal paste receipt proves delivery, not insertion at a known
     // caret. Never turn this undo into blind Backspaces or native SIGTSTP.
-    if (undo_request_)
+    if (undo_request_ && !pending_protected_undo && !raw_protected_undo &&
+        !active_protected_undo)
       queue_undo(false);
     terminal_insert_only_ = false;
+    protected_undo_ctrl_guard_ = false;
     swallow_z_until_release_ = true;
     return;
   }
@@ -1630,6 +1653,8 @@ void EventLoop::handle_event(const input_event &ev) {
   }
 
   ++user_input_sequence_;
+  protected_undo_active_ = false;
+  protected_undo_ctrl_guard_ = false;
   terminal_insert_only_ = false;
   undo_request_.reset();
   undo_exclusion_key_.clear();
@@ -1927,6 +1952,8 @@ void EventLoop::reset_async_state(bool bump_task_barrier) {
 #endif
   pending_word_edit_.reset();
   pending_is_undo_ = false;
+  protected_undo_active_ = false;
+  protected_undo_ctrl_guard_ = false;
   terminal_insert_only_ = false;
   undo_request_.reset();
   undo_exclusion_key_.clear();
@@ -2974,6 +3001,7 @@ void EventLoop::process_word_observation(bool input_idle) {
         clear_word_history();
         buffer_.reset_all();
         input_history_observation_.reset();
+        protected_undo_ctrl_guard_ = false;
         terminal_insert_only_ = false;
         undo_request_.reset();
         undo_exclusion_key_.clear();
@@ -3379,7 +3407,9 @@ void EventLoop::process_pending_word_edit() {
     undo_exclusion_key_.clear();
     return;
   }
+  const bool protected_undo = undo && request.protected_space_inverse();
   macro_active_ = true;
+  protected_undo_active_ = protected_undo;
   const auto macro_started_at = std::chrono::steady_clock::now();
   WordEditOutcome outcome = word_editor_->execute(request);
   bool exact_inverse = true;
@@ -3607,6 +3637,30 @@ void EventLoop::process_pending_word_edit() {
     }
   }
   drain_pending_events();
+  const auto has_pending_ctrl_press_frame = [&] {
+    bool saw_msc = false;
+    bool saw_ctrl_press = false;
+    for (const auto &event : read_frame_events_) {
+      if (event.type == EV_MSC && event.code == MSC_SCAN) {
+        if (saw_msc || saw_ctrl_press)
+          return false;
+        saw_msc = true;
+      } else if (!saw_ctrl_press && event.type == EV_KEY &&
+                 (event.code == KEY_LEFTCTRL || event.code == KEY_RIGHTCTRL) &&
+                 event.value == 1) {
+        saw_ctrl_press = true;
+      } else {
+        return false;
+      }
+    }
+    return saw_ctrl_press;
+  };
+  protected_undo_ctrl_guard_ =
+      protected_undo_active_ && !undo_request_ &&
+      (modifiers_.any_ctrl() || has_pending_ctrl_press_frame()) &&
+      !modifiers_.any_shift() && !modifiers_.any_alt() &&
+      !modifiers_.any_meta() && user_input_sequence_ == undo_input_sequence_;
+  protected_undo_active_ = false;
 }
 
 bool EventLoop::macro_queue_admissible() const noexcept {
@@ -3624,6 +3678,83 @@ bool EventLoop::macro_input_idle() {
     return false;
 
   const bool held_tab_macro = held_tab_ && macro_active_;
+  const bool protected_undo_macro =
+      !ingress_transport_ && !held_tab_ && macro_active_ &&
+      protected_undo_active_;
+  if (protected_undo_macro) {
+    if (held_keys_.any())
+      return false;
+    enum class Stage { CtrlPress, ZPress, ZRelease, CtrlRelease };
+    Stage stage = Stage::CtrlPress;
+    ScanCode ctrl_code = 0;
+    bool frame_has_key = false;
+    bool pending_msc = false;
+    std::size_t next_event = 0;
+    for (;;) {
+      if (next_event == pending_events_.size()) {
+        std::array<pollfd, 2> descriptors{
+            {{STDIN_FILENO, POLLIN, 0}, {stop_signal_fd_, POLLIN, 0}}};
+        const int ready = ::poll(descriptors.data(), descriptors.size(), 0);
+        if (stop_requested_.load(std::memory_order_relaxed) ||
+            descriptors[1].revents != 0 ||
+            (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()))
+          return false;
+        if (ready == 0)
+          return stage == Stage::CtrlPress && !frame_has_key && !pending_msc &&
+                 input_frame_size_ == 0;
+        if (ready < 0 || descriptors[0].revents != POLLIN ||
+            pending_events_.size() >= kMacroEventCapacity ||
+            read_and_buffer_input_event() != MacroReadStatus::Ready ||
+            input_frame_size_ != 0 || next_event == pending_events_.size() ||
+            pending_events_.size() >= kMacroEventCapacity)
+          return false;
+      }
+
+      const auto &event = pending_events_[next_event++];
+      if (event.type == EV_MSC && event.code == MSC_SCAN) {
+        if (pending_msc || frame_has_key)
+          return false;
+        pending_msc = true;
+      } else if (event.type == EV_KEY) {
+        if (frame_has_key)
+          return false;
+        if (stage == Stage::CtrlPress) {
+          if ((event.code != KEY_LEFTCTRL && event.code != KEY_RIGHTCTRL) ||
+              event.value != 1)
+            return false;
+          ctrl_code = event.code;
+        } else if (stage == Stage::ZPress) {
+          if (event.code != KEY_Z || event.value != 1)
+            return false;
+        } else if (stage == Stage::ZRelease) {
+          if (event.code != KEY_Z || event.value != 0)
+            return false;
+        } else {
+          if (event.code != ctrl_code || event.value != 0)
+            return false;
+        }
+        frame_has_key = true;
+        pending_msc = false;
+      } else if (event.type == EV_SYN && event.code == SYN_REPORT &&
+                 event.value == 0) {
+        if (!frame_has_key || pending_msc)
+          return false;
+        frame_has_key = false;
+        if (stage == Stage::CtrlPress) {
+          stage = Stage::ZPress;
+        } else if (stage == Stage::ZPress) {
+          stage = Stage::ZRelease;
+        } else if (stage == Stage::ZRelease) {
+          stage = Stage::CtrlRelease;
+        } else {
+          stage = Stage::CtrlPress;
+          ctrl_code = 0;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
   if (held_tab_macro) {
     if (!held_keys_.test(KEY_TAB) || held_keys_.count() != 1U)
       return false;
@@ -3669,20 +3800,24 @@ bool EventLoop::macro_input_idle() {
   }
 }
 
-bool EventLoop::macro_can_complete_space() {
-  if (!macro_active_ || ingress_transport_ || !x11_session_ ||
+bool EventLoop::macro_can_complete_space(
+    const std::bitset<KEY_CNT> &printable) {
+  if (!macro_active_ || ingress_transport_ || held_tab_ || !x11_session_ ||
       !x11_session_->is_valid())
     return false;
   if (macro_input_idle())
     return true;
-  if (!macro_queue_admissible() || held_tab_ || held_keys_.any())
+  if (!macro_queue_admissible() || held_keys_.any())
     return false;
 
   const bool num_lock_on =
       keyboard_observation_ && keyboard_observation_->num_lock_mask != 0 &&
       (keyboard_observation_->locked_mods &
        keyboard_observation_->num_lock_mask) != 0;
-  const auto plain_printable_key = [num_lock_on](ScanCode code) noexcept {
+  const auto plain_printable_key = [num_lock_on,
+                                    &printable](ScanCode code) noexcept {
+    if (code >= printable.size() || !printable.test(code))
+      return false;
     if (code == KEY_SPACE)
       return true;
     if (!is_letter_key(code))
@@ -4239,6 +4374,7 @@ void EventLoop::poll_config_load_completion() {
     // during this load while discarding any remaining editor candidate.
     finalize_queued_words();
     clear_word_history();
+    protected_undo_ctrl_guard_ = false;
     terminal_insert_only_ = false;
     undo_request_.reset();
     undo_exclusion_key_.clear();

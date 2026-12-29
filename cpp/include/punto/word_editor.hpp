@@ -2,6 +2,7 @@
 
 #include <linux/input.h>
 
+#include <bitset>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -122,7 +123,8 @@ struct WordEditOutcome {
   bool single_paste_selection = false;
   // True when optional repair queued a trailing Space, including uncertain ACK.
   bool repaired_trimmed_space = false;
-  // True when confirmed trimEnd skipped separate Space and bound shorter body.
+  // True when a short-by-one trimEnd paste did not submit separate Space.
+  // replacement_position is bound only when fresh body proof authorizes inverse.
   bool trimmed_space_unrepaired = false;
 };
 
@@ -136,7 +138,7 @@ public:
   explicit WordEditor(
       X11Session &session, WaitFunction wait = {},
       InputIdleFunction input_idle = {},
-      InputIdleFunction can_complete_space = {},
+      std::function<bool(const std::bitset<KEY_CNT> &)> can_complete_space = {},
       std::function<bool(std::chrono::steady_clock::time_point, int, short)>
           wait_peer = {});
   ~WordEditor();
@@ -160,7 +162,7 @@ private:
   X11Session &session_;
   WaitFunction wait_;
   InputIdleFunction input_idle_;
-  InputIdleFunction can_complete_space_;
+  std::function<bool(const std::bitset<KEY_CNT> &)> can_complete_space_;
   std::function<bool(std::chrono::steady_clock::time_point, int, short)>
       wait_peer_;
   std::unique_ptr<ClipboardManager> clipboard_;

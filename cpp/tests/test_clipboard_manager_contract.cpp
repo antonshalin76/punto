@@ -9223,6 +9223,207 @@ void test_guarded_paste_receipt_arm_contract() {
            "normal post-activation read receives bytes and one credit");
     xcb_disconnect(editor.value);
   }
+
+  // 4. Server-ordered synthetic dispatch marker from a separate XCB connection:
+  // requests before the matching marker are served without receipt credit
+  // (both direct with mid-processing marker arrival and deferred), while the
+  // request after the matching marker earns receipt credit; invalid, repeated,
+  // and stale markers cannot activate or bypass the pending marker.
+  for (const bool deferred : {false, true}) {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    Connection editor = connect_to(server.display.c_str());
+    Connection keyboard = connect_to(server.display.c_str());
+    const auto editor_win = create_window(editor.value, editor.screen);
+    const auto editor_client = Access::resource_client_id(*manager, editor_win);
+    expect(editor_client != 0,
+           "resolve editor client id for server-ordered marker test");
+    const auto clipboard = intern_atom(editor.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(editor.value, "UTF8_STRING");
+    const auto prop_seed = intern_atom(editor.value, "PUNTO_MARKER_SEED_PROP");
+    const auto prop_before =
+        intern_atom(editor.value, "PUNTO_MARKER_BEFORE_PROP");
+    const auto prop_after =
+        intern_atom(editor.value, "PUNTO_MARKER_AFTER_PROP");
+    set_active_window(editor.value, editor.screen, editor_win);
+    std::optional<punto::SelectionRead> primary;
+    if (!deferred) {
+      expect(!xcb_ptr(xcb_request_check(
+                 editor.value,
+                 xcb_set_selection_owner_checked(
+                     editor.value, editor_win, XCB_ATOM_PRIMARY,
+                     XCB_CURRENT_TIME))),
+             "editor owns PRIMARY for direct marker order test");
+      primary = manager->get_selection_identity(punto::Selection::Primary);
+      expect(primary && primary->owner == editor_win,
+             "capture editor PRIMARY for direct marker order test");
+    }
+    expect(manager->set_text(sel, "arm-base") == punto::ClipboardResult::Ok,
+           "baseline before server-ordered marker test");
+    const auto saved = manager->capture_payload(sel, Clock::now() + 500ms);
+    expect(saved && saved->payload,
+           "capture baseline before server-ordered marker test");
+    const auto pub = manager->set_payload_if_owner(
+        sel, saved->origin, manager->text_payload("arm-replacement"),
+        Clock::now() + 500ms);
+    expect(pub.completed && pub.generation != 0,
+           "publish replacement before server-ordered marker test");
+    const auto receipt = manager->arm_paste_receipt(
+        sel, editor_client, pub.generation, Clock::now() + 500ms,
+        primary ? &*primary : nullptr);
+    expect(receipt.has_value() && manager->paste_receipt_status(*receipt) ==
+                                      punto::PasteReceiptStatus::Pending,
+           "arm guarded paste receipt for server-ordered marker test");
+
+    const auto queue_conversion = [&](xcb_atom_t prop) {
+      auto err = xcb_ptr(xcb_request_check(
+          editor.value, xcb_convert_selection_checked(
+                            editor.value, editor_win, clipboard, utf8, prop,
+                            XCB_CURRENT_TIME)));
+      expect(!err && xcb_flush(editor.value) > 0,
+             "queue selection conversion for marker order test");
+    };
+    const auto send_marker = [](xcb_connection_t *conn,
+                                const xcb_client_message_event_t &ev) {
+      std::array<char, sizeof(xcb_send_event_request_t::event)> bytes{};
+      static_assert(sizeof(ev) <= bytes.size());
+      std::memcpy(bytes.data(), &ev, sizeof(ev));
+      auto err = xcb_ptr(xcb_request_check(
+          conn, xcb_send_event_checked(conn, 0, ev.window,
+                                       XCB_EVENT_MASK_NO_EVENT, bytes.data())));
+      expect(!err && xcb_flush(conn) > 0, "send synthetic dispatch marker");
+    };
+    const auto pump_one_selection_notify = [&]() {
+      const auto before_seq = manager->selection_request_seq(sel);
+      const auto deadline = Clock::now() + 1s;
+      while (manager->selection_request_seq(sel) == before_seq &&
+             Clock::now() < deadline) {
+        (void)manager->pump_events();
+        if (manager->selection_request_seq(sel) == before_seq) {
+          std::this_thread::sleep_for(1ms);
+        }
+      }
+      expect(manager->selection_request_seq(sel) == before_seq + 1,
+             "serve exactly one selection request");
+      while (Clock::now() < deadline) {
+        if (auto event = xcb_ptr(xcb_poll_for_event(editor.value))) {
+          if ((event->response_type & 0x7fU) == XCB_SELECTION_NOTIFY) {
+            return *reinterpret_cast<xcb_selection_notify_event_t *>(
+                event.get());
+          }
+          continue;
+        }
+        pollfd fd{xcb_get_file_descriptor(editor.value), POLLIN, 0};
+        (void)::poll(&fd, 1, 5);
+      }
+      throw std::runtime_error{"selection notify timeout"};
+    };
+
+    const auto dispatch_deadline = Clock::now() + 500ms;
+    if (deferred) {
+      expect(manager->owns_generation(sel, pub.generation, dispatch_deadline),
+             "owner fence before deferred seed request");
+      queue_conversion(prop_seed);
+      pollfd owner_socket{xcb_get_file_descriptor(Access::connection(*manager)),
+                          POLLIN, 0};
+      expect(::poll(&owner_socket, 1, 500) == 1 &&
+                 (owner_socket.revents & POLLIN) != 0,
+             "owner socket receives deferred seed request before activation");
+    }
+
+    xcb_client_message_event_t marker{};
+    expect(manager->activate_paste_receipt(*receipt, Clock::now() + 1s,
+                                           dispatch_deadline, &marker) &&
+               marker.response_type == XCB_CLIENT_MESSAGE &&
+               marker.format == 8 && marker.window == Access::window(*manager) &&
+               marker.type == clipboard &&
+               std::any_of(std::begin(marker.data.data8),
+                           std::end(marker.data.data8),
+                           [](std::uint8_t byte) { return byte != 0; }),
+           "ordered activation populates non-zero synthetic ClientMessage");
+
+    xcb_client_message_event_t repeated_marker{};
+    expect(!manager->activate_paste_receipt(*receipt, Clock::now() + 1s,
+                                            dispatch_deadline) &&
+               !manager->activate_paste_receipt(*receipt, Clock::now() + 1s,
+                                                dispatch_deadline,
+                                                &repeated_marker),
+           "repeated activation cannot bypass or replace pending marker");
+
+    auto zero_marker = marker;
+    std::memset(zero_marker.data.data8, 0, sizeof(zero_marker.data.data8));
+    auto wrong_marker = marker;
+    wrong_marker.data.data8[0] ^= 0xffU;
+    send_marker(keyboard.value, zero_marker);
+    send_marker(keyboard.value, wrong_marker);
+
+    queue_conversion(prop_before);
+    send_marker(keyboard.value, marker);
+    queue_conversion(prop_after);
+
+    if (deferred) {
+      const auto seed = pump_one_selection_notify();
+      expect(seed.property == prop_seed &&
+                 read_property(editor.value, editor_win, prop_seed, utf8) ==
+                     "arm-replacement" &&
+                 !manager->paste_receipt_seen(*receipt) &&
+                 manager->paste_receipt_request_seq(*receipt) == 0 &&
+                 manager->paste_receipt_status(*receipt) ==
+                     punto::PasteReceiptStatus::Pending,
+             "pre-activation seed request delivers bytes without credit");
+    }
+
+    const auto before = pump_one_selection_notify();
+    expect(before.property == prop_before &&
+               read_property(editor.value, editor_win, prop_before, utf8) ==
+                   "arm-replacement" &&
+               !manager->paste_receipt_seen(*receipt) &&
+               manager->paste_receipt_request_seq(*receipt) == 0 &&
+               manager->paste_receipt_status(*receipt) ==
+                   punto::PasteReceiptStatus::Pending,
+           "pre-marker request delivers bytes without receipt credit");
+
+    const auto after = pump_one_selection_notify();
+    expect(after.property == prop_after &&
+               read_property(editor.value, editor_win, prop_after, utf8) ==
+                   "arm-replacement" &&
+               manager->paste_receipt_seen(*receipt) &&
+               manager->paste_receipt_request_seq(*receipt) == 1 &&
+               manager->paste_receipt_status(*receipt) ==
+                   punto::PasteReceiptStatus::Delivered,
+           "post-marker request delivers bytes and earns receipt credit");
+
+    if (!deferred) {
+      const auto receipt2 = manager->arm_paste_receipt(
+          sel, editor_client, pub.generation, Clock::now() + 500ms);
+      xcb_client_message_event_t marker2{};
+      expect(receipt2.has_value() &&
+                 manager->activate_paste_receipt(*receipt2, Clock::now() + 1s,
+                                                 Clock::now() + 500ms,
+                                                 &marker2),
+             "arm and activate second receipt with fresh marker");
+      send_marker(keyboard.value, marker);
+      const auto stale = request_selection(editor.value, editor_win, *manager,
+                                           clipboard, utf8, prop_before);
+      expect(stale.property == prop_before &&
+                 !manager->paste_receipt_seen(*receipt2) &&
+                 manager->paste_receipt_request_seq(*receipt2) == 0 &&
+                 manager->paste_receipt_status(*receipt2) ==
+                     punto::PasteReceiptStatus::Pending,
+             "stale marker cannot activate a newer receipt");
+      send_marker(keyboard.value, marker2);
+      const auto fresh = request_selection(editor.value, editor_win, *manager,
+                                           clipboard, utf8, prop_after);
+      expect(fresh.property == prop_after &&
+                 manager->paste_receipt_seen(*receipt2) &&
+                 manager->paste_receipt_request_seq(*receipt2) == 1 &&
+                 manager->paste_receipt_status(*receipt2) ==
+                     punto::PasteReceiptStatus::Delivered,
+             "matching second marker enables direct post-marker receipt");
+    }
+
+    xcb_disconnect(keyboard.value);
+    xcb_disconnect(editor.value);
+  }
 }
 
 } // namespace

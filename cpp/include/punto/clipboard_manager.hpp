@@ -230,12 +230,14 @@ public:
   [[nodiscard]] bool
   check_pending_paste(const PasteReceiptToken &token,
                       std::chrono::steady_clock::time_point deadline);
-  /** Activate a reserved receipt immediately after the final ownership fence. */
+  /** When supplied, dispatch_marker must follow the paste press on the
+   * keyboard connection. Only later requests may acknowledge delivery. */
   bool activate_paste_receipt(
       const PasteReceiptToken &token,
       std::chrono::steady_clock::time_point receipt_deadline,
       std::chrono::steady_clock::time_point operation_deadline =
-          std::chrono::steady_clock::time_point::max());
+          std::chrono::steady_clock::time_point::max(),
+      xcb_client_message_event_t *dispatch_marker = nullptr);
   [[nodiscard]] PasteReceiptStatus
   paste_receipt_status(const PasteReceiptToken &token) const noexcept;
   [[nodiscard]] bool
@@ -318,6 +320,7 @@ private:
     std::uint64_t confirmed_receipt_id = 0;
     std::uint64_t receipt_request_sequence = 0;
     bool receipt_pending_dispatch = false;
+    std::optional<std::array<std::uint8_t, 20>> receipt_dispatch_marker;
     std::chrono::steady_clock::time_point receipt_deadline =
         std::chrono::steady_clock::time_point::max();
     xcb_window_t observed_owner = XCB_WINDOW_NONE;
@@ -467,6 +470,8 @@ private:
   complete_peer_requests(xcb_window_t requestor,
                          std::initializer_list<PeerRequest> requests,
                          std::chrono::steady_clock::time_point deadline);
+  void handle_client_message(const xcb_client_message_event_t &event,
+                             std::uint32_t sequence) noexcept;
   void handle_selection_clear(const xcb_selection_clear_event_t &event,
                               std::uint32_t sequence) noexcept;
   void handle_owner_change(const xcb_generic_event_t &event) noexcept;

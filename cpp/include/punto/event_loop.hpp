@@ -154,7 +154,7 @@ private:
   void flush_unfinished_read_frame();
   [[nodiscard]] bool macro_queue_admissible() const noexcept;
   bool macro_input_idle();
-  bool macro_can_complete_space();
+  bool macro_can_complete_space(const std::bitset<KEY_CNT> &printable);
   enum class MacroReadStatus { Ready, Ignored, Closed };
   MacroReadStatus read_and_buffer_input_event();
   bool wait_and_buffer(std::chrono::steady_clock::time_point deadline,
@@ -364,6 +364,8 @@ private:
   int ingress_ready_fd_ = -1;
   bool defer_frame_output_ = false;
   bool macro_active_ = false;
+  bool protected_undo_active_ = false;
+  bool protected_undo_ctrl_guard_ = false;
   bool macro_input_eof_ = false;
   std::chrono::steady_clock::time_point last_key_event_at_{};
   std::uint64_t word_dispatches_ = 0;

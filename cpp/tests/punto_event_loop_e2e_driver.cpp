@@ -191,6 +191,18 @@ extern "C" bool punto_e2e_expire_first_paste_guard() {
   return consume_private_fault_marker("/run/punto-e2e-expire-first-paste-guard");
 }
 
+extern "C" void punto_e2e_replay_boundary(bool submitted) {
+  if (submitted) {
+    hold_private_paste_boundary("/run/punto-e2e-arm-replay-ack",
+                                "/run/punto-e2e-replay-ack-held",
+                                "/run/punto-e2e-release-replay-ack");
+  } else {
+    hold_private_paste_boundary("/run/punto-e2e-arm-replay-admission",
+                                "/run/punto-e2e-replay-admission-held",
+                                "/run/punto-e2e-release-replay-admission");
+  }
+}
+
 extern "C" void punto_e2e_before_paste_retry() {
   const int first = ::open("/run/punto-e2e-before-paste-retry",
                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,

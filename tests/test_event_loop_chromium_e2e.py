@@ -102,6 +102,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             elif self._testMethodName in {
                 "test_contenteditable_paragraph_automatic_layout_interior",
                 "test_contenteditable_paragraph_automatic_layout_interior_manual",
+                "test_contenteditable_paragraph_automatic_layout_interior_stale_first",
+                "test_contenteditable_paragraph_automatic_layout_interior_checked_press",
             }:
                 self.contenteditable_source = ("before ", "", "after")
                 contents = '<div><b>before </b><span>after</span></div>'
@@ -1174,7 +1176,6 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def check_paragraph_em_dash_trimmed_space_interior(self, *, selected):
         prefix, source, suffix = self.contenteditable_source
         original = prefix + source + suffix
-        expected = prefix + "привет—привет " + suffix
         start = len(prefix)
         end = len(prefix + source)
         self.set_desktop_layout(0)
@@ -1201,29 +1202,20 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "rich editor publishes physically selected text with trailing space",
             )
         attempts = self.word_edit_attempts()
+        diag = len(self.full_diagnostic())
         self.send_chord((gtk.KEY_LEFTSHIFT,) if selected else ())
         self.pump_until(
             lambda: self.word_edit_attempts() > attempts,
             "interior em-dash trimmed-space operation resolved",
         )
-        dispatches = self.dispatches()
-        if dispatches == 0:
-            self.wait_for_fresh_dom(self.browser_state()[-1],
-                                    "fresh DOM after interior em-dash refusal")
-            expected_bounds = [original, start, end] if selected else [original, end, end]
-            self.assertEqual(self.browser_state()[:3], expected_bounds)
-            self.assertEqual(self.dispatches(), 0)
-            self.assertEqual(self.keyboard_group(), 0)
-        else:
-            self.assertEqual(dispatches, 1)
-            self.pump_until(
-                lambda: self.browser_state()[:3] == [expected, end, end],
-                "interior em-dash transformation preserves trailing separator",
-            )
-            self.wait_for_fresh_dom(self.browser_state()[-1],
-                                    "fresh DOM after interior em-dash transformation")
-            self.assertEqual(self.browser_state()[:3], [expected, end, end])
-            self.assertEqual(self.keyboard_group(), 1)
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "fresh DOM after interior em-dash refusal")
+        expected_bounds = [original, start, end] if selected else [original, end, end]
+        self.assertEqual(self.browser_state()[:3], expected_bounds)
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+        self.assertNotIn("clipboard_publish generation=", self.full_diagnostic()[diag:])
         self.assert_paragraph_clipboard_restored(clipboard)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
@@ -1413,6 +1405,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_contenteditable_paragraph_automatic_layout_interior_manual(self):
         self.check_paragraph_automatic_layout_interior(manual=True)
+
+    def test_contenteditable_paragraph_automatic_layout_interior_stale_first(self):
+        self.check_paragraph_automatic_layout_interior(
+            manual=True, replay_boundary="admission", hold_seconds=.06)
+
+    def test_contenteditable_paragraph_automatic_layout_interior_checked_press(self):
+        self.check_paragraph_automatic_layout_interior(
+            manual=False, replay_boundary="ack", hold_seconds=.05)
 
     def test_contenteditable_paragraph_trimmed_space_undo(self):
         self.check_paragraph_automatic_layout(undo=True, trimmed=True)
@@ -2565,7 +2565,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
-    def check_paragraph_automatic_layout_interior(self, *, manual):
+    def check_paragraph_automatic_layout_interior(self, *, manual,
+                                                  replay_boundary=None,
+                                                  hold_seconds=0.0):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
         helper_pid = self.session_bridge_process.pid
@@ -2590,38 +2592,79 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.harness.send_key(gtk.KEY_SPACE)
             self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn after", 14, 14],
                             "manual interior word with trailing space")
-            serial = self.browser_state()[-1]
-            self.harness.send_key(gtk.KEY_PAUSE)
+        markers = None
+        if replay_boundary is not None:
+            markers = {
+                "arm": pathlib.Path(f"/run/punto-e2e-arm-replay-{replay_boundary}"),
+                "held": pathlib.Path(f"/run/punto-e2e-replay-{replay_boundary}-held"),
+                "release": pathlib.Path(f"/run/punto-e2e-release-replay-{replay_boundary}"),
+            }
+            for marker in markers.values():
+                marker.unlink(missing_ok=True)
+                self.addCleanup(marker.unlink, missing_ok=True)
+            self.addCleanup(markers["release"].touch, mode=0o600, exist_ok=True)
+        attempts = self.word_edit_attempts()
+        serial = self.browser_state()[-1]
+        trigger = gtk.KEY_PAUSE if manual else gtk.KEY_SPACE
+        if markers is not None:
+            markers["arm"].touch(mode=0o600)
+            try:
+                self.harness.send_key(trigger)
+                self.pump_until(
+                    markers["held"].exists,
+                    f"interior replay {replay_boundary} boundary reached",
+                )
+                self.assertFalse(
+                    markers["arm"].exists(),
+                    f"interior replay {replay_boundary} hook was consumed",
+                )
+                self.pump_for(hold_seconds)
+            finally:
+                markers["release"].touch(mode=0o600, exist_ok=True)
         else:
-            serial = self.browser_state()[-1]
-            self.harness.send_key(gtk.KEY_SPACE)
-        self.pump_until(lambda: self.browser_state()[-1] > serial and
-                        self.browser_state()[:3] == ["before привет after", 14, 14],
-                        "rich interior paragraph corrects word and preserves right text")
-        self.wait_word_dispatches(1, "rich interior paragraph correction dispatch")
-        self.wait_for_fresh_dom(self.browser_state()[-1],
-                                "fresh DOM after rich interior paragraph correction")
-        self.assertEqual(self.browser_state()[:3], ["before привет after", 14, 14])
-        self.assertEqual(self.keyboard_group(), 1)
-        self.assertEqual(self.desktop_source_role(), 1)
-        self.assert_paragraph_clipboard_restored(clipboard)
-        undo_serial = self.browser_state()[-1]
-        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
-        self.wait_word_dispatches(2, "rich interior paragraph inverse dispatch")
-        self.pump_until(lambda: self.browser_state()[-1] > undo_serial and
-                        self.browser_state()[:3] == ["before ghbdtn after", 14, 14],
-                        "Ctrl+Z undoes only interior correction and preserves right text")
-        self.wait_for_fresh_dom(self.browser_state()[-1],
-                                "fresh DOM after rich interior paragraph inverse")
-        self.assertEqual(self.browser_state()[:3], ["before ghbdtn after", 14, 14])
-        self.assertEqual(self.keyboard_group(), 0)
-        self.assertEqual(self.desktop_source_role(), 0)
-        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
-        self.assertEqual(self.output_count(gtk.KEY_Z, 0), 0)
+            self.harness.send_key(trigger)
+        if replay_boundary == "admission":
+            self.pump_until(
+                lambda: self.word_edit_attempts() > attempts,
+                "stale interior replay admission resolved",
+            )
+            self.pump_until(
+                lambda: self.browser_state()[:3] == ["before ghbdtn after", 14, 14],
+                "stale interior replay preserves unchanged text and collapsed caret",
+            )
+            self.wait_for_fresh_dom(self.browser_state()[-1],
+                                    "fresh DOM after stale interior replay refusal")
+            self.assertEqual(self.browser_state()[:3], ["before ghbdtn after", 14, 14])
+            self.assertEqual(self.dispatches(), 0)
+            self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+        else:
+            self.pump_until(lambda: self.browser_state()[-1] > serial and
+                            self.browser_state()[:3] == ["before привет after", 14, 14],
+                            "rich interior paragraph corrects word and preserves right text")
+            self.wait_word_dispatches(1, "rich interior paragraph correction dispatch")
+            self.wait_for_fresh_dom(self.browser_state()[-1],
+                                    "fresh DOM after rich interior paragraph correction")
+            self.assertEqual(self.browser_state()[:3], ["before привет after", 14, 14])
+            self.assertEqual(self.keyboard_group(), 1)
+            self.assertEqual(self.desktop_source_role(), 1)
+            self.assert_paragraph_clipboard_restored(clipboard)
+            undo_serial = self.browser_state()[-1]
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+            self.wait_word_dispatches(2, "rich interior paragraph inverse dispatch")
+            self.pump_until(lambda: self.browser_state()[-1] > undo_serial and
+                            self.browser_state()[:3] == ["before ghbdtn after", 14, 14],
+                            "Ctrl+Z undoes only interior correction and preserves right text")
+            self.wait_for_fresh_dom(self.browser_state()[-1],
+                                    "fresh DOM after rich interior paragraph inverse")
+            self.assertEqual(self.browser_state()[:3], ["before ghbdtn after", 14, 14])
+            self.assertEqual(self.keyboard_group(), 0)
+            self.assertEqual(self.desktop_source_role(), 0)
+            self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+            self.assertEqual(self.output_count(gtk.KEY_Z, 0), 0)
+            self.assert_paragraph_clipboard_restored(clipboard)
+            self.assertEqual(self.dispatches(), 2)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
-        self.assert_paragraph_clipboard_restored(clipboard)
         self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
-        self.assertEqual(self.dispatches(), 2)
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertEqual(self.session_bridge_process.pid, helper_pid)
         self.assertIsNone(self.harness.process.poll())

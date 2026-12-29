@@ -3644,8 +3644,67 @@ void EventLoop::process_pending_word_edit() {
   const bool submitted_protected_undo =
       protected_undo && (outcome.status == WordEditStatus::Dispatched ||
                          outcome.status == WordEditStatus::PartialFailure);
+  protected_undo_active_ =
+      submitted_protected_undo || clean_protected_undo_refusal;
+  protected_undo_ctrl_guard_ = false;
+  protected_undo_ctrl_spent_ = false;
+  if (protected_undo_active_ && !ingress_transport_) {
+    // Capture already-readable evdev events before releasing protection or
+    // re-arming a clean refusal, including uncertain paste outcomes.
+    for (std::size_t reads = 0;
+         reads < kMacroEventCapacity &&
+         pending_events_.size() < kMacroEventCapacity && !macro_input_eof_ &&
+         !held_tab_ && !stop_requested_.load(std::memory_order_relaxed);
+         ++reads) {
+      std::array<pollfd, 2> descriptors{
+          {{STDIN_FILENO, POLLIN, 0}, {stop_signal_fd_, POLLIN, 0}}};
+      const int ready = ::poll(descriptors.data(), descriptors.size(), 0);
+      if (ready < 0) {
+        if (errno == EINTR)
+          continue;
+        fail_input_pipeline();
+        break;
+      }
+      if (descriptors[1].revents & POLLIN) {
+        drain_fd(stop_signal_fd_);
+        request_stop();
+        break;
+      }
+      if (ready == 0 || descriptors[1].revents != 0)
+        break;
+      if (descriptors[0].revents & (POLLIN | POLLHUP)) {
+        const auto before_events = pending_events_.size();
+        const auto status = read_and_buffer_input_event();
+        if (status == MacroReadStatus::Closed)
+          break;
+        if (status == MacroReadStatus::Ignored)
+          continue;
+        if (input_frame_size_ != 0 || pending_events_.size() == before_events)
+          break;
+      } else if (descriptors[0].revents & (POLLERR | POLLNVAL)) {
+        fail_input_pipeline();
+        break;
+      } else {
+        break;
+      }
+    }
+  }
+  const bool protected_undo_capacity_reached =
+      protected_undo_active_ && pending_events_.size() >= kMacroEventCapacity;
+  drain_pending_events();
+  const bool rearm_clean_protected_undo =
+      clean_protected_undo_refusal && protected_undo_active_ &&
+      !protected_undo_capacity_reached && !undo_request_ &&
+      !raw_word_candidate_ && queued_word_candidates_.empty() &&
+      !pending_word_edit_ && !pending_is_undo_ && !held_tab_ && !pause_down_ &&
+      pending_events_.empty() && !read_frame_passthrough_ &&
+      !macro_input_eof_ && !stop_requested_.load(std::memory_order_relaxed) &&
+      exit_code_ == 0 && !config_load_pending_ &&
+      (!ipc_mailbox_ || !ipc_mailbox_->has_pending_mutation()) &&
+      user_input_sequence_ == undo_input_sequence_ &&
+      std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow;
   if (undo) {
-    if (clean_protected_undo_refusal) {
+    if (rearm_clean_protected_undo) {
       // Refused cleanly before any paste. Keep the original inverse for the
       // next physical gesture, including its position and original deadline.
       undo_request_ = std::move(request);
@@ -3655,10 +3714,6 @@ void EventLoop::process_pending_word_edit() {
       undo_exclusion_key_.clear();
     }
   }
-  protected_undo_active_ = submitted_protected_undo;
-  protected_undo_ctrl_guard_ = false;
-  protected_undo_ctrl_spent_ = false;
-  drain_pending_events();
   const auto has_pending_ctrl_press_frame = [&] {
     bool saw_msc = false;
     bool saw_ctrl_press = false;
@@ -3681,7 +3736,7 @@ void EventLoop::process_pending_word_edit() {
       (modifiers_.any_ctrl() && !protected_undo_ctrl_spent_) ||
       (!modifiers_.any_ctrl() && has_pending_ctrl_press_frame());
   protected_undo_ctrl_guard_ =
-      protected_undo_active_ && !undo_request_ &&
+      submitted_protected_undo && protected_undo_active_ && !undo_request_ &&
       ctrl_held_without_consumed_z && !modifiers_.any_shift() &&
       !modifiers_.any_alt() && !modifiers_.any_meta() &&
       user_input_sequence_ == undo_input_sequence_ &&

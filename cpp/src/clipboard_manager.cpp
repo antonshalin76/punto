@@ -28,6 +28,7 @@ namespace punto {
 extern "C" void
 punto_e2e_before_clipboard_payload_transfer(std::uint64_t receipt_id);
 extern "C" bool punto_e2e_expire_first_paste_guard();
+extern "C" void punto_e2e_before_paste_retry_guard();
 #endif
 
 namespace {
@@ -1434,8 +1435,8 @@ ClipboardManager::PeerCompletion ClipboardManager::complete_peer_requests(
                                                   result));
   if (result != x11_detail::XcbOperationResult::Success &&
       result != x11_detail::XcbOperationResult::TimedOut) {
-    log_fence_failure("peer_barrier", "peer", xcb_result_name(result));
     fail_closed();
+    log_fence_failure("peer_barrier", "peer", xcb_result_name(result));
     return PeerCompletion::Fatal;
   }
   bool delivered = result == x11_detail::XcbOperationResult::Success;
@@ -1490,8 +1491,8 @@ ClipboardManager::PeerCompletion ClipboardManager::complete_peer_requests(
   }
   delivered = delivered && std::chrono::steady_clock::now() < deadline;
   if (fatal) {
-    log_fence_failure("peer_check", "peer", fatal_reason);
     fail_closed();
+    log_fence_failure("peer_check", "peer", fatal_reason);
     return PeerCompletion::Fatal;
   }
   if (gone) {
@@ -1869,11 +1870,26 @@ bool ClipboardManager::drain_queued_events_to_fence(
     }
     ++processed;
     record_polled_event();
-    if (guarded_request != nullptr &&
-        (event->response_type & 0x7fU) == XCB_SELECTION_REQUEST) {
-      // The caller releases its server grab before serving this exact event.
-      *guarded_request = event.release();
-      return false;
+    if (guarded_request != nullptr) {
+      const auto type =
+          static_cast<std::uint8_t>(event->response_type & 0x7fU);
+      const bool yield_property =
+          type == XCB_PROPERTY_NOTIFY && [&] {
+            const auto &property =
+                *reinterpret_cast<const xcb_property_notify_event_t *>(
+                    event.get());
+            return property.state == XCB_PROPERTY_DELETE &&
+                   std::any_of(outgoing_.begin(), outgoing_.end(),
+                               [&](const auto &transfer) {
+                                 return transfer.requestor == property.window &&
+                                        transfer.property == property.atom;
+                               });
+          }();
+      if (type == XCB_SELECTION_REQUEST || yield_property) {
+        // The caller releases its server grab before serving this exact event.
+        *guarded_request = event.release();
+        return false;
+      }
     }
     if (process_event(*event, deadline,
                       handling_selection_request_
@@ -2480,7 +2496,8 @@ bool ClipboardManager::publish_payload(
     Selection sel, SelectionPayload payload, xcb_timestamp_t timestamp,
     std::chrono::steady_clock::time_point deadline, PublishPhase phase,
     const SelectionRead *expected, PayloadPublication *publication,
-    bool allow_prewrite_timeout_retry, const SelectionRead *pinned_primary) {
+    bool allow_prewrite_timeout_retry, const SelectionRead *pinned_primary,
+    const std::function<bool()> *admit_before_write) {
   const auto caller_deadline = deadline;
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||
       (payload &&
@@ -2700,6 +2717,11 @@ bool ClipboardManager::publish_payload(
       if (!payload && expected->owner == XCB_WINDOW_NONE) {
         return release_guard("noop_release");
       }
+      if (admit_before_write && *admit_before_write &&
+          (!(*admit_before_write)() ||
+           std::chrono::steady_clock::now() >= deadline)) {
+        return false;
+      }
       break;
     }
   }
@@ -2870,7 +2892,8 @@ bool ClipboardManager::prepare_publication_witness(
 PayloadPublication ClipboardManager::set_payload_if_owner(
     Selection sel, const SelectionRead &expected, SelectionPayload payload,
     std::chrono::steady_clock::time_point deadline,
-    bool allow_prewrite_timeout_retry, const SelectionRead *pinned_primary) {
+    bool allow_prewrite_timeout_retry, const SelectionRead *pinned_primary,
+    const std::function<bool()> *admit_before_write) {
   PayloadPublication publication;
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||
       !current_connection(expected) ||
@@ -2894,10 +2917,15 @@ PayloadPublication ClipboardManager::set_payload_if_owner(
       !publication_proof_)
     return publication;
   publication.witness_id = publication_proof_->id;
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+  if (admit_before_write != nullptr) {
+    punto_e2e_before_paste_retry_guard();
+  }
+#endif
   (void)publish_payload(sel, std::move(payload), expected.selection_timestamp,
                         deadline, PublishPhase::SetPayload, &expected,
                         &publication, allow_prewrite_timeout_retry,
-                        pinned_primary);
+                        pinned_primary, admit_before_write);
   if (!publication.submitted)
     cancel_publication_witness(publication);
   return publication;

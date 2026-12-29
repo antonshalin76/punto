@@ -206,6 +206,13 @@ extern "C" void punto_e2e_before_paste_retry() {
       "/run/punto-e2e-release-before-paste-retry");
 }
 
+extern "C" void punto_e2e_before_paste_retry_guard() {
+  (void)hold_private_paste_boundary(
+      "/run/punto-e2e-arm-before-paste-retry-guard",
+      "/run/punto-e2e-before-paste-retry-guard-held",
+      "/run/punto-e2e-release-before-paste-retry-guard");
+}
+
 extern "C" void punto_e2e_before_paste_publication() {
   macro_ipc_admitted.store(false, std::memory_order_relaxed);
   macro_ipc_hold.store(true, std::memory_order_release);

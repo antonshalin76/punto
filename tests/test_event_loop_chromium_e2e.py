@@ -1554,7 +1554,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                         "caret after copied prefix")
         return before
 
-    def arm_first_paste_guard_retry_markers(self, *, hold=False):
+    def arm_first_paste_guard_retry_markers(self, *, hold=False, late=False):
         markers = {
             "expire": pathlib.Path("/run/punto-e2e-expire-first-paste-guard"),
             "retry": pathlib.Path("/run/punto-e2e-before-paste-retry"),
@@ -1562,17 +1562,22 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "arm_retry": pathlib.Path("/run/punto-e2e-arm-before-paste-retry"),
             "retry_held": pathlib.Path("/run/punto-e2e-before-paste-retry-held"),
             "release_retry": pathlib.Path("/run/punto-e2e-release-before-paste-retry"),
+            "arm_retry_guard": pathlib.Path("/run/punto-e2e-arm-before-paste-retry-guard"),
+            "retry_guard_held": pathlib.Path("/run/punto-e2e-before-paste-retry-guard-held"),
+            "release_retry_guard": pathlib.Path("/run/punto-e2e-release-before-paste-retry-guard"),
         }
         for marker in markers.values():
             marker.unlink(missing_ok=True)
             self.addCleanup(marker.unlink, missing_ok=True)
         if hold:
+            arm_key = "arm_retry_guard" if late else "arm_retry"
+            release_key = "release_retry_guard" if late else "release_retry"
             self.addCleanup(
-                markers["release_retry"].touch,
+                markers[release_key].touch,
                 mode=0o600,
                 exist_ok=True,
             )
-            markers["arm_retry"].touch(mode=0o600)
+            markers[arm_key].touch(mode=0o600)
         markers["expire"].touch(mode=0o600)
         return markers
 
@@ -1624,7 +1629,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
-    def check_paragraph_first_paste_guard_retry_refuses(self, *, mutate, assert_intact):
+    def check_paragraph_first_paste_guard_retry_refuses(
+        self, *, mutate, assert_intact, late=False, expected_stage="paste_retry_context"
+    ):
         daemon_pid = self.harness.process.pid
         helper_pid = self.session_bridge_process.pid
         before = self.prepare_paragraph_after_browser_copy()
@@ -1634,17 +1641,20 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             lambda: self.browser_state()[:3] == ["before ghbdtn ", 14, 14],
             "paragraph word and space ready before blocked paste retry",
         )
-        markers = self.arm_first_paste_guard_retry_markers(hold=True)
+        markers = self.arm_first_paste_guard_retry_markers(hold=True, late=late)
+        held_key = "retry_guard_held" if late else "retry_held"
+        release_key = "release_retry_guard" if late else "release_retry"
         diag = len(self.full_diagnostic())
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(
-            markers["retry_held"].exists,
-            "paste retry boundary held after checked guard release",
+            markers[held_key].exists,
+            "paste retry boundary held after witness prep" if late
+            else "paste retry boundary held after checked guard release",
         )
         mutate()
-        markers["release_retry"].touch(mode=0o600)
+        markers[release_key].touch(mode=0o600)
         self.pump_until(
-            lambda: "Word edit dispatch status=1 rejection_stage=paste_retry_context" in
+            lambda: f"Word edit dispatch status=1 rejection_stage={expected_stage}" in
                     self.full_diagnostic()[diag:],
             "mutated paste retry refused after native selection and before publication",
         )
@@ -1653,6 +1663,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertFalse(markers["expire"].exists(), "first paste guard fault must be consumed")
         self.assertTrue(markers["retry"].exists(), "single paste retry handoff must be reached")
         self.assertFalse(markers["retry_extra"].exists(), "paste retry must run at most once")
+        if late:
+            self.assertNotIn("[punto-e2e] clipboard_publish", self.full_diagnostic()[diag:])
         self.assertEqual(self.dispatches(), 0)
         assert_intact(before)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
@@ -1678,6 +1690,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.check_paragraph_first_paste_guard_retry_refuses(
             mutate=lambda: self.harness.send_key(gtk.KEY_LEFTSHIFT),
             assert_intact=check_input,
+            late=True,
+            expected_stage="clipboard_ownership",
         )
 
     def test_contenteditable_paragraph_automatic_layout_first_paste_guard_retry_foreign_copy_refuses(self):

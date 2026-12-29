@@ -3386,6 +3386,91 @@ void test_conditional_publication_readmission(
 void test_conditional_publication_releases_before_serving_request() {
   test_conditional_publication_readmission(
       2, publication_guard_fault::Stage::None);
+  using namespace std::chrono_literals;
+  Connection connection = connect_to();
+  auto manager = punto::ClipboardManagerTestAccess::make(connection.value,
+                                                         connection.screen);
+  Connection observer = connect_to();
+  punto::ClipboardManagerTestAccess::attach_witness(
+      *manager,
+      punto::ClipboardManagerTestAccess::make(observer.value, observer.screen));
+  Connection observer2 = connect_to();
+  auto witness2 =
+      punto::ClipboardManagerTestAccess::make(observer2.value, observer2.screen);
+  Connection peer = connect_to();
+  const auto window = create_window(peer.value, peer.screen);
+  const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+  const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
+  const auto incr = intern_atom(peer.value, "INCR");
+  const auto property = intern_atom(peer.value, "PUNTO_GUARD_INCR_ACK");
+  const auto unrelated = intern_atom(peer.value, "PUNTO_GUARD_UNRELATED");
+  const auto absent =
+      manager->get_selection_identity(punto::Selection::Clipboard);
+  expect(absent.has_value(), "capture absent baseline for guarded INCR ACK");
+  const std::size_t chunk =
+      punto::ClipboardManagerTestAccess::maximum_payload_bytes(*manager);
+  const std::string large(chunk + 32, 'i');
+  const auto initial = manager->set_payload_if_owner(
+      punto::Selection::Clipboard, *absent, manager->text_payload(large),
+      std::chrono::steady_clock::now() + 200ms);
+  expect(initial.completed, "publish INCR-sized baseline");
+  manager->cancel_publication_witness(initial);
+  auto req_err = xcb_ptr(xcb_request_check(
+      peer.value, xcb_convert_selection_checked(peer.value, window, clipboard,
+                                                utf8, property,
+                                                XCB_CURRENT_TIME)));
+  expect(!req_err, "start outgoing INCR transfer before guarded publish");
+  const auto notify = await_selection_notify(peer.value, *manager);
+  expect(notify.property == property, "receive INCR header notification");
+  auto header = xcb_ptr(xcb_get_property_reply(
+      peer.value,
+      xcb_get_property(peer.value, 0, window, property,
+                       XCB_GET_PROPERTY_TYPE_ANY, 0, 1),
+      nullptr));
+  expect(header && header->type == incr, "outgoing transfer entered INCR");
+  const auto origin =
+      manager->get_selection_identity(punto::Selection::Clipboard);
+  expect(origin.has_value(), "capture origin while INCR transfer is active");
+  const std::uint32_t marker = 1;
+  expect(!xcb_ptr(xcb_request_check(
+             peer.value, xcb_change_property_checked(
+                             peer.value, XCB_PROP_MODE_REPLACE, window,
+                             unrelated, XCB_ATOM_CARDINAL, 32, 1, &marker))) &&
+             !xcb_ptr(xcb_request_check(
+                 peer.value,
+                 xcb_delete_property_checked(peer.value, window, unrelated))) &&
+             !xcb_ptr(xcb_request_check(
+                 peer.value,
+                 xcb_delete_property_checked(peer.value, window, property))),
+         "queue unrelated and active INCR PropertyDelete before guard");
+  auto synced = xcb_ptr(xcb_get_input_focus_reply(
+      peer.value, xcb_get_input_focus(peer.value), nullptr));
+  expect(synced != nullptr, "server accepted queued INCR PropertyDelete");
+  punto::ClipboardManagerTestAccess::attach_witness(*manager,
+                                                    std::move(witness2));
+  publication_guard_fault::reset(connection.value);
+  publication_guard_fault::peer_window = window;
+  publication_guard_fault::payload_property = property;
+  const auto pub = manager->set_payload_if_owner(
+      punto::Selection::Clipboard, *origin, manager->text_payload("after-incr"),
+      std::chrono::steady_clock::now() + 100ms);
+  expect(pub.submitted && pub.completed && manager->is_open() &&
+             publication_guard_fault::grabs == 2 &&
+             publication_guard_fault::releases == 2 &&
+             !publication_guard_fault::held &&
+             publication_guard_fault::writes == 1 &&
+             publication_guard_fault::writes_while_held == 1 &&
+             publication_guard_fault::responses == 1 &&
+             publication_guard_fault::responses_while_held == 0,
+         "guarded publish yields active INCR PropertyDelete outside grab "
+         "without yielding unrelated properties");
+  expect(read_property(peer.value, window, property, utf8) ==
+             large.substr(0, chunk) &&
+             manager->get_text(punto::Selection::Clipboard) ==
+                 std::optional<std::string>{"after-incr"},
+         "yielded INCR ACK delivers chunk outside grab and commits new value");
+  publication_guard_fault::reset();
+  xcb_disconnect(peer.value);
 }
 
 void test_conditional_publication_readmission_refusals() {
@@ -7590,6 +7675,63 @@ void test_prewrite_timeout_retry_contract() {
     }
     guard::reset();
     xcb_disconnect(editor.value);
+  }
+
+  // 6. Final-guard admission callback evaluates once inside the final grab
+  // after queued peer yields: denied releases cleanly without Set and cancels
+  // witness, while idle publishes normally.
+  for (const bool admit : {false, true}) {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    Connection peer = connect_to(server.display.c_str());
+    const auto peer_window = create_window(peer.value, peer.screen);
+    const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(peer.value, "UTF8_STRING");
+    const auto property = intern_atom(peer.value, "PUNTO_ADMIT_YIELD_PROP");
+    expect(manager->set_text(sel, "admit-base") == punto::ClipboardResult::Ok,
+           "baseline for final-guard admission check");
+    const auto origin = manager->get_selection_identity(sel);
+    expect(origin.has_value(), "origin for final-guard admission check");
+    expect(!xcb_ptr(xcb_request_check(
+               peer.value,
+               xcb_convert_selection_checked(peer.value, peer_window, clipboard,
+                                             utf8, property,
+                                             XCB_CURRENT_TIME))),
+           "queue peer request before final-guard admission check");
+    auto synced = xcb_ptr(xcb_get_input_focus_reply(
+        peer.value, xcb_get_input_focus(peer.value), nullptr));
+    expect(synced != nullptr, "sync queued peer request");
+    guard::reset(Access::connection(*manager));
+    guard::peer_window = peer_window;
+    guard::payload_property = property;
+    unsigned int calls = 0;
+    bool called_held = false;
+    const std::function<bool()> check = [&] {
+      ++calls;
+      called_held = guard::held;
+      return admit;
+    };
+    const auto pub = manager->set_payload_if_owner(
+        sel, *origin, manager->text_payload("admit-new"), Clock::now() + 200ms,
+        false, nullptr, &check);
+    expect(calls == 1 && called_held && guard::grabs == 2 &&
+               guard::releases == 2 && !guard::held && guard::responses == 1 &&
+               guard::responses_while_held == 0 && manager->is_open() &&
+               pub.submitted == admit && pub.completed == admit &&
+               !pub.retryable_prewrite_timeout &&
+               guard::writes == (admit ? 1U : 0U) &&
+               guard::writes_while_held == (admit ? 1U : 0U) &&
+               (Access::witness(*manager) != nullptr) == admit,
+           "final-guard admission runs once after yield and gates Set cleanly");
+    const auto notify = await_selection_notify(peer.value, *manager);
+    expect(notify.property == property &&
+               read_property(peer.value, peer_window, property, utf8) ==
+                   "admit-base" &&
+               manager->get_text(sel) ==
+                   std::optional<std::string>{admit ? "admit-new" : "admit-base"},
+           "yielded peer receives old payload and final clipboard matches "
+           "admission verdict");
+    guard::reset();
+    xcb_disconnect(peer.value);
   }
 }
 

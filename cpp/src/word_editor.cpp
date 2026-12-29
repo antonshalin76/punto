@@ -3246,7 +3246,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       outcome.rejection_stage = "clipboard_ownership";
       prepared->publication = clipboard_->set_payload_if_owner(
           Selection::Clipboard, prepared->previous.origin, replacement_payload,
-          deadline, false, confirmed ? &*confirmed : nullptr);
+          deadline, false, confirmed ? &*confirmed : nullptr,
+          input_idle_ ? &input_idle_ : nullptr);
     }
     if (!prepared->publication.submitted) {
       return;

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -170,7 +171,9 @@ public:
                        SelectionPayload payload,
                        std::chrono::steady_clock::time_point deadline,
                        bool allow_prewrite_timeout_retry = false,
-                       const SelectionRead *pinned_primary = nullptr);
+                       const SelectionRead *pinned_primary = nullptr,
+                       const std::function<bool()> *admit_before_write =
+                           nullptr);
   [[nodiscard]] bool
   restore_payload_if_generation(Selection sel, std::uint64_t generation,
                                 const SelectionSnapshot &previous);
@@ -497,7 +500,8 @@ private:
                   const SelectionRead *expected = nullptr,
                   PayloadPublication *publication = nullptr,
                   bool allow_prewrite_timeout_retry = false,
-                  const SelectionRead *pinned_primary = nullptr);
+                  const SelectionRead *pinned_primary = nullptr,
+                  const std::function<bool()> *admit_before_write = nullptr);
   [[nodiscard]] bool restore_payload(Selection sel, std::uint64_t generation,
                                      SelectionPayload payload);
 

@@ -225,6 +225,11 @@ public:
                     std::uint64_t expected_generation,
                     std::chrono::steady_clock::time_point deadline,
                     const SelectionRead *source_context = nullptr);
+  /** Verify a reserved paste receipt still owns the selection without opening
+   * receipt credit or running blocking peer service. */
+  [[nodiscard]] bool
+  check_pending_paste(const PasteReceiptToken &token,
+                      std::chrono::steady_clock::time_point deadline);
   /** Activate a reserved receipt immediately after the final ownership fence. */
   bool activate_paste_receipt(
       const PasteReceiptToken &token,

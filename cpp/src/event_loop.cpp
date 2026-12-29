@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -833,7 +834,11 @@ int EventLoop::run() {
     word_editor_ = std::make_unique<WordEditor>(
         *x11_session_,
         [this](auto deadline) { return wait_and_buffer(deadline); },
-        [this]() { return macro_input_idle(); });
+        [this]() { return macro_input_idle(); },
+        [this]() { return macro_can_complete_space(); },
+        [this](auto deadline, int peer_fd, short peer_events) {
+          return wait_and_buffer(deadline, peer_fd, peer_events);
+        });
     sound_manager_ =
         std::make_unique<SoundManager>(*x11_session_, config_->sound);
     // A GUI-session change may alter the authorized ~/.config source. Keep a
@@ -2541,7 +2546,7 @@ HotkeyAction EventLoop::determine_hotkey_action() const {
 
 void EventLoop::queue_undo(bool learn) {
   finalize_queued_words();
-  if (!learn && (!undo_request_ || !undo_request_->repaired_trimmed_space))
+  if (!learn && (!undo_request_ || !undo_request_->protected_space_inverse()))
     undo_exclusion_key_.clear();
   learning_gesture_ = learn ? LearningGesture::Finished : LearningGesture::None;
   raw_word_candidate_ = RawWordCandidate{
@@ -2646,7 +2651,7 @@ void EventLoop::finish_word_candidate(
         pending_is_undo_ = true;
         pending_learning_word_ =
             learn ? std::move(undo_exclusion_key_) : std::string{};
-        if (pending_word_edit_->repaired_trimmed_space) {
+        if (pending_word_edit_->protected_space_inverse()) {
           undo_request_.reset();
           return;
         }
@@ -3389,7 +3394,7 @@ void EventLoop::process_pending_word_edit() {
                                              std::memory_order_relaxed);
   if (undo && learned_word.empty() &&
       outcome.status == WordEditStatus::Rejected &&
-      !request.repaired_trimmed_space && !request.trimmed_space_unrepaired &&
+      !request.protected_space_inverse() &&
       outcome.allow_native_undo_fallback &&
       outcome.rejection_stage != "inverse_editor_changed" &&
       request.expected_position &&
@@ -3432,49 +3437,48 @@ void EventLoop::process_pending_word_edit() {
   complete_word_edit(request, outcome, undo, corrected_task,
                      corrected_original_key, exact_inverse, learned_word);
   if (outcome.status == WordEditStatus::Dispatched &&
-      record != word_history_.end()) {
-    if (outcome.trimmed_space_unrepaired) {
-      // The trailing space was trimmed and not repaired; drop buffered
-      // separator history while keeping undo_request_ for the shorter body.
-      clear_word_history();
-      buffer_.reset_all();
-    } else {
-      // Apply AUTO to its own word, never to the live tail. Only the newest
-      // record owns the predecessor retained by the physical input buffer.
-      const bool latest = std::next(record) == word_history_.end() &&
-                          buffer_.has_stored_separator();
-      const auto &previous = buffer_.last_context();
-      if (undo_request_ && buffer_.has_stored_separator() &&
-          !buffer_.last_word().empty() && !outcome.editor_token.empty() &&
-          previous.editor_token == outcome.editor_token &&
-          outcome.original == request.expected) {
-        const auto keys = buffer_.last_word();
-        undo_request_->before_auto =
-            WordEditRequest::AutoHistory{{keys.begin(), keys.end()},
-                                         previous.visible,
-                                         latest || previous.manually_edited};
-      }
-      record->visible = std::move(record->correction);
-      record->source_keys = std::move(record->correction_keys);
-      if (outcome.replacement != request.replacement) {
-        record->visible = outcome.replacement.substr(
-            0, outcome.replacement.find_first_of(" \t"));
-        if (outcome.replacement_keys.size() >= record->source_keys.size())
-          std::copy_n(outcome.replacement_keys.begin(),
-                      record->source_keys.size(), record->source_keys.begin());
-      }
-      record->source_layout = record->target_layout;
-      record->correction.reset();
-      record->correction_eligible = false;
-      if (key_entries_to_visible_text_checked(
-              record->source_keys, record->source_layout,
-              record->source_caps) != record->visible)
-        record->source_keys.clear();
-      if (latest)
-        buffer_.set_last_word(
-            record->source_keys,
-            {record->visible, record->editor_token, record->manually_edited});
+      outcome.trimmed_space_unrepaired) {
+    // The trailing space was trimmed and not repaired; drop buffered separator
+    // history while keeping any newly bound undo for the shorter body.
+    clear_word_history();
+    buffer_.reset_all();
+  } else if (outcome.status == WordEditStatus::Dispatched &&
+             record != word_history_.end()) {
+    // Apply AUTO to its own word, never to the live tail. Only the newest
+    // record owns the predecessor retained by the physical input buffer.
+    const bool latest = std::next(record) == word_history_.end() &&
+                        buffer_.has_stored_separator();
+    const auto &previous = buffer_.last_context();
+    if (undo_request_ && buffer_.has_stored_separator() &&
+        !buffer_.last_word().empty() && !outcome.editor_token.empty() &&
+        previous.editor_token == outcome.editor_token &&
+        outcome.original == request.expected) {
+      const auto keys = buffer_.last_word();
+      undo_request_->before_auto =
+          WordEditRequest::AutoHistory{{keys.begin(), keys.end()},
+                                       previous.visible,
+                                       latest || previous.manually_edited};
     }
+    record->visible = std::move(record->correction);
+    record->source_keys = std::move(record->correction_keys);
+    if (outcome.replacement != request.replacement) {
+      record->visible = outcome.replacement.substr(
+          0, outcome.replacement.find_first_of(" \t"));
+      if (outcome.replacement_keys.size() >= record->source_keys.size())
+        std::copy_n(outcome.replacement_keys.begin(),
+                    record->source_keys.size(), record->source_keys.begin());
+    }
+    record->source_layout = record->target_layout;
+    record->correction.reset();
+    record->correction_eligible = false;
+    if (key_entries_to_visible_text_checked(
+            record->source_keys, record->source_layout, record->source_caps) !=
+        record->visible)
+      record->source_keys.clear();
+    if (latest)
+      buffer_.set_last_word(
+          record->source_keys,
+          {record->visible, record->editor_token, record->manually_edited});
   } else if (outcome.status == WordEditStatus::Dispatched && undo &&
              exact_inverse && request.before_auto &&
              outcome.editor_token == request.expected_editor_token &&
@@ -3588,7 +3592,7 @@ void EventLoop::process_pending_word_edit() {
   }
   std::cerr << dispatch_log + '\n';
   if (undo) {
-    if (request.repaired_trimmed_space &&
+    if (request.protected_space_inverse() &&
         outcome.status == WordEditStatus::Rejected &&
         outcome.rejection_stage == "xinput" &&
         user_input_sequence_ == undo_input_sequence_ &&
@@ -3605,11 +3609,18 @@ void EventLoop::process_pending_word_edit() {
   drain_pending_events();
 }
 
+bool EventLoop::macro_queue_admissible() const noexcept {
+  return !macro_input_eof_ && pending_events_.size() < kMacroEventCapacity &&
+         input_frame_size_ == 0 && read_frame_events_.empty() &&
+         !read_frame_passthrough_ && !pause_down_ && !modifiers_.any_ctrl() &&
+         !modifiers_.any_shift() && !modifiers_.any_alt() &&
+         !modifiers_.any_meta() &&
+         !stop_requested_.load(std::memory_order_relaxed) &&
+         (!ipc_mailbox_ || !ipc_mailbox_->has_pending_mutation());
+}
+
 bool EventLoop::macro_input_idle() {
-  if (macro_input_eof_ || pending_events_.size() >= kMacroEventCapacity ||
-      input_frame_size_ != 0 || !read_frame_events_.empty() ||
-      read_frame_passthrough_ || pause_down_ || modifiers_.any_ctrl() ||
-      modifiers_.any_shift() || modifiers_.any_alt() || modifiers_.any_meta())
+  if (!macro_queue_admissible())
     return false;
 
   const bool held_tab_macro = held_tab_ && macro_active_;
@@ -3658,6 +3669,81 @@ bool EventLoop::macro_input_idle() {
   }
 }
 
+bool EventLoop::macro_can_complete_space() {
+  if (!macro_active_ || ingress_transport_ || !x11_session_ ||
+      !x11_session_->is_valid())
+    return false;
+  if (macro_input_idle())
+    return true;
+  if (!macro_queue_admissible() || held_tab_ || held_keys_.any())
+    return false;
+
+  const bool num_lock_on =
+      keyboard_observation_ && keyboard_observation_->num_lock_mask != 0 &&
+      (keyboard_observation_->locked_mods &
+       keyboard_observation_->num_lock_mask) != 0;
+  const auto plain_printable_key = [num_lock_on](ScanCode code) noexcept {
+    if (code == KEY_SPACE)
+      return true;
+    if (!is_letter_key(code))
+      return false;
+    return !is_keypad_numeric(code) || num_lock_on;
+  };
+
+  std::bitset<KEY_CNT> pending_pressed{};
+  std::size_t next_event = 0;
+  bool frame_has_key = false;
+  bool pending_msc = false;
+  for (;;) {
+    if (next_event == pending_events_.size()) {
+      std::array<pollfd, 2> descriptors{
+          {{STDIN_FILENO, POLLIN, 0}, {stop_signal_fd_, POLLIN, 0}}};
+      const int ready = ::poll(descriptors.data(), descriptors.size(), 0);
+      if (stop_requested_.load(std::memory_order_relaxed) ||
+          descriptors[1].revents != 0 ||
+          (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()))
+        return false;
+      if (ready == 0)
+        return !frame_has_key && !pending_msc && input_frame_size_ == 0;
+      if (ready < 0 || descriptors[0].revents != POLLIN ||
+          pending_events_.size() >= kMacroEventCapacity ||
+          read_and_buffer_input_event() != MacroReadStatus::Ready ||
+          input_frame_size_ != 0 || next_event == pending_events_.size() ||
+          pending_events_.size() >= kMacroEventCapacity)
+        return false;
+    }
+
+    const auto &event = pending_events_[next_event++];
+    if (event.type == EV_MSC && event.code == MSC_SCAN) {
+      if (pending_msc)
+        return false;
+      pending_msc = true;
+    } else if (event.type == EV_KEY && plain_printable_key(event.code)) {
+      if (event.value == 1) {
+        pending_pressed.set(event.code);
+      } else if (event.value == 2) {
+        if (!pending_pressed.test(event.code))
+          return false;
+      } else if (event.value == 0) {
+        if (!pending_pressed.test(event.code))
+          return false;
+        pending_pressed.reset(event.code);
+      } else {
+        return false;
+      }
+      frame_has_key = true;
+      pending_msc = false;
+    } else if (event.type == EV_SYN && event.code == SYN_REPORT &&
+               event.value == 0) {
+      if (!frame_has_key || pending_msc)
+        return false;
+      frame_has_key = false;
+    } else {
+      return false;
+    }
+  }
+}
+
 EventLoop::MacroReadStatus EventLoop::read_and_buffer_input_event() {
   input_event event{};
   const auto status = read_input_event(
@@ -3684,21 +3770,40 @@ EventLoop::MacroReadStatus EventLoop::read_and_buffer_input_event() {
   return MacroReadStatus::Ready;
 }
 
-bool EventLoop::wait_and_buffer(
-    std::chrono::steady_clock::time_point deadline) {
-  while (std::chrono::steady_clock::now() < deadline) {
+bool EventLoop::wait_and_buffer(std::chrono::steady_clock::time_point deadline,
+                                int peer_fd, short peer_events) {
+  const bool has_peer = peer_fd >= 0 && peer_fd != STDIN_FILENO &&
+                        peer_fd != stop_signal_fd_ && peer_events != 0;
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline)
+      break;
     if (stop_requested_.load(std::memory_order_relaxed) ||
         (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()) ||
         pending_events_.size() >= kMacroEventCapacity || macro_input_eof_)
       return false;
-    std::array<pollfd, 2> descriptors{
-        {{STDIN_FILENO, POLLIN, 0}, {stop_signal_fd_, POLLIN, 0}}};
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-    const int result = ::poll(
-        descriptors.data(), descriptors.size(),
-        static_cast<int>(std::clamp<long long>(remaining.count(), 0, 5)));
+    std::array<pollfd, 3> descriptors{{{STDIN_FILENO, POLLIN, 0},
+                                       {stop_signal_fd_, POLLIN, 0},
+                                       {peer_fd, peer_events, 0}}};
+    int result = 0;
+    if (has_peer) {
+      const auto remaining = std::min(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now),
+          std::chrono::nanoseconds{1'000'000});
+      timespec timeout{};
+      timeout.tv_sec =
+          static_cast<time_t>(remaining.count() / 1'000'000'000LL);
+      timeout.tv_nsec =
+          static_cast<long>(remaining.count() % 1'000'000'000LL);
+      result =
+          ::ppoll(descriptors.data(), descriptors.size(), &timeout, nullptr);
+    } else {
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+      result = ::poll(
+          descriptors.data(), 2U,
+          static_cast<int>(std::clamp<long long>(remaining.count(), 0, 5)));
+    }
     if (result < 0) {
       if (errno == EINTR)
         continue;
@@ -3712,16 +3817,21 @@ bool EventLoop::wait_and_buffer(
     }
     if (descriptors[0].revents & (POLLIN | POLLHUP)) {
       const auto status = read_and_buffer_input_event();
-      if (status == MacroReadStatus::Ignored)
-        continue;
       if (status == MacroReadStatus::Closed)
         return false;
+      if (status == MacroReadStatus::Ignored) {
+        if (has_peer && descriptors[2].revents != 0)
+          break;
+        continue;
+      }
     } else if (descriptors[0].revents & (POLLERR | POLLNVAL)) {
       fail_input_pipeline();
       return false;
     }
     if (word_editor_)
       word_editor_->pump();
+    if (has_peer && descriptors[2].revents != 0)
+      break;
   }
   return !stop_requested_.load(std::memory_order_relaxed) &&
          !macro_input_eof_ && pending_events_.size() < kMacroEventCapacity &&

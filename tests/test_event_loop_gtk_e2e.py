@@ -11537,6 +11537,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         terminal, received = self.prepare_vte_line_editor()
         daemon = (self.harness.process.pid, process_start_time(self.harness.process.pid))
         self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: "ghbdtn" in terminal.get_text_format(Vte.Format.TEXT),
+                        "terminal source before case and layout correction")
         self.send_chord((KEY_LEFTCTRL,))
         self.wait_vte_word_dispatch(terminal, 1, "GHBDTN",
                                     "terminal case correction changes the visible physical levels")
@@ -11698,7 +11700,9 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertIsNone(self.harness.process.poll())
 
-    def test_vte_shift_before_first_erase_preserves_word(self) -> None:
+    def check_vte_shift_before_first_erase_preserves_word(
+        self, modifiers: tuple[int, ...],
+    ) -> None:
         terminal, received = self.prepare_vte_line_editor()
         self.harness.type_word("ghbdtn")
 
@@ -11724,9 +11728,9 @@ class EventLoopGtkE2E(unittest.TestCase):
 
         markers["arm-before-paste-receipt"].touch(mode=0o600)
         attempts = self.harness.diagnostic().count("Word edit dispatch status=")
-        self.send_chord((KEY_LEFTCTRL,))
+        self.send_chord(modifiers)
         self.pump_until(markers["before-paste-receipt"].exists,
-                        "Ctrl+Pause held at before-paste-receipt barrier")
+                        "terminal edit held at before-paste-receipt barrier")
         self.assertEqual(visible_line(), "ghbdtn")
         before_shift_release = self.output_count(KEY_LEFTSHIFT, 0)
         self.harness.send_key(KEY_LEFTSHIFT)
@@ -11735,7 +11739,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             lambda: self.harness.diagnostic().count("Word edit dispatch status=") > attempts
             and self.output_count(KEY_LEFTSHIFT, 0) > before_shift_release
             and not self.key_is_down(KEY_LEFTSHIFT),
-            "refused Ctrl+Pause returned and Shift frame drained",
+            "refused terminal edit returned and Shift frame drained",
         )
         self.assertEqual(visible_line(), "ghbdtn")
         self.assertNotIn("BackSpace", keys)
@@ -11744,9 +11748,10 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertFalse(received.exists())
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
         self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
                         == "startup clipboard baseline",
-                        "refused terminal case restores clipboard")
+                        "refused terminal edit restores clipboard")
         for key in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
@@ -11756,6 +11761,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(pastes, [True])
         self.assertFalse(received.exists())
         self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.desktop_source_role(), 1)
         self.harness.send_key(KEY_ENTER)
         self.pump_until(lambda: received.exists() and received.read_bytes() == "привет\n".encode(),
                         "exact recovered canonical PTY input")
@@ -11764,6 +11770,12 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "recovered terminal paste restores clipboard")
         for key in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
+
+    def test_vte_shift_before_first_erase_preserves_word(self) -> None:
+        self.check_vte_shift_before_first_erase_preserves_word((KEY_LEFTCTRL,))
+
+    def test_vte_pause_shift_before_first_erase_preserves_word(self) -> None:
+        self.check_vte_shift_before_first_erase_preserves_word(())
 
     def test_vte_word_paste_receipt_precedes_counted_delete(self) -> None:
         terminal, received = self.prepare_vte_line_editor()

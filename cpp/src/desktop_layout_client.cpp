@@ -155,10 +155,13 @@ std::optional<std::string> read_descriptor(const std::string &path,
 }
 
 struct Descriptor {
+  bool operator==(const Descriptor &) const = default;
   std::string socket_path;
   std::string helper_instance;
   pid_t pid = 0;
   std::uint64_t start_time = 0;
+  dev_t socket_dev = 0;
+  ino_t socket_ino = 0;
 };
 
 std::optional<std::uint64_t> process_start_time(pid_t pid) {
@@ -268,7 +271,7 @@ std::optional<Descriptor> parse_descriptor(const X11SessionInfo &session) {
     return std::nullopt;
   Descriptor result{json_node_get_string(socket), json_node_get_string(helper),
                     static_cast<pid_t>(parsed_pid),
-                    static_cast<std::uint64_t>(parsed_start_time)};
+                    static_cast<std::uint64_t>(parsed_start_time), 0, 0};
   const std::string prefix = runtime + "/session-bridge-";
   if (!lower_hex(result.helper_instance, 32) ||
       result.socket_path != prefix + result.helper_instance + ".sock" ||
@@ -280,12 +283,69 @@ std::optional<Descriptor> parse_descriptor(const X11SessionInfo &session) {
       socket_metadata.st_uid != session.uid ||
       (socket_metadata.st_mode & 0777) != 0600)
     return std::nullopt;
+  result.socket_dev = socket_metadata.st_dev;
+  result.socket_ino = socket_metadata.st_ino;
   return result;
 }
 
-Bus connect_bus(const Descriptor &descriptor, std::uint32_t expected_uid,
-                Deadline deadline,
-                const DesktopLayoutClient::WaitFunction &wait) {
+bool verify_socket_path(const Descriptor &descriptor,
+                        std::uint32_t expected_uid) {
+  struct stat socket_metadata {};
+  return lstat(descriptor.socket_path.c_str(), &socket_metadata) == 0 &&
+         S_ISSOCK(socket_metadata.st_mode) &&
+         socket_metadata.st_uid == expected_uid &&
+         (socket_metadata.st_mode & 0777) == 0600 &&
+         socket_metadata.st_dev == descriptor.socket_dev &&
+         socket_metadata.st_ino == descriptor.socket_ino;
+}
+
+struct PeerSocketIdentity {
+  bool operator==(const PeerSocketIdentity &) const = default;
+  gid_t peer_gid = 0;
+  dev_t fd_dev = 0;
+  ino_t fd_ino = 0;
+};
+
+std::optional<PeerSocketIdentity>
+inspect_peer_socket(sd_bus *bus, const Descriptor &descriptor,
+                    std::uint32_t expected_uid) {
+  if (bus == nullptr || sd_bus_is_open(bus) <= 0)
+    return std::nullopt;
+  const int fd = sd_bus_get_fd(bus);
+  if (fd < 0)
+    return std::nullopt;
+  struct stat fd_metadata {};
+  if (fstat(fd, &fd_metadata) != 0 || !S_ISSOCK(fd_metadata.st_mode))
+    return std::nullopt;
+  ucred credentials{};
+  socklen_t credential_size = sizeof(credentials);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials,
+                 &credential_size) != 0 ||
+      credential_size != sizeof(credentials) ||
+      credentials.uid != expected_uid || credentials.pid != descriptor.pid ||
+      process_start_time(credentials.pid) != descriptor.start_time)
+    return std::nullopt;
+  return PeerSocketIdentity{credentials.gid, fd_metadata.st_dev,
+                            fd_metadata.st_ino};
+}
+
+Deadline cap_bus_timeout(Deadline now, Deadline until,
+                         std::uint64_t bus_timeout_us) {
+  const std::uint64_t now_us = monotonic_us(now);
+  if (bus_timeout_us <= now_us)
+    return now;
+  const std::uint64_t until_us = monotonic_us(until);
+  if (bus_timeout_us > until_us)
+    return until;
+  return Deadline{std::chrono::duration_cast<Clock::duration>(
+      std::chrono::microseconds{
+          static_cast<std::chrono::microseconds::rep>(bus_timeout_us)})};
+}
+
+Bus connect_bus(
+    const Descriptor &descriptor, std::uint32_t expected_uid, Deadline deadline,
+    const DesktopLayoutClient::WaitFunction &wait,
+    const DesktopLayoutClient::WaitPeerFunction *wait_peer = nullptr) {
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0)
     return {};
@@ -312,8 +372,14 @@ Bus connect_bus(const Descriptor &descriptor, std::uint32_t expected_uid,
           result = 0;
         break;
       }
-      const auto until = std::min(deadline, Clock::now() + kPumpStep);
-      if (wait) {
+      const auto now = Clock::now();
+      if (wait_peer != nullptr && now >= deadline)
+        break;
+      const auto until = std::min(deadline, now + kPumpStep);
+      if (wait_peer != nullptr) {
+        if (!*wait_peer || !(*wait_peer)(until, fd, POLLOUT))
+          break;
+      } else if (wait) {
         if (!wait(until))
           break;
       } else if (until > Clock::now()) {
@@ -556,24 +622,50 @@ std::string_view state_outcome_stage(std::uint32_t outcome) {
 }
 
 template <typename Reply>
-CallStatus pump_call(sd_bus *bus, PendingCall<Reply> &call, Deadline deadline,
-                     const DesktopLayoutClient::WaitFunction &wait) {
+CallStatus
+pump_call(sd_bus *bus, PendingCall<Reply> &call, Deadline deadline,
+          const DesktopLayoutClient::WaitFunction &wait,
+          const DesktopLayoutClient::WaitPeerFunction *wait_peer = nullptr) {
 #if defined(PUNTO_DESKTOP_LAYOUT_PUMP_TESTING)
   punto_test_pump_started();
 #endif
   while (!call.complete && Clock::now() < deadline) {
+    bool idle = false;
     for (std::size_t count = 0; count < kMaxPumpMessagesPerSlice &&
                                 !call.complete && Clock::now() < deadline;
          ++count) {
       const int processed = sd_bus_process(bus, nullptr);
       if (processed < 0)
         return CallStatus::TransportError;
-      if (processed == 0)
+      if (processed == 0) {
+        idle = true;
         break;
+      }
     }
     if (call.complete)
       break;
-    const auto until = std::min(deadline, Clock::now() + kPumpStep);
+    const auto now = Clock::now();
+    if (wait_peer != nullptr && now >= deadline)
+      break;
+    auto until = std::min(deadline, now + kPumpStep);
+    if (wait_peer != nullptr && idle) {
+      if (!*wait_peer)
+        return CallStatus::Cancelled;
+      const int fd = sd_bus_get_fd(bus);
+      if (fd < 0)
+        return CallStatus::TransportError;
+      const int raw_events = sd_bus_get_events(bus);
+      if (raw_events < 0 || raw_events > std::numeric_limits<short>::max())
+        return CallStatus::TransportError;
+      std::uint64_t bus_timeout_us = std::numeric_limits<std::uint64_t>::max();
+      if (sd_bus_get_timeout(bus, &bus_timeout_us) < 0)
+        return CallStatus::TransportError;
+      if (bus_timeout_us != std::numeric_limits<std::uint64_t>::max())
+        until = cap_bus_timeout(now, until, bus_timeout_us);
+      if (!(*wait_peer)(until, fd, static_cast<short>(raw_events)))
+        return CallStatus::Cancelled;
+      continue;
+    }
     if (wait) {
       if (!wait(until))
         return CallStatus::Cancelled;
@@ -608,6 +700,21 @@ std::string digest_request(std::string_view extension,
 
 } // namespace
 
+struct DesktopLayoutClient::TerminalPeer::State {
+  Bus bus;
+  std::uint32_t uid = 0;
+  Descriptor descriptor;
+  std::uint32_t provider_pid = 0;
+  std::string token;
+  PeerSocketIdentity peer_socket;
+  bool failed = false;
+};
+
+DesktopLayoutClient::TerminalPeer::TerminalPeer(WaitPeerFunction wait_peer)
+    : wait_peer_(std::move(wait_peer)) {}
+
+DesktopLayoutClient::TerminalPeer::~TerminalPeer() = default;
+
 struct DesktopLayoutClient::Impl {
   std::string client_id = random_id();
   std::uint64_t sequence = 0;
@@ -626,7 +733,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
     Deadline hard_deadline, const WaitFunction &wait,
     std::string_view expected_token,
     const std::optional<AccessibleRange> &expected_range, AccessibleScope scope,
-    bool preparation) {
+    bool preparation, TerminalPeer *terminal_peer) {
   const auto started = Clock::now();
   const bool selection = scope == AccessibleScope::Selection;
   const bool selection_position = selection;
@@ -651,15 +758,64 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
         expected_range->end - expected_range->start >
             kAccessibleWordSelectionCharacters ||
         !lower_hex(expected_range->sha256, 64))) ||
-      (!expected_token.empty() && !lower_hex(expected_token, 64)))
+      (!expected_token.empty() && !lower_hex(expected_token, 64)) ||
+      (terminal_peer != nullptr &&
+       (!terminal_peer->wait_peer_ || preparation || expected_token.empty() ||
+        (!terminal && scope != AccessibleScope::Child))))
     return {};
   const auto deadline = std::min(hard_deadline, started + kCallBudget);
+  const auto fail = [&]() -> AccessibleObservation {
+    if (terminal_peer != nullptr) {
+      if (!terminal_peer->state_)
+        terminal_peer->state_ = std::make_unique<TerminalPeer::State>();
+      terminal_peer->state_->bus.reset();
+      terminal_peer->state_->failed = true;
+    }
+    return {};
+  };
+  if (terminal_peer != nullptr && terminal_peer->state_ &&
+      terminal_peer->state_->failed)
+    return {};
   const auto descriptor = parse_descriptor(session);
   if (!descriptor)
-    return {};
-  auto bus = connect_bus(*descriptor, session.uid, deadline, wait);
-  if (!bus)
-    return {};
+    return fail();
+  Bus single_bus;
+  sd_bus *bus = nullptr;
+  const WaitPeerFunction *wait_peer = nullptr;
+  if (terminal_peer != nullptr) {
+    wait_peer = &terminal_peer->wait_peer_;
+    if (!terminal_peer->state_) {
+      auto state = std::make_unique<TerminalPeer::State>();
+      state->bus =
+          connect_bus(*descriptor, session.uid, deadline, wait, wait_peer);
+      const auto peer_socket =
+          inspect_peer_socket(state->bus.get(), *descriptor, session.uid);
+      if (!peer_socket || !verify_socket_path(*descriptor, session.uid))
+        return fail();
+      state->uid = session.uid;
+      state->descriptor = *descriptor;
+      state->provider_pid = provider_pid;
+      state->token = std::string(expected_token);
+      state->peer_socket = *peer_socket;
+      terminal_peer->state_ = std::move(state);
+    } else {
+      const auto &state = *terminal_peer->state_;
+      if (!state.bus || state.uid != session.uid ||
+          state.descriptor != *descriptor ||
+          state.provider_pid != provider_pid || state.token != expected_token)
+        return fail();
+      const auto peer_socket =
+          inspect_peer_socket(state.bus.get(), *descriptor, session.uid);
+      if (!peer_socket || *peer_socket != state.peer_socket)
+        return fail();
+    }
+    bus = terminal_peer->state_->bus.get();
+  } else {
+    single_bus = connect_bus(*descriptor, session.uid, deadline, wait);
+    if (!single_bus)
+      return {};
+    bus = single_bus.get();
+  }
   Message message;
   sd_bus_message *raw_message = nullptr;
   const char *method = preparation                       ? "PrepareEditorOrigin"
@@ -671,9 +827,9 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                        : inserted_body                   ? "ConfirmInsertedBody"
                        : typing_position                 ? "ObserveTypingSpan"
                                                          : "ObserveEditor";
-  if (sd_bus_message_new_method_call(bus.get(), &raw_message, nullptr, kPath,
+  if (sd_bus_message_new_method_call(bus, &raw_message, nullptr, kPath,
                                      kInterface, method) < 0)
-    return {};
+    return fail();
   message.reset(raw_message);
   const AccessibleRange range = expected_range.value_or(AccessibleRange{});
   const std::string token(expected_token);
@@ -687,19 +843,22 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                 provider_pid, monotonic_us(deadline), token.c_str(),
                 range.start, range.end, range.sha256.c_str());
   if (appended < 0)
-    return {};
+    return fail();
   if (selection &&
       sd_bus_message_append(message.get(), "s", range.identity.c_str()) < 0)
-    return {};
+    return fail();
+  if (terminal_peer != nullptr && Clock::now() >= deadline)
+    return fail();
   PendingCall<EditorReply> call;
   call.scope = scope;
   call.selection_position = selection_position;
   sd_bus_slot *raw_slot = nullptr;
-  if (sd_bus_call_async(bus.get(), &raw_slot, message.get(), editor_callback,
-                        &call, timeout_us(deadline)) < 0)
-    return {};
+  if (sd_bus_call_async(bus, &raw_slot, message.get(), editor_callback, &call,
+                        timeout_us(deadline)) < 0)
+    return fail();
   Slot slot{raw_slot};
-  const auto status = pump_call(bus.get(), call, deadline, wait);
+  const auto status = pump_call(bus, call, deadline, wait, wait_peer);
+  slot.reset();
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   if (status != CallStatus::Completed)
     g_printerr("[punto-e2e] editor_transport status=%u elapsed_us=%lld\n",
@@ -712,7 +871,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   if (status != CallStatus::Completed ||
       call.reply.helper != descriptor->helper_instance ||
       Clock::now() >= deadline)
-    return {};
+    return fail();
   auto &value = call.reply.observation;
   if (value.status != AccessibleStatus::Observed)
     return value;
@@ -792,7 +951,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
         expected_range->end != value.range.end ||
         expected_range->sha256 != value.range.sha256 ||
         (selection && expected_range->identity != value.range.identity))))
-    return {};
+    return fail();
   return std::move(value);
 }
 

@@ -70,6 +70,10 @@ struct WordEditRequest {
   std::chrono::steady_clock::time_point last_text_input_at{};
   // True only when a confirmed trimEnd paste skipped separate trailing Space.
   bool trimmed_space_unrepaired = false;
+
+  [[nodiscard]] bool protected_space_inverse() const noexcept {
+    return repaired_trimmed_space || trimmed_space_unrepaired;
+  }
 };
 
 enum class WordEditStatus {
@@ -129,8 +133,12 @@ public:
   using WaitFunction =
       std::function<bool(std::chrono::steady_clock::time_point)>;
   using InputIdleFunction = std::function<bool()>;
-  explicit WordEditor(X11Session &session, WaitFunction wait = {},
-                      InputIdleFunction input_idle = {});
+  explicit WordEditor(
+      X11Session &session, WaitFunction wait = {},
+      InputIdleFunction input_idle = {},
+      InputIdleFunction can_complete_space = {},
+      std::function<bool(std::chrono::steady_clock::time_point, int, short)>
+          wait_peer = {});
   ~WordEditor();
   [[nodiscard]] WordEditOutcome execute(const WordEditRequest &request);
   void pump();
@@ -152,6 +160,9 @@ private:
   X11Session &session_;
   WaitFunction wait_;
   InputIdleFunction input_idle_;
+  InputIdleFunction can_complete_space_;
+  std::function<bool(std::chrono::steady_clock::time_point, int, short)>
+      wait_peer_;
   std::unique_ptr<ClipboardManager> clipboard_;
   std::unique_ptr<DesktopLayoutClient> desktop_layout_;
   std::unique_ptr<PendingPaste> pending_;

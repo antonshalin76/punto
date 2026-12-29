@@ -883,6 +883,47 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
   return PasteReceiptToken{sel, next_receipt_id_};
 }
 
+bool ClipboardManager::check_pending_paste(
+    const PasteReceiptToken &token,
+    std::chrono::steady_clock::time_point deadline) {
+  if (!is_open() || token.id == 0 || handling_selection_request_ ||
+      std::chrono::steady_clock::now() >= deadline) {
+    return false;
+  }
+  const SelectionState &state = selection_state(token.selection);
+  if (state.armed_receipt_id != token.id || !state.receipt_pending_dispatch ||
+      !state.owns || state.armed_generation == 0 ||
+      state.armed_generation != state.generation) {
+    return false;
+  }
+  // Bind queued and socket-resident selection events before dispatch without
+  // serving peers or opening receipt credit.
+  if (!drain_queued_events_to_fence(deadline,
+                                    RequestScan::BeforePasteDispatch)) {
+    if (connection_ != nullptr && !connection_healthy()) {
+      fail_closed();
+    }
+    return false;
+  }
+  if (!is_open() || state.armed_receipt_id != token.id ||
+      !state.receipt_pending_dispatch || !state.owns ||
+      state.armed_generation == 0 ||
+      state.armed_generation != state.generation ||
+      std::chrono::steady_clock::now() >= deadline) {
+    return false;
+  }
+  if (state.receipt_context_owner != XCB_WINDOW_NONE &&
+      !observed_identity_matches(
+          Selection::Primary,
+          SelectionRead{"", state.receipt_context_owner,
+                        state.receipt_context_timestamp,
+                        state.receipt_context_owner_generation,
+                        state.receipt_context_connection_generation})) {
+    return false;
+  }
+  return true;
+}
+
 bool ClipboardManager::activate_paste_receipt(
     const PasteReceiptToken &token,
     std::chrono::steady_clock::time_point receipt_deadline,
@@ -893,24 +934,7 @@ bool ClipboardManager::activate_paste_receipt(
   }
   if (state.receipt_pending_dispatch) {
     const auto deadline = std::min(operation_deadline, receipt_deadline);
-    // The final ownership reply already ordered prior events on this connection.
-    // Bind queued and socket-resident requests before opening receipt credit,
-    // without serving peers.
-    if (handling_selection_request_ ||
-        !drain_queued_events_to_fence(deadline,
-                                      RequestScan::BeforePasteDispatch) ||
-        state.armed_receipt_id != token.id || !state.owns ||
-        state.armed_generation != state.generation ||
-        std::chrono::steady_clock::now() >= deadline) {
-      return false;
-    }
-    if (state.receipt_context_owner != XCB_WINDOW_NONE &&
-        !observed_identity_matches(
-            Selection::Primary,
-            SelectionRead{"", state.receipt_context_owner,
-                          state.receipt_context_timestamp,
-                          state.receipt_context_owner_generation,
-                          state.receipt_context_connection_generation})) {
+    if (!check_pending_paste(token, deadline)) {
       return false;
     }
     state.receipt_pending_dispatch = false;

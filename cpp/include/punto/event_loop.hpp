@@ -152,10 +152,13 @@ private:
   void finish_uncorrected_tab();
   void dispatch_read_frame();
   void flush_unfinished_read_frame();
+  [[nodiscard]] bool macro_queue_admissible() const noexcept;
   bool macro_input_idle();
+  bool macro_can_complete_space();
   enum class MacroReadStatus { Ready, Ignored, Closed };
   MacroReadStatus read_and_buffer_input_event();
-  bool wait_and_buffer(std::chrono::steady_clock::time_point deadline);
+  bool wait_and_buffer(std::chrono::steady_clock::time_point deadline,
+                       int peer_fd = -1, short peer_events = 0);
   void drain_pending_events();
   void clear_word_history();
   void finalize_queued_words();

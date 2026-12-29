@@ -28,6 +28,22 @@ class DesktopLayoutClient {
 public:
   using WaitFunction =
       std::function<bool(std::chrono::steady_clock::time_point)>;
+  using WaitPeerFunction =
+      std::function<bool(std::chrono::steady_clock::time_point, int, short)>;
+
+  class TerminalPeer {
+  public:
+    explicit TerminalPeer(WaitPeerFunction wait_peer);
+    ~TerminalPeer();
+    TerminalPeer(const TerminalPeer &) = delete;
+    TerminalPeer &operator=(const TerminalPeer &) = delete;
+
+  private:
+    friend class DesktopLayoutClient;
+    struct State;
+    WaitPeerFunction wait_peer_;
+    std::unique_ptr<State> state_;
+  };
 
   DesktopLayoutClient();
   ~DesktopLayoutClient();
@@ -43,7 +59,8 @@ public:
       std::chrono::steady_clock::time_point hard_deadline,
       const WaitFunction &wait, std::string_view expected_token = {},
       const std::optional<AccessibleRange> &expected_range = std::nullopt,
-      AccessibleScope scope = AccessibleScope::Range, bool preparation = false);
+      AccessibleScope scope = AccessibleScope::Range, bool preparation = false,
+      TerminalPeer *terminal_peer = nullptr);
   void reset() noexcept;
 
 private:

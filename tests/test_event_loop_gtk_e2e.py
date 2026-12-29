@@ -7831,10 +7831,13 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.pump_for(remaining)
         reads = 0
         observed = None
-        deadline = time.monotonic() + 1.4
+        first_read = time.monotonic()
+        restored_elapsed = 0.0
+        deadline = first_read + 1.4
         while time.monotonic() < deadline:
             observed = self.selection_text(Gdk.SELECTION_CLIPBOARD)
             if observed == "startup clipboard baseline":
+                restored_elapsed = time.monotonic() - first_read
                 break
             self.assertEqual(observed, PASTE_CASE_REPLACEMENT)
             reads += 1
@@ -7843,6 +7846,11 @@ class EventLoopGtkE2E(unittest.TestCase):
             reads, 1, "late same-client probe must be admitted before expiry"
         )
         self.assertEqual(observed, "startup clipboard baseline")
+        self.assertGreaterEqual(
+            restored_elapsed,
+            0.975,
+            "active same-client probes must retain clipboard for at least 0.975s",
+        )
         self.assertEqual(self.entry.get_text(), PASTE_CASE_ORIGINAL)
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
 

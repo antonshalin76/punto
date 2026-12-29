@@ -1550,9 +1550,15 @@ void EventLoop::handle_event(const input_event &ev) {
     if (!modifiers_.any_ctrl() || !modifiers_.any_shift() ||
         modifiers_.any_alt() || modifiers_.any_meta())
       learning_gesture_ = LearningGesture::None;
-    if (!modifiers_.any_ctrl() || modifiers_.any_shift() ||
-        modifiers_.any_alt() || modifiers_.any_meta())
+    if (!modifiers_.any_ctrl()) {
       protected_undo_ctrl_guard_ = false;
+      protected_undo_ctrl_spent_ = false;
+    } else if (modifiers_.any_shift() || modifiers_.any_alt() ||
+               modifiers_.any_meta()) {
+      protected_undo_ctrl_guard_ = false;
+      if (protected_undo_active_)
+        protected_undo_ctrl_spent_ = true;
+    }
     if (layout_hotkey) {
       reset_async_state();
       buffer_.reset_all();
@@ -1631,7 +1637,7 @@ void EventLoop::handle_event(const input_event &ev) {
       !modifiers_.any_meta() &&
       (active_undo || active_protected_undo || terminal_insert_only_) &&
       user_input_sequence_ == undo_input_sequence_ &&
-      (active_protected_undo ||
+      (protected_undo_active_ ||
        std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow) &&
       word_editor_ &&
       (terminal_insert_only_ || active_protected_undo ||
@@ -1642,6 +1648,8 @@ void EventLoop::handle_event(const input_event &ev) {
     if (undo_request_ && !pending_protected_undo && !raw_protected_undo &&
         !active_protected_undo)
       queue_undo(false);
+    if (protected_undo_active_)
+      protected_undo_ctrl_spent_ = true;
     terminal_insert_only_ = false;
     protected_undo_ctrl_guard_ = false;
     swallow_z_until_release_ = true;
@@ -1655,6 +1663,7 @@ void EventLoop::handle_event(const input_event &ev) {
   ++user_input_sequence_;
   protected_undo_active_ = false;
   protected_undo_ctrl_guard_ = false;
+  protected_undo_ctrl_spent_ = false;
   terminal_insert_only_ = false;
   undo_request_.reset();
   undo_exclusion_key_.clear();
@@ -1954,6 +1963,7 @@ void EventLoop::reset_async_state(bool bump_task_barrier) {
   pending_is_undo_ = false;
   protected_undo_active_ = false;
   protected_undo_ctrl_guard_ = false;
+  protected_undo_ctrl_spent_ = false;
   terminal_insert_only_ = false;
   undo_request_.reset();
   undo_exclusion_key_.clear();
@@ -2992,6 +3002,10 @@ void EventLoop::process_word_observation(bool input_idle) {
     if (observation->live_current &&
         (observation->group == 0 || observation->group == 1)) {
       last_keyboard_observation_at_ = std::chrono::steady_clock::now();
+      if (keyboard_observation_ &&
+          !same_typing_context(*keyboard_observation_, *observation)) {
+        protected_undo_ctrl_guard_ = false;
+      }
       if (input_history_observation_ &&
           (!same_typing_context(*input_history_observation_, *observation) ||
            input_history_observation_->locked_mods !=
@@ -3621,14 +3635,19 @@ void EventLoop::process_pending_word_edit() {
     dispatch_log += std::to_string(static_cast<int>(outcome.retry_policy));
   }
   std::cerr << dispatch_log + '\n';
+  const bool clean_protected_undo_refusal =
+      protected_undo && outcome.status == WordEditStatus::Rejected &&
+      (outcome.rejection_stage == "xinput" ||
+       outcome.rejection_stage == "inverse_prepared_clean") &&
+      user_input_sequence_ == undo_input_sequence_ &&
+      std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow;
+  const bool submitted_protected_undo =
+      protected_undo && (outcome.status == WordEditStatus::Dispatched ||
+                         outcome.status == WordEditStatus::PartialFailure);
   if (undo) {
-    if (request.protected_space_inverse() &&
-        outcome.status == WordEditStatus::Rejected &&
-        outcome.rejection_stage == "xinput" &&
-        user_input_sequence_ == undo_input_sequence_ &&
-        std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow) {
-      // XInput setup refused before any stroke. Keep the original inverse
-      // for the next physical gesture, including its position and deadline.
+    if (clean_protected_undo_refusal) {
+      // Refused cleanly before any paste. Keep the original inverse for the
+      // next physical gesture, including its position and original deadline.
       undo_request_ = std::move(request);
       if (!learned_word.empty())
         undo_exclusion_key_ = learned_word;
@@ -3636,6 +3655,9 @@ void EventLoop::process_pending_word_edit() {
       undo_exclusion_key_.clear();
     }
   }
+  protected_undo_active_ = submitted_protected_undo;
+  protected_undo_ctrl_guard_ = false;
+  protected_undo_ctrl_spent_ = false;
   drain_pending_events();
   const auto has_pending_ctrl_press_frame = [&] {
     bool saw_msc = false;
@@ -3655,12 +3677,17 @@ void EventLoop::process_pending_word_edit() {
     }
     return saw_ctrl_press;
   };
+  const bool ctrl_held_without_consumed_z =
+      (modifiers_.any_ctrl() && !protected_undo_ctrl_spent_) ||
+      (!modifiers_.any_ctrl() && has_pending_ctrl_press_frame());
   protected_undo_ctrl_guard_ =
       protected_undo_active_ && !undo_request_ &&
-      (modifiers_.any_ctrl() || has_pending_ctrl_press_frame()) &&
-      !modifiers_.any_shift() && !modifiers_.any_alt() &&
-      !modifiers_.any_meta() && user_input_sequence_ == undo_input_sequence_;
+      ctrl_held_without_consumed_z && !modifiers_.any_shift() &&
+      !modifiers_.any_alt() && !modifiers_.any_meta() &&
+      user_input_sequence_ == undo_input_sequence_ &&
+      std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow;
   protected_undo_active_ = false;
+  protected_undo_ctrl_spent_ = false;
 }
 
 bool EventLoop::macro_queue_admissible() const noexcept {
@@ -3684,9 +3711,9 @@ bool EventLoop::macro_input_idle() {
   if (protected_undo_macro) {
     if (held_keys_.any())
       return false;
-    enum class Stage { CtrlPress, ZPress, ZRelease, CtrlRelease };
-    Stage stage = Stage::CtrlPress;
     ScanCode ctrl_code = 0;
+    bool z_down = false;
+    bool ctrl_seen_z = false;
     bool frame_has_key = false;
     bool pending_msc = false;
     std::size_t next_event = 0;
@@ -3700,8 +3727,8 @@ bool EventLoop::macro_input_idle() {
             (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()))
           return false;
         if (ready == 0)
-          return stage == Stage::CtrlPress && !frame_has_key && !pending_msc &&
-                 input_frame_size_ == 0;
+          return (ctrl_code == 0 || ctrl_seen_z) && !frame_has_key &&
+                 !pending_msc && input_frame_size_ == 0;
         if (ready < 0 || descriptors[0].revents != POLLIN ||
             pending_events_.size() >= kMacroEventCapacity ||
             read_and_buffer_input_event() != MacroReadStatus::Ready ||
@@ -3718,20 +3745,41 @@ bool EventLoop::macro_input_idle() {
       } else if (event.type == EV_KEY) {
         if (frame_has_key)
           return false;
-        if (stage == Stage::CtrlPress) {
-          if ((event.code != KEY_LEFTCTRL && event.code != KEY_RIGHTCTRL) ||
-              event.value != 1)
+        if (event.code == KEY_LEFTCTRL || event.code == KEY_RIGHTCTRL) {
+          if (event.value == 1) {
+            if (ctrl_code != 0 || z_down)
+              return false;
+            ctrl_code = event.code;
+            ctrl_seen_z = false;
+          } else if (event.value == 2) {
+            if (ctrl_code != event.code)
+              return false;
+          } else if (event.value == 0) {
+            if (ctrl_code != event.code || !ctrl_seen_z)
+              return false;
+            ctrl_code = 0;
+            ctrl_seen_z = false;
+          } else {
             return false;
-          ctrl_code = event.code;
-        } else if (stage == Stage::ZPress) {
-          if (event.code != KEY_Z || event.value != 1)
+          }
+        } else if (event.code == KEY_Z) {
+          if (event.value == 1) {
+            if (ctrl_code == 0 || z_down)
+              return false;
+            z_down = true;
+            ctrl_seen_z = true;
+          } else if (event.value == 2) {
+            if (ctrl_code == 0 || !z_down)
+              return false;
+          } else if (event.value == 0) {
+            if (!z_down)
+              return false;
+            z_down = false;
+          } else {
             return false;
-        } else if (stage == Stage::ZRelease) {
-          if (event.code != KEY_Z || event.value != 0)
-            return false;
+          }
         } else {
-          if (event.code != ctrl_code || event.value != 0)
-            return false;
+          return false;
         }
         frame_has_key = true;
         pending_msc = false;
@@ -3740,16 +3788,6 @@ bool EventLoop::macro_input_idle() {
         if (!frame_has_key || pending_msc)
           return false;
         frame_has_key = false;
-        if (stage == Stage::CtrlPress) {
-          stage = Stage::ZPress;
-        } else if (stage == Stage::ZPress) {
-          stage = Stage::ZRelease;
-        } else if (stage == Stage::ZRelease) {
-          stage = Stage::CtrlRelease;
-        } else {
-          stage = Stage::CtrlPress;
-          ctrl_code = 0;
-        }
       } else {
         return false;
       }
@@ -4375,6 +4413,7 @@ void EventLoop::poll_config_load_completion() {
     finalize_queued_words();
     clear_word_history();
     protected_undo_ctrl_guard_ = false;
+    protected_undo_ctrl_spent_ = false;
     terminal_insert_only_ = false;
     undo_request_.reset();
     undo_exclusion_key_.clear();

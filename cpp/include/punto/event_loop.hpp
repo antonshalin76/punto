@@ -366,6 +366,7 @@ private:
   bool macro_active_ = false;
   bool protected_undo_active_ = false;
   bool protected_undo_ctrl_guard_ = false;
+  bool protected_undo_ctrl_spent_ = false;
   bool macro_input_eof_ = false;
   std::chrono::steady_clock::time_point last_key_event_at_{};
   std::uint64_t word_dispatches_ = 0;

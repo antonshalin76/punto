@@ -2951,10 +2951,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         clipboard_->get_text_with_owner(Selection::Primary, deadline);
     if (retained && same_selection(source, *retained) &&
         stable_context_matches(true)) {
+      auto retained_child = editor_child;
+      if (outcome.replacement_position) {
+        retained_child.second = outcome.replacement_position->object;
+      }
       retained_word_selection_ = std::make_unique<RetainedWordSelection>(
           RetainedWordSelection{source, *initial_focus, lease->generation(),
                                 request.text_input_sequence, false,
-                                outcome.editor_token, editor_child});
+                                outcome.editor_token,
+                                std::move(retained_child)});
       current_receipt_active = true;
     }
   };

@@ -5192,6 +5192,8 @@ class EventLoopGtkE2E(unittest.TestCase):
                             and widget.stale_caret_reads < len(widget.stale_samples)):
                         value = widget.stale_samples[widget.stale_caret_reads][0]
                         widget.stale_caret_reads += 1
+                        if value > widget.stale_samples[widget.stale_caret_reads - 1][1]:
+                            self.emit("text-caret-moved", value)
                         return value
                     return widget.get_position()
 
@@ -5277,6 +5279,19 @@ class EventLoopGtkE2E(unittest.TestCase):
                     + b" retry_policy=0",
                     diagnostic,
                 )
+
+    def test_pause_confirms_count_changed_during_position_read(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="", typed_word="ghbdtn", trigger="pause",
+            stale_samples=((4, 4), (6, 5)), expect_text="привет",
+        )
+
+    def test_pause_rejects_unconfirmed_split_position(self) -> None:
+        self.assert_in_job_typing_span_transition(
+            prefix="", typed_word="ghbdtn", trigger="pause",
+            stale_samples=((4, 4), (7, 5)), expect_text=None,
+            expect_stage=b"editor_context",
+        )
 
     def test_pause_allows_in_job_typing_span_burst(self) -> None:
         self.assert_in_job_typing_span_transition(
@@ -12460,6 +12475,54 @@ class AccessibleContextGtkE2E(EventLoopGtkE2E):
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
         self.assertEqual(self.harness.process.pid, daemon)
         self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        self.assertEqual(self.stats_fields()[1]['word_dispatches'], '0')
+
+    def test_accessible_selection_changes_during_metadata(self):
+        import gi
+        gi.require_version("Atk", "1.0")
+        from gi.repository import Atk
+
+        class DelayedSelection(Gtk.EntryAccessible, Atk.Text):
+            __gtype_name__ = "PuntoSelectionDuringMetadata"
+
+            def do_get_caret_offset(self):
+                entry = self.get_widget()
+                if entry is None:
+                    return -1
+                position = entry.get_position()
+                if getattr(entry, "armed", False):
+                    entry.armed = False
+                    entry.select_region(7, 13)
+                return position
+
+        class Entry(Gtk.Entry):
+            __gtype_name__ = "PuntoSelectionDuringReadEntry"
+
+        Entry.set_accessible_type(DelayedSelection)
+        self.prepare_word_editor()
+        self.window.remove(self.entry)
+        self.entry = Entry()
+        self.entry.set_text("before ghbdtn after")
+        self.entry.set_position(0)
+        self.window.add(self.entry)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "initial editor focused")
+        self.entry.set_position(0)
+        origin = self.ready_editor(os.getpid())
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.entry.get_position(), 0)
+        helper = self.real_layout_bridge or self.helper_layout_bridge
+        self.entry.armed = True
+        observed = self.accessible_call('ObserveSelection', GLib.Variant('(sutsiiss)', (
+            helper.bound_helper, os.getpid(), GLib.get_monotonic_time() + 300_000,
+            '', -1, -1, '', '')), '(ustssottuiiiiisss)')
+        self.assertFalse(self.entry.armed)
+        self.assertEqual(observed[0], 0)
+        self.assertEqual(observed[4:7], origin[4:7])
+        self.assertEqual(observed[10:15], (7, 13, 7, 13, hashlib.sha256(b'ghbdtn').hexdigest()))
+        self.assertTrue(observed[16])
+        self.assertEqual(self.entry.get_selection_bounds(), (7, 13))
         self.assertEqual(self.stats_fields()[1]['word_dispatches'], '0')
 
     def test_accessible_initial_selection_waits_for_native_readiness(self):

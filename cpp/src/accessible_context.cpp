@@ -914,7 +914,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
          });
   }
   void text_position(const std::string &path,
-                     std::function<void(gint, gint)> callback) {
+                     const std::function<void(gint, gint)> &callback) {
     auto self = shared_from_this();
     if (request.scope == AccessibleScope::TypingPosition &&
         request.include_typing_span && !request.expected_range) {
@@ -924,21 +924,38 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         std::optional<gint> count, caret;
       };
       auto position = std::make_shared<Position>();
-      text_property(path, "CharacterCount", [position, callback](gint count) {
+      const auto generation = state->range_generation;
+      auto join = [self, path, position, generation, callback]() {
+        if (!position->caret || !position->count)
+          return;
+        const gint caret = *position->caret;
+        const gint count = *position->count;
+        if (count >= 0 && caret > count &&
+            self->state->range_generation != generation &&
+            self->epoch == self->state->epoch &&
+            self->focus == self->state->focus_generation &&
+            self->state->ready) {
+          self->text_property(path, "CharacterCount",
+                              [caret, callback](gint confirmed) {
+                                callback(caret, confirmed);
+                              });
+          return;
+        }
+        callback(caret, count);
+      };
+      text_property(path, "CharacterCount", [position, join](gint count) {
         position->count = count;
-        if (position->caret)
-          callback(*position->caret, count);
+        join();
       });
-      text_property(path, "CaretOffset", [position, callback](gint caret) {
+      text_property(path, "CaretOffset", [position, join](gint caret) {
         position->caret = caret;
-        if (position->count)
-          callback(caret, *position->count);
+        join();
       });
       return;
     }
     text_property(
         path, "CaretOffset",
-        [self, path, callback = std::move(callback)](gint caret) {
+        [self, path, callback](gint caret) {
           self->text_property(
               path, "CharacterCount",
               [caret, callback](gint count) { callback(caret, count); });
@@ -979,11 +996,34 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                 self->call(
                     self->state->bus, self->observation.provider, path.c_str(),
                     kText, "GetSelection", g_variant_new("(i)", 0), "(ii)",
-                    [self, meta, callback](GVariant *value) mutable {
+                    [self, path, meta, callback](GVariant *value) mutable {
                       g_variant_get(value, "(ii)", &meta.start, &meta.end);
                       if (meta.start < 0 || meta.end < meta.start ||
                           meta.end > meta.count) {
                         self->finish(AccessibleStatus::Unknown);
+                        return;
+                      }
+                      if (self->request.scope == AccessibleScope::Selection &&
+                          self->request.expected_token.empty() &&
+                          !self->request.expected_range && !self->pinned_meta &&
+                          path == self->observation.object &&
+                          self->range != self->state->range_generation &&
+                          self->epoch == self->state->epoch &&
+                          self->focus == self->state->focus_generation &&
+                          self->state->ready && meta.end > meta.start &&
+                          (meta.caret < meta.start || meta.caret > meta.end)) {
+                        self->text_property(
+                            path, "CaretOffset",
+                            [self, meta, callback](gint confirmed) {
+                              if (confirmed != meta.start &&
+                                  confirmed != meta.end) {
+                                self->finish(AccessibleStatus::Stale);
+                                return;
+                              }
+                              Meta updated = meta;
+                              updated.caret = confirmed;
+                              callback(updated);
+                            });
                         return;
                       }
                       callback(meta);

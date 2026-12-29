@@ -9140,6 +9140,89 @@ void test_guarded_paste_receipt_arm_contract() {
     xcb_disconnect(other.value);
     xcb_disconnect(editor.value);
   }
+
+  // 3. Socket-resident post-owner-reply pre-activation conversion (POLLIN set,
+  // XCB event queue empty) is bound during activation without crediting the
+  // receipt, while the subsequent real post-activation read receives the
+  // payload and one receipt credit.
+  {
+    auto manager = raw_manager(server.display.c_str(), 1);
+    Connection editor = connect_to(server.display.c_str());
+    const auto editor_win = create_window(editor.value, editor.screen);
+    const auto editor_client = Access::resource_client_id(*manager, editor_win);
+    expect(editor_client != 0,
+           "resolve editor client id for socket-resident pre-activation test");
+    const auto clipboard = intern_atom(editor.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(editor.value, "UTF8_STRING");
+    const auto prop =
+        intern_atom(editor.value, "PUNTO_SOCKET_PREDISPATCH_PROP");
+    set_active_window(editor.value, editor.screen, editor_win);
+    expect(manager->set_text(sel, "arm-base") == punto::ClipboardResult::Ok,
+           "baseline before socket-resident pre-activation test");
+    const auto saved = manager->capture_payload(sel, Clock::now() + 500ms);
+    expect(saved && saved->payload,
+           "capture baseline before socket-resident pre-activation test");
+    const auto pub = manager->set_payload_if_owner(
+        sel, saved->origin, manager->text_payload("arm-replacement"),
+        Clock::now() + 500ms);
+    expect(pub.completed && pub.generation != 0,
+           "publish replacement before socket-resident pre-activation test");
+    const auto receipt = manager->arm_paste_receipt(
+        sel, editor_client, pub.generation, Clock::now() + 500ms);
+    expect(receipt.has_value() && manager->paste_receipt_status(*receipt) ==
+                                      punto::PasteReceiptStatus::Pending,
+           "arm guarded paste receipt before socket-resident pre-activation "
+           "read");
+
+    const auto before_dispatch = manager->selection_request_seq(sel);
+    const auto dispatch_deadline = Clock::now() + 500ms;
+    expect(manager->owns_generation(sel, pub.generation, dispatch_deadline),
+           "final owner reply completes before ConvertSelection");
+    auto *owner_conn = Access::connection(*manager);
+    auto queued = xcb_ptr(xcb_poll_for_queued_event(owner_conn));
+    expect(!queued, "XCB event queue starts empty after final owner reply");
+    auto error = xcb_ptr(xcb_request_check(
+        editor.value, xcb_convert_selection_checked(
+                          editor.value, editor_win, clipboard, utf8, prop,
+                          XCB_CURRENT_TIME)));
+    expect(!error, "same-client conversion executed at private X server");
+    pollfd owner_socket{xcb_get_file_descriptor(owner_conn), POLLIN, 0};
+    expect(::poll(&owner_socket, 1, 500) == 1 &&
+               (owner_socket.revents & POLLIN) != 0,
+           "owner socket has unread post-fence bytes before activation");
+    queued.reset(xcb_poll_for_queued_event(owner_conn));
+    expect(!queued, "the conversion is not in the XCB event queue");
+    expect(manager->activate_paste_receipt(*receipt, Clock::now() + 1s,
+                                           dispatch_deadline) &&
+               manager->selection_request_seq(sel) == before_dispatch,
+           "activate binds socket-resident pre-activation read without serving "
+           "peers");
+
+    const auto early = await_selection_notify(editor.value, *manager);
+    const auto early_seq = manager->paste_receipt_request_seq(*receipt);
+    const bool early_seen = manager->paste_receipt_seen(*receipt);
+    expect(early.property == prop &&
+               read_property(editor.value, editor_win, prop, utf8) ==
+                   "arm-replacement" &&
+               !early_seen && early_seq == 0 &&
+               manager->paste_receipt_status(*receipt) ==
+                   punto::PasteReceiptStatus::Pending,
+           "socket-resident pre-activation read delivers bytes without receipt "
+           "credit");
+
+    const auto delivered = request_selection(editor.value, editor_win, *manager,
+                                             clipboard, utf8, prop);
+    const auto late_seq = manager->paste_receipt_request_seq(*receipt);
+    const bool late_seen = manager->paste_receipt_seen(*receipt);
+    expect(delivered.property == prop && late_seen &&
+               late_seq == early_seq + 1 &&
+               manager->paste_receipt_status(*receipt) ==
+                   punto::PasteReceiptStatus::Delivered &&
+               read_property(editor.value, editor_win, prop, utf8) ==
+                   "arm-replacement",
+           "normal post-activation read receives bytes and one credit");
+    xcb_disconnect(editor.value);
+  }
 }
 
 } // namespace

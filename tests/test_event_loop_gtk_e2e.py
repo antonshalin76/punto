@@ -6400,7 +6400,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertFalse(any(name == "Right" for _, name, _ in self.key_events))
 
     def assert_selection_correction(self, source: str, replacement: str,
-                                    modifiers: tuple[int, ...]) -> None:
+                                    modifiers: tuple[int, ...], *,
+                                    paste: bool = False) -> None:
         self.prepare_word_editor()
         clipboard_owner = self.selection_owner("CLIPBOARD")
         pastes = []
@@ -6417,12 +6418,16 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_selection_bounds(), ())
         self.assertEqual(self.entry.get_position(), 7 + len(replacement))
         self.assertEqual(self.output_count(KEY_PAUSE), 0)
-        self.assertFalse(pastes, "representable selection uses no paste chord")
-        self.assertEqual(self.selection_owner("CLIPBOARD"), clipboard_owner)
+        if paste:
+            self.wait_word_dispatches(1, "paste selection dispatched")
+            self.assertEqual(len(pastes), 1, "unrepresentable selection uses guarded paste")
+        else:
+            self.assertFalse(pastes, "representable selection uses no paste chord")
+            self.assertEqual(self.selection_owner("CLIPBOARD"), clipboard_owner)
         for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD) == "startup clipboard baseline",
-                        "clipboard preserved by direct selection replay")
+                        "clipboard preserved by selection replacement")
 
     def test_selection_layout_hotkey_changes_real_editor_text(self) -> None:
         paste_presses = sum(
@@ -6440,6 +6445,10 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.harness.type_word("f")
         self.pump_until(lambda: self.entry.get_text() == "before привета after",
                         "next typed symbol uses the selected target layout")
+
+    def test_selection_case_keeps_plain_trailing_spaces(self) -> None:
+        self.assert_selection_correction("AbC🙂  ", "aBc🙂  ", (KEY_LEFTALT,), paste=True)
+        self.assertEqual(self.keyboard_group(), 0)
 
     def test_selection_layout_converts_both_letter_groups(self) -> None:
         self.assert_selection_correction("helloпривет", "руддщghbdtn", (KEY_LEFTSHIFT,))
@@ -11688,6 +11697,73 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.assertFalse(self.key_is_down(key))
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertIsNone(self.harness.process.poll())
+
+    def test_vte_shift_before_first_erase_preserves_word(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        self.harness.type_word("ghbdtn")
+
+        def visible_line() -> str:
+            return terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1]
+
+        self.pump_until(lambda: visible_line() == "ghbdtn", "initial terminal word")
+        keys = []
+        terminal.connect("key-press-event", lambda _widget, event:
+                         keys.append(Gdk.keyval_name(event.keyval)) or False)
+        pastes = []
+        terminal.connect("paste-clipboard", lambda _terminal: pastes.append(True))
+        markers = {
+            name: pathlib.Path("/run", f"punto-e2e-{name}")
+            for name in ("arm-before-paste-receipt", "before-paste-receipt",
+                         "release-before-paste-receipt")
+        }
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(markers["release-before-paste-receipt"].touch,
+                        mode=0o600, exist_ok=True)
+
+        markers["arm-before-paste-receipt"].touch(mode=0o600)
+        attempts = self.harness.diagnostic().count("Word edit dispatch status=")
+        self.send_chord((KEY_LEFTCTRL,))
+        self.pump_until(markers["before-paste-receipt"].exists,
+                        "Ctrl+Pause held at before-paste-receipt barrier")
+        self.assertEqual(visible_line(), "ghbdtn")
+        before_shift_release = self.output_count(KEY_LEFTSHIFT, 0)
+        self.harness.send_key(KEY_LEFTSHIFT)
+        markers["release-before-paste-receipt"].touch(mode=0o600)
+        self.pump_until(
+            lambda: self.harness.diagnostic().count("Word edit dispatch status=") > attempts
+            and self.output_count(KEY_LEFTSHIFT, 0) > before_shift_release
+            and not self.key_is_down(KEY_LEFTSHIFT),
+            "refused Ctrl+Pause returned and Shift frame drained",
+        )
+        self.assertEqual(visible_line(), "ghbdtn")
+        self.assertNotIn("BackSpace", keys)
+        self.assertNotIn("Insert", keys)
+        self.assertFalse(pastes)
+        self.assertFalse(received.exists())
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.keyboard_group(), 0)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline",
+                        "refused terminal case restores clipboard")
+        for key in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+        self.harness.send_key(KEY_PAUSE)
+        self.wait_vte_word_dispatch(terminal, 1, "привет",
+                                    "next Pause corrects the untouched word")
+        self.assertEqual(pastes, [True])
+        self.assertFalse(received.exists())
+        self.assertEqual(self.keyboard_group(), 1)
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == "привет\n".encode(),
+                        "exact recovered canonical PTY input")
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline",
+                        "recovered terminal paste restores clipboard")
+        for key in (KEY_PAUSE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
 
     def test_vte_word_paste_receipt_precedes_counted_delete(self) -> None:
         terminal, received = self.prepare_vte_line_editor()

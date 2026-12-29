@@ -894,7 +894,8 @@ bool ClipboardManager::activate_paste_receipt(
   if (state.receipt_pending_dispatch) {
     const auto deadline = std::min(operation_deadline, receipt_deadline);
     // The final ownership reply already ordered prior events on this connection.
-    // Bind queued requests before opening receipt credit, without serving peers.
+    // Bind queued and socket-resident requests before opening receipt credit,
+    // without serving peers.
     if (handling_selection_request_ ||
         !drain_queued_events_to_fence(deadline,
                                       RequestScan::BeforePasteDispatch) ||
@@ -1925,12 +1926,40 @@ bool ClipboardManager::drain_queued_events_to_fence(
          (requests != RequestScan::BeforePasteDispatch ||
           deferred_peer_events_.size() < kPumpEventBudget) &&
          std::chrono::steady_clock::now() < deadline) {
-    // wait_for_reply() has already read through the fence reply. Only consume
-    // events XCB queued before that boundary; newer socket traffic belongs to
-    // a later observation.
-    auto event = xcb_ptr(xcb_poll_for_queued_event(connection_));
+    // Other scans stop at the reply. Before dispatch even reads already on
+    // the socket belong to the pre-paste interval.
+    auto event = xcb_ptr(requests == RequestScan::BeforePasteDispatch
+                             ? xcb_poll_for_event(connection_)
+                             : xcb_poll_for_queued_event(connection_));
     if (!event) {
-      return connection_healthy();
+      if (!connection_healthy()) {
+        return false;
+      }
+      if (requests == RequestScan::BeforePasteDispatch) {
+        pollfd descriptor{xcb_get_file_descriptor(connection_), POLLIN, 0};
+        const int ready = ::poll(&descriptor, 1, 0);
+        if (ready < 0) {
+          if (errno == EINTR) {
+            ++processed;
+            record_polled_event();
+            continue;
+          }
+          fail_closed();
+          return false;
+        }
+        if (ready > 0) {
+          if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            fail_closed();
+            return false;
+          }
+          if ((descriptor.revents & POLLIN) != 0) {
+            ++processed;
+            record_polled_event();
+            continue;
+          }
+        }
+      }
+      return true;
     }
     ++processed;
     record_polled_event();

@@ -2576,6 +2576,9 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
   const bool manually_edited = active_word_manually_edited_;
   const bool preserve_active_word =
       !buffer_.current_word().empty() && word_action;
+  const bool preserve_committed_origin =
+      buffer_.current_word().empty() && !buffer_.last_word().empty() &&
+      word_action;
   if (buffer_.current_word().empty() && !buffer_.last_word().empty()) {
     visible = buffer_.last_context().visible;
   }
@@ -2586,6 +2589,8 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
     active_word_visible_ = visible;
     active_word_manually_edited_ = manually_edited;
     retained_word_origin_ = retained_origin;
+  } else if (preserve_committed_origin) {
+    input_history_editor_token_ = editor_token;
   }
   const Kind kind =
       action == HotkeyAction::InvertLayoutSelection ? Kind::SelectionLayout
@@ -3234,6 +3239,7 @@ void EventLoop::complete_word_edit(const WordEditRequest &request,
                                     outcome.replacement_position};
     undo_request_->single_paste_selection = outcome.single_paste_selection;
     undo_request_->repaired_trimmed_space = outcome.repaired_trimmed_space;
+    undo_request_->trimmed_space_unrepaired = outcome.trimmed_space_unrepaired;
     undo_exclusion_key_ =
         task_id && !outcome.terminal_history && !outcome.editor_token.empty()
             ? exclusion_key
@@ -3383,7 +3389,8 @@ void EventLoop::process_pending_word_edit() {
                                              std::memory_order_relaxed);
   if (undo && learned_word.empty() &&
       outcome.status == WordEditStatus::Rejected &&
-      !request.repaired_trimmed_space && outcome.allow_native_undo_fallback &&
+      !request.repaired_trimmed_space && !request.trimmed_space_unrepaired &&
+      outcome.allow_native_undo_fallback &&
       outcome.rejection_stage != "inverse_editor_changed" &&
       request.expected_position &&
       !request.expected_position->object.empty() &&
@@ -3426,41 +3433,48 @@ void EventLoop::process_pending_word_edit() {
                      corrected_original_key, exact_inverse, learned_word);
   if (outcome.status == WordEditStatus::Dispatched &&
       record != word_history_.end()) {
-    // Apply AUTO to its own word, never to the live tail. Only the newest
-    // record owns the predecessor retained by the physical input buffer.
-    const bool latest = std::next(record) == word_history_.end() &&
-                        buffer_.has_stored_separator();
-    const auto &previous = buffer_.last_context();
-    if (undo_request_ && buffer_.has_stored_separator() &&
-        !buffer_.last_word().empty() && !outcome.editor_token.empty() &&
-        previous.editor_token == outcome.editor_token &&
-        outcome.original == request.expected) {
-      const auto keys = buffer_.last_word();
-      undo_request_->before_auto =
-          WordEditRequest::AutoHistory{{keys.begin(), keys.end()},
-                                       previous.visible,
-                                       latest || previous.manually_edited};
+    if (outcome.trimmed_space_unrepaired) {
+      // The trailing space was trimmed and not repaired; drop buffered
+      // separator history while keeping undo_request_ for the shorter body.
+      clear_word_history();
+      buffer_.reset_all();
+    } else {
+      // Apply AUTO to its own word, never to the live tail. Only the newest
+      // record owns the predecessor retained by the physical input buffer.
+      const bool latest = std::next(record) == word_history_.end() &&
+                          buffer_.has_stored_separator();
+      const auto &previous = buffer_.last_context();
+      if (undo_request_ && buffer_.has_stored_separator() &&
+          !buffer_.last_word().empty() && !outcome.editor_token.empty() &&
+          previous.editor_token == outcome.editor_token &&
+          outcome.original == request.expected) {
+        const auto keys = buffer_.last_word();
+        undo_request_->before_auto =
+            WordEditRequest::AutoHistory{{keys.begin(), keys.end()},
+                                         previous.visible,
+                                         latest || previous.manually_edited};
+      }
+      record->visible = std::move(record->correction);
+      record->source_keys = std::move(record->correction_keys);
+      if (outcome.replacement != request.replacement) {
+        record->visible = outcome.replacement.substr(
+            0, outcome.replacement.find_first_of(" \t"));
+        if (outcome.replacement_keys.size() >= record->source_keys.size())
+          std::copy_n(outcome.replacement_keys.begin(),
+                      record->source_keys.size(), record->source_keys.begin());
+      }
+      record->source_layout = record->target_layout;
+      record->correction.reset();
+      record->correction_eligible = false;
+      if (key_entries_to_visible_text_checked(
+              record->source_keys, record->source_layout,
+              record->source_caps) != record->visible)
+        record->source_keys.clear();
+      if (latest)
+        buffer_.set_last_word(
+            record->source_keys,
+            {record->visible, record->editor_token, record->manually_edited});
     }
-    record->visible = std::move(record->correction);
-    record->source_keys = std::move(record->correction_keys);
-    if (outcome.replacement != request.replacement) {
-      record->visible = outcome.replacement.substr(
-          0, outcome.replacement.find_first_of(" \t"));
-      if (outcome.replacement_keys.size() >= record->source_keys.size())
-        std::copy_n(outcome.replacement_keys.begin(),
-                    record->source_keys.size(), record->source_keys.begin());
-    }
-    record->source_layout = record->target_layout;
-    record->correction.reset();
-    record->correction_eligible = false;
-    if (key_entries_to_visible_text_checked(
-            record->source_keys, record->source_layout, record->source_caps) !=
-        record->visible)
-      record->source_keys.clear();
-    if (latest)
-      buffer_.set_last_word(
-          record->source_keys,
-          {record->visible, record->editor_token, record->manually_edited});
   } else if (outcome.status == WordEditStatus::Dispatched && undo &&
              exact_inverse && request.before_auto &&
              outcome.editor_token == request.expected_editor_token &&

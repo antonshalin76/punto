@@ -96,7 +96,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.contenteditable_mutation = (
                 "duplicate" if "duplicate_switch" in self._testMethodName else
                 "replace" if "descendant_replacement" in self._testMethodName else None)
-            if (self._testMethodName.startswith("test_contenteditable_paragraph_automatic_layout") or
+            if self._testMethodName == "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo":
+                self.contenteditable_source = ("before ", "ghbdtn ", "")
+                contents = '<div><b>before </b><span>ghbdtn </span></div>'
+            elif (self._testMethodName.startswith("test_contenteditable_paragraph_automatic_layout") or
                     self._testMethodName.startswith("test_contenteditable_paragraph_trimmed_space_") or
                     self._testMethodName.startswith("test_contenteditable_paragraph_case_xinput_")):
                 self.contenteditable_source = ("before ", "", "")
@@ -121,8 +124,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     source = source.replace("\n", " ")
                 prefix = ("before AFTER" if self._testMethodName.endswith("_replay_moves")
                           else "before ")
-                suffix = ("" if ("em_dash_trimmed_space" in self._testMethodName or
+                suffix = ("" if (("em_dash_trimmed_space" in self._testMethodName and
+                                  not self._testMethodName.endswith("_interior")) or
                                  "double_space" in self._testMethodName)
+                          else "after" if "em_dash_trimmed_space" in self._testMethodName
                           else " after")
                 self.contenteditable_source = (prefix, source, suffix)
                 contents = ('<div><b>' + prefix + '</b><span>' +
@@ -209,6 +214,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_trimmed_space_long_word",
                 "test_contenteditable_paragraph_trimmed_space_mixed_raw_keys",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior",
+                "test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo",
+                "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo",
                 "test_contenteditable_paragraph_current_word_double_space",
             }:
                 cleanup_script += (
@@ -894,6 +903,125 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] == [expected + "а", end + 1, end + 1],
                         "next physical key uses RU layout after em-dash space repair")
 
+    def check_paragraph_em_dash_trimmed_space_interior(self, *, selected):
+        prefix, source, suffix = self.contenteditable_source
+        original = prefix + source + suffix
+        expected = prefix + "привет—привет " + suffix
+        start = len(prefix)
+        end = len(prefix + source)
+        self.set_desktop_layout(0)
+        self.pump_until(lambda: self.browser_state()[0] == original,
+                        "rich editor initial interior trimmed-space em-dash text")
+        clipboard = self.plain_clipboard_snapshot()
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        for _ in range(len(source + suffix) if selected else len(suffix)):
+            self.harness.send_key(gtk.KEY_LEFT)
+        caret = start if selected else end
+        self.pump_until(
+            lambda: self.browser_state()[:3] == [original, caret, caret],
+            "rich editor physical caret at interior em-dash boundary",
+        )
+        if selected:
+            for _ in source:
+                self.send_chord((gtk.KEY_LEFTSHIFT,), key=gtk.KEY_RIGHT)
+            self.pump_until(
+                lambda: self.browser_state()[:3] == [original, start, end],
+                "rich editor exact physical selection including trailing space",
+            )
+            self.pump_until(
+                lambda: self.selection_text(gtk.Gdk.SELECTION_PRIMARY) == source,
+                "rich editor publishes physically selected text with trailing space",
+            )
+        attempts = self.word_edit_attempts()
+        self.send_chord((gtk.KEY_LEFTSHIFT,) if selected else ())
+        self.pump_until(
+            lambda: self.word_edit_attempts() > attempts,
+            "interior em-dash trimmed-space operation resolved",
+        )
+        dispatches = self.dispatches()
+        if dispatches == 0:
+            self.wait_for_fresh_dom(self.browser_state()[-1],
+                                    "fresh DOM after interior em-dash refusal")
+            expected_bounds = [original, start, end] if selected else [original, end, end]
+            self.assertEqual(self.browser_state()[:3], expected_bounds)
+            self.assertEqual(self.dispatches(), 0)
+            self.assertEqual(self.keyboard_group(), 0)
+        else:
+            self.assertEqual(dispatches, 1)
+            self.pump_until(
+                lambda: self.browser_state()[:3] == [expected, end, end],
+                "interior em-dash transformation preserves trailing separator",
+            )
+            self.wait_for_fresh_dom(self.browser_state()[-1],
+                                    "fresh DOM after interior em-dash transformation")
+            self.assertEqual(self.browser_state()[:3], [expected, end, end])
+            self.assertEqual(self.keyboard_group(), 1)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+        self.assertIsNone(self.harness.process.poll())
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=False)
+
+    def test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True)
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo(self):
+        prefix, source, suffix = self.contenteditable_source
+        original = prefix + source + suffix
+        expected = prefix + "привет—привет " + suffix
+        expected_body = expected.rstrip()
+        end = len(original)
+        self.set_desktop_layout(0)
+        self.pump_until(lambda: self.browser_state()[0] == original,
+                        "rich editor initial trimmed-space em-dash text")
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+                        "caret at end of em-dash word with trailing space")
+        markers = {name: pathlib.Path("/run", f"punto-e2e-{name}") for name in (
+            "arm-after-paste-delivered",
+            "after-paste-delivered",
+            "release-after-paste-delivered",
+        )}
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(markers["release-after-paste-delivered"].touch,
+                        mode=0o600, exist_ok=True)
+        markers["arm-after-paste-delivered"].touch(mode=0o600)
+
+        self.send_chord(())
+        self.pump_until(markers["after-paste-delivered"].exists,
+                        "em-dash post-paste delivery barrier reached")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == [expected_body, end - 1, end - 1],
+            "trimmed em-dash body visible before space repair",
+        )
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        markers["release-after-paste-delivered"].touch(mode=0o600)
+        self.wait_word_dispatches(2, "em-dash trimmed-space immediate undo dispatch")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == [original, end, end],
+            "immediate Ctrl+Z restores original em-dash word, trailing space and caret",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "fresh DOM after immediate em-dash undo")
+        self.assertEqual(self.browser_state()[:3], [original, end, end])
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
     def test_contenteditable_paragraph_current_word_double_space(self):
         original = "".join(self.contenteditable_source)
         end = len(original)
@@ -978,6 +1106,65 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_contenteditable_paragraph_trimmed_space_manual_combobox(self):
         self.check_paragraph_trimmed_space_manual()
+
+    def test_contenteditable_paragraph_trimmed_space_prefilled_case_undo(self):
+        original = "".join(self.contenteditable_source)
+        converted = "before GHBDTN "
+        end = len(original)
+        self.set_desktop_layout(0)
+        self.pump_until(lambda: self.browser_state()[0] == original,
+                        "prefilled trimmed-space paragraph text")
+        clipboard = self.plain_clipboard_snapshot()
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+                        "caret at end of prefilled word with trailing space")
+
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_PAUSE)
+        self.wait_word_dispatches(1, "prefilled Ctrl+Pause trimmed space dispatch")
+        self.pump_until(lambda: self.browser_state()[:3] == [converted, end, end],
+                        "prefilled Ctrl+Pause preserves trailing space")
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "prefilled Ctrl+Pause fresh DOM")
+        self.assertEqual(self.browser_state()[:3], [converted, end, end])
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+
+        self.assert_paragraph_case_xinput_refusal(
+            "version", converted, gtk.KEY_Z, check_next_key=False,
+        )
+        self.assertEqual(self.dispatches(), 1)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "prefilled Ctrl+Pause inverse dispatch after XInput refusal")
+        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+                        "second Ctrl+Z restores prefilled original text, trailing space and caret")
+        self.wait_for_fresh_dom(self.browser_state()[-1],
+                                "prefilled Ctrl+Pause inverse fresh DOM")
+        self.assertEqual(self.browser_state()[:3], [original, end, end])
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"],
+        )
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
 
     def check_paragraph_trimmed_space_manual(self, *, repeat_undo=False):
         clipboard = self.plain_clipboard_snapshot()

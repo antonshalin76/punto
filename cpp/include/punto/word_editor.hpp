@@ -68,6 +68,8 @@ struct WordEditRequest {
   bool repaired_trimmed_space = false;
   // Last physical text input for the terminal echo grace period.
   std::chrono::steady_clock::time_point last_text_input_at{};
+  // True only when a confirmed trimEnd paste skipped separate trailing Space.
+  bool trimmed_space_unrepaired = false;
 };
 
 enum class WordEditStatus {
@@ -116,6 +118,8 @@ struct WordEditOutcome {
   bool single_paste_selection = false;
   // True when optional repair queued a trailing Space, including uncertain ACK.
   bool repaired_trimmed_space = false;
+  // True when confirmed trimEnd skipped separate Space and bound shorter body.
+  bool trimmed_space_unrepaired = false;
 };
 
 // Bounded X11 executor. Dispatched means the server accepted the

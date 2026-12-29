@@ -2065,6 +2065,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const bool retained_active_selection_admitted =
       word && initial_editor && !collapsed_editor_range(*initial_editor) &&
       previous_context_admitted && previous_selection && lease->valid() &&
+      primary_selection_baseline &&
+      same_selection_identity(previous_selection->selection,
+                              *primary_selection_baseline) &&
       previous_selection->focus_window == *initial_focus &&
       previous_selection->session_generation == lease->generation() &&
       previous_selection->editor_token == outcome.editor_token &&
@@ -4168,7 +4171,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     if (!lease->valid() || !context_matches() ||
         (!collapsed_editor_range(*initial_editor) &&
-         !retained_active_selection_admitted)) {
+         (!retained_active_selection_admitted || !primary_selection_baseline ||
+          !clipboard_time() ||
+          !clipboard_->selection_identity_matches(
+              Selection::Primary, *primary_selection_baseline, deadline) ||
+          !lease->valid() || !context_matches()))) {
       log_selection_refusal("context", 0);
       if (inverse) {
         return reject_stale_inverse();

@@ -3757,7 +3757,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.harness.send_key(KEY_PAUSE)
         self.assert_lineage_recovery_ends_in_en("hello", daemon_pid)
 
-    def test_failed_primary_exact_readable_receipt_admits_new_range_after_fresh_input(self) -> None:
+    def prepare_failed_primary_with_consumed_input(self) -> int:
         daemon_pid = self.prepare_failed_primary_lineage()
         primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
 
@@ -3787,6 +3787,10 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_selection_bounds(), (0, 6))
         self.assertEqual(primary_identity(), identity)
         self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "ghbdtn")
+        return daemon_pid
+
+    def test_failed_primary_exact_readable_receipt_admits_new_range_after_fresh_input(self) -> None:
+        daemon_pid = self.prepare_failed_primary_with_consumed_input()
         lefts = sum(phase == "press" and name == "Left"
                     for phase, name, _ in self.key_events)
         attempts = self.harness.diagnostic().count("Word edit dispatch status=")
@@ -3805,6 +3809,83 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.harness.type_word("f")
         self.pump_until(lambda: self.entry.get_text() == "привета",
                         "next physical character uses the recovered Russian source")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
+                         "startup clipboard baseline")
+        for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT):
+            self.assertFalse(self.key_is_down(key))
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertIsNone(self.harness.process.poll())
+
+    def test_failed_primary_renewed_none_refuses_active_range_after_fresh_input(self) -> None:
+        import gi._gi
+
+        primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
+        ownership = []
+        owner_handler = primary.connect(
+            "owner-change",
+            lambda _clipboard, event: ownership.append(
+                (event.owner, event.selection_time)),
+        )
+        self.addCleanup(primary.disconnect, owner_handler)
+        daemon_pid = self.prepare_failed_primary_with_consumed_input()
+        owner = self.selection_owner()
+        self.assertNotEqual(owner, 0)
+        self.pump_until(
+            lambda: any(window and window.get_xid() == owner
+                        for window, _stamp in ownership),
+            "retained GTK PRIMARY ownership event",
+        )
+        owner_window, old_stamp = next(
+            (window, stamp) for window, stamp in reversed(ownership)
+            if window and window.get_xid() == owner
+        )
+        self.assertTrue(Gdk.selection_owner_set_for_display(
+            Gdk.Display.get_default(), owner_window, Gdk.SELECTION_PRIMARY,
+            Gdk.CURRENT_TIME, False))
+        Gdk.flush()
+        self.pump_until(
+            lambda: any(window and window.get_xid() == owner and
+                        stamp != old_stamp for window, stamp in ownership),
+            "renewed same-owner PRIMARY identity",
+        )
+        owner_data = owner_window.get_user_data()
+        self.assertTrue(owner_data)
+        # Gdk.Window.get_user_data returns a borrowed GObject pointer on PyGObject.
+        widget = (
+            gi._gi.pygobject_new_full(owner_data, False)
+            if isinstance(owner_data, int)
+            else owner_data
+        )
+        self.assertIsInstance(widget, Gtk.Widget)
+        Gtk.selection_clear_targets(widget, Gdk.SELECTION_PRIMARY)
+        self.assertEqual(self.selection_owner(), owner)
+        self.assertIsNone(self.selection_text(Gdk.SELECTION_PRIMARY))
+        self.assertEqual(self.entry.get_selection_bounds(), (0, 6))
+        self.assertEqual(self.entry.get_text(), "ghbdtn")
+        attempts = self.harness.diagnostic().count("Word edit dispatch status=")
+        none_rejections = self.harness.diagnostic().count("selection_notify_rejected")
+        lefts = sum(phase == "press" and name == "Left"
+                    for phase, name, _ in self.key_events)
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(
+            lambda: self.harness.diagnostic().count(
+                "Word edit dispatch status=") > attempts,
+            "renewed unreadable active-range refusal",
+        )
+        self.assertGreater(
+            self.harness.diagnostic().count("selection_notify_rejected"),
+            none_rejections,
+        )
+        self.assertIn("rejection_stage=editor_selection_active",
+                      self.harness.diagnostic())
+        self.assertEqual(
+            sum(phase == "press" and name == "Left"
+                for phase, name, _ in self.key_events),
+            lefts,
+        )
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.entry.get_selection_bounds(), (0, 6))
+        self.assertEqual(self.entry.get_text(), "ghbdtn")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
                          "startup clipboard baseline")
         for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT):

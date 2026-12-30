@@ -1126,7 +1126,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         (!request.expected_range || request.expected_range->start < 0 ||
          request.expected_range->end <= request.expected_range->start ||
          request.expected_range->end - request.expected_range->start >
-             kAccessibleWordSelectionCharacters ||
+             (legacy_inserted_body ? kAccessibleWordSelectionCharacters
+                                   : kAccessibleRangeCharacters) ||
          request.expected_range->sha256.empty() || before.selections != 0 ||
          !collapsed_typing_meta(before) ||
          (legacy_inserted_body && before.caret != before.count) ||

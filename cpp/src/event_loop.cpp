@@ -2713,6 +2713,12 @@ void EventLoop::queue_manual_word_edit(
     candidate.bind_editor_token = true;
     if (selection_action)
       candidate.selection_origin = protected_pause_origin->selection;
+  } else if (selection_action) {
+    if (!word_editor_)
+      return;
+    candidate.selection_origin = word_editor_->begin_selection();
+    if (!candidate.selection_origin)
+      return;
   }
   raw_word_candidate_ = std::move(candidate);
 }

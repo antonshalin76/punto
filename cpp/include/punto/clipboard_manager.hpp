@@ -347,6 +347,7 @@ private:
       return publication_primary ? publication_primary : receipt_primary;
     }
     std::uint64_t confirmed_receipt_id = 0;
+    std::uint32_t first_delivery_sequence = 0;
     std::uint64_t receipt_request_sequence = 0;
     bool receipt_pending_dispatch = false;
     std::optional<std::array<std::uint8_t, 20>> receipt_dispatch_marker;
@@ -505,7 +506,8 @@ private:
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
   observe_request_receipt_deadline(
       const SelectionState &state,
-      const xcb_selection_request_event_t &request) const noexcept;
+      const xcb_selection_request_event_t &request,
+      std::uint32_t sequence) const noexcept;
   [[nodiscard]] bool handle_selection_request(
       const xcb_selection_request_event_t &request, std::uint32_t sequence,
       std::chrono::steady_clock::time_point deadline, bool current,
@@ -556,7 +558,7 @@ private:
   void release_transfer_watch(xcb_window_t requestor,
                               std::chrono::steady_clock::time_point deadline);
   void finish_transfer(Selection sel, std::uint64_t generation,
-                       std::uint64_t receipt_id,
+                       std::uint64_t receipt_id, std::uint32_t sequence,
                        xcb_window_t requestor) noexcept;
   enum class WitnessPreparation {
     Ready,

@@ -4224,7 +4224,8 @@ void test_confirmed_receipt_concurrent_requests_after_deadline() {
   constexpr std::string_view payload = "confirmed receipt payload";
   constexpr std::string_view sentinel = "untouched request property";
   for (const std::string_view scenario :
-       {"lost-primary", "unconfirmed", "confirmed"}) {
+       {"lost-primary", "unconfirmed", "confirmed", "queued-before-delivery"}) {
+    const bool queued = scenario == "queued-before-delivery";
     const bool confirm = scenario != "unconfirmed";
     const bool deliver = scenario == "confirmed";
     Connection owner = connect_to();
@@ -4257,13 +4258,14 @@ void test_confirmed_receipt_concurrent_requests_after_deadline() {
     const auto origin = manager->get_selection_identity(selection);
     expect(context && context->owner == windows[0] && origin,
            "capture exact PRIMARY context and CLIPBOARD baseline");
+    const auto *pinned = queued ? nullptr : &*context;
     const auto publication = manager->set_payload_if_owner(
         selection, *origin, manager->text_payload(payload), Clock::now() + 500ms,
-        false, &*context);
-    expect(publication.completed, "publish exact PRIMARY-bound clipboard bytes");
+        false, pinned);
+    expect(publication.completed, "publish clipboard bytes");
     const auto receipt = manager->arm_paste_receipt(
         selection, Access::resource_client_id(*manager, windows[0]),
-        publication.generation, Clock::now() + 500ms, &*context);
+        publication.generation, Clock::now() + 500ms, pinned);
     expect(receipt.has_value(), "reserve exact same-client paste receipt");
     const auto receipt_deadline = Clock::now() + 200ms;
     expect(manager->owns_generation(selection, publication.generation,
@@ -4272,6 +4274,38 @@ void test_confirmed_receipt_concurrent_requests_after_deadline() {
                                                receipt_deadline),
            "activate receipt within its original deadline");
     using Status = punto::PasteReceiptStatus;
+    if (queued) {
+      // Without a PRIMARY check the second request can stay in XCB until
+      // after confirmation, even though it predates the first notification.
+      for (std::size_t i = 0; i < windows.size(); ++i)
+        xcb_convert_selection(client.value, windows[i], clipboard, utf8,
+                              properties[i], XCB_CURRENT_TIME);
+      client_fence();
+      (void)manager->pump_events();
+      expect(manager->paste_receipt_status(*receipt) == Status::Delivered &&
+                 manager->paste_receipt_request_seq(*receipt) == 1 &&
+                 Access::deferred_peer_count(*manager) == 0,
+             "only first conversion processed before expiry");
+      std::this_thread::sleep_until(receipt_deadline);
+      (void)manager->pump_events();
+      client_fence();
+      std::size_t notices = 0;
+      while (auto event = xcb_ptr(xcb_poll_for_event(client.value))) {
+        if ((event->response_type & 0x7fU) != XCB_SELECTION_NOTIFY)
+          continue;
+        const auto &notify =
+            *reinterpret_cast<const xcb_selection_notify_event_t *>(event.get());
+        expect(notices < 2 && notify.requestor == windows[notices] &&
+                   notify.property == (notices ? xcb_atom_t{XCB_ATOM_NONE}
+                                               : properties[0]),
+               "queued conversion retains original deadline");
+        ++notices;
+      }
+      expect(notices == 2 && manager->paste_receipt_request_seq(*receipt) == 1,
+             "expired request grants no delivery credit");
+      xcb_disconnect(client.value);
+      continue;
+    }
     if (confirm) {
       const auto initial = request_selection(client.value, windows[0], *manager,
                                              clipboard, utf8, properties[0]);

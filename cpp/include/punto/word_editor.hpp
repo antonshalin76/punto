@@ -159,12 +159,15 @@ public:
   }
   [[nodiscard]] std::optional<SelectionIdentity>
   selection_origin(std::chrono::steady_clock::time_point deadline) const;
+  [[nodiscard]] std::optional<SelectionIdentity> begin_selection();
   [[nodiscard]] std::optional<std::string>
   editor_context(std::chrono::steady_clock::time_point deadline,
                  std::string_view expected_token = {}, WaitFunction wait = {},
                  bool preparation = false);
 
 private:
+  [[nodiscard]] bool open_clipboard(std::uint64_t generation,
+                                    std::chrono::steady_clock::time_point deadline);
   struct PendingPaste;
   struct RetainedWordSelection;
   struct RevokedWordContext;

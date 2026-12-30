@@ -100,6 +100,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         inline_em_dash_space = self._testMethodName.startswith(
             "test_contenteditable_inline_selection_em_dash_trimmed_space"
         )
+        em_dash_source = "ghbdtn—" * (20 if "_long_interior" in self._testMethodName else 1) + "ghbdtn "
         textarea_endings = {
             "test_extensionless_textarea_em_dash_tab_immediate_undo": "&#9;",
             "test_extensionless_textarea_em_dash_double_space_immediate_undo": "  ",
@@ -152,15 +153,15 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     self.contenteditable_source = ("before ", "ghbdtn\tvbh ", suffix)
                     contents = '<b>before </b><span>ghbdtn\tvbh </span>'
                 else:
-                    self.contenteditable_source = ("before ", "ghbdtn—ghbdtn ", suffix)
-                    contents = '<b>before </b><span>ghbdtn—ghbdtn </span>'
+                    self.contenteditable_source = ("before ", em_dash_source, suffix)
+                    contents = f'<b>before </b><span>{em_dash_source}</span>'
                 if suffix:
                     contents += '<i>after</i>'
             elif self.contenteditable_paragraphs:
                 source = ("привет мир\nкак дела" if "translit" in self._testMethodName else
                           "hELLo wORld\nmIXed cASe" if "case" in self._testMethodName else
                           "———" if "em_dash_noop" in self._testMethodName else
-                          "ghbdtn—ghbdtn " if "em_dash_trimmed_space" in self._testMethodName else
+                          em_dash_source if "em_dash_trimmed_space" in self._testMethodName else
                           "ghbdtn  " if "current_word_double_space" in self._testMethodName else
                           "ghbdtn—ghbdtn" if "em_dash" in self._testMethodName else
                           "ghbdtn-ghbdtn" if "hyphen" in self._testMethodName else
@@ -302,6 +303,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_append",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior",
+                "test_contenteditable_paragraph_selection_em_dash_trimmed_space_long_interior",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_tab_refuses",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo_xinput_refusal",
@@ -1607,8 +1609,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         original, _start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
             selected=selected
         )
-        prefix, _source, suffix = self.contenteditable_source
-        expected = prefix + "привет—привет " + suffix
+        prefix, source, suffix = self.contenteditable_source
+        expected = prefix + source.replace("ghbdtn", "привет") + suffix
         diag = len(self.full_diagnostic())
         self.send_chord((gtk.KEY_LEFTSHIFT,) if selected else ())
         self.wait_word_dispatches(
@@ -1661,6 +1663,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior(self):
         self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=True)
+
+    def test_contenteditable_paragraph_selection_em_dash_trimmed_space_long_interior(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=True)
+
+    def test_contenteditable_inline_selection_em_dash_trimmed_space_long_interior_verbatim(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=False)
 
     def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior_verbatim(self):
         self.check_paragraph_em_dash_trimmed_space_interior(selected=False, trims_space=False)

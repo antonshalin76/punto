@@ -6498,6 +6498,34 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.entry.get_text() == "before привета after",
                         "next typed symbol uses the selected target layout")
 
+    def test_selection_change_while_pause_held_requires_fresh_press(self) -> None:
+        self.prepare_word_editor()
+        original = "first ghbdtn"
+        self.entry.set_text(original)
+        self.entry.select_region(0, 5)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "first",
+                        "first selection published")
+        self.harness.send_events([
+            (EV_KEY, KEY_LEFTSHIFT, 1), (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0),
+        ])
+        self.pump_until(lambda: self.output_count(KEY_LEFTSHIFT) > 0, "Shift delivered")
+        self.pump_for(0.04)
+        self.entry.select_region(6, len(original))
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "selection changed before release")
+        self.harness.send_events([
+            (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_LEFTSHIFT, 0), (EV_SYN, SYN_REPORT, 0),
+        ])
+        self.pump_until(lambda: self.output_count(KEY_LEFTSHIFT, 0) > 0, "Shift released")
+        self.pump_for(0.25)
+        self.assertEqual(self.entry.get_text(), original)
+        self.assertEqual(self.entry.get_selection_bounds(), (6, len(original)))
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "first привет",
+                        "fresh command corrects the new selection")
+
     def test_selection_case_keeps_plain_trailing_spaces(self) -> None:
         self.assert_selection_correction("AbC🙂  ", "aBc🙂  ", (KEY_LEFTALT,), paste=True)
         self.assertEqual(self.keyboard_group(), 0)

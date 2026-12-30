@@ -1907,8 +1907,32 @@ bool WordEditor::busy() const noexcept {
 bool WordEditor::has_pending_paste() const noexcept {
   // Keep the origin and queued gesture pinned during a transient restore.
   // Only clipboard maintenance may outlive the original transaction.
-  return pending_ && (!pending_->restore_only_at ||
+  return pending_ && (pending_->uncertain_restore || !pending_->restore_only_at ||
                       Clock::now() < pending_->retirement_deadline);
+}
+
+bool WordEditor::open_clipboard(std::uint64_t generation, Deadline deadline) {
+  if (!clipboard_) {
+    clipboard_ = std::make_unique<ClipboardManager>(session_, kClipboardBudget);
+    clipboard_session_ = generation;
+  }
+  return clipboard_session_ == generation && clipboard_->open(deadline);
+}
+
+std::optional<SelectionIdentity> WordEditor::begin_selection() {
+  // Pin PRIMARY at key-down, before waiting for the modifier to be released.
+  // Never reconnect a publisher whose submitted write is awaiting proof.
+  const auto deadline = Clock::now() + kClipboardBudget;
+  const auto lease = session_.acquire_write_lease();
+  if (!lease || !lease->valid() || !lease->info().wayland_display.empty() ||
+      (pending_ && (!clipboard_ || !clipboard_->is_open())) ||
+      !open_clipboard(lease->generation(), deadline))
+    return std::nullopt;
+  const auto source =
+      clipboard_->get_selection_identity(Selection::Primary, deadline);
+  if (!source || source->owner == XCB_WINDOW_NONE || !lease->valid())
+    return std::nullopt;
+  return source->identity();
 }
 
 std::optional<SelectionIdentity>
@@ -2310,14 +2334,20 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   if (!keyboard_binding.subscribe_focus(connection, *initial_focus, deadline)) {
     return outcome;
   }
-  const auto valid_paste_only_text = [](std::string_view text) {
-    if (text.empty() || text.size() > 4096 ||
+  // A selected range (including its exact inverse) is not a typed word.
+  const bool selected_span =
+      selection || (inverse && (request.single_paste_selection ||
+                                request.protected_space_inverse()));
+  const auto max_paste_chars = selected_span ? kAccessibleRangeCharacters
+                                             : kMaxCharacters;
+  const auto valid_paste_only_text = [&](std::string_view text) {
+    if (text.empty() || text.size() > kAccessibleRangeBytes ||
         !g_utf8_validate(text.data(), static_cast<gssize>(text.size()),
                          nullptr)) {
       return false;
     }
     const auto chars = utf8_codepoint_count(text);
-    return chars > 0 && chars <= kMaxCharacters;
+    return chars > 0 && chars <= max_paste_chars;
   };
   const auto safe_codepoint_cursor_steps = [](std::string_view text,
                                                bool plain_tabs = false) {
@@ -2412,10 +2442,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
             repl_body.data(), static_cast<gssize>(repl_body.size()));
         const auto orig_chars = g_utf8_strlen(
             orig_body.data(), static_cast<gssize>(orig_body.size()));
-        return body_chars <= 0 ||
-               body_chars > kAccessibleWordSelectionCharacters ||
-               orig_chars <= 0 ||
-               orig_chars > kAccessibleWordSelectionCharacters;
+        const auto limit = selected_span ? kAccessibleRangeCharacters
+                                         : kAccessibleWordSelectionCharacters;
+        return body_chars <= 0 || body_chars > limit || orig_chars <= 0 ||
+               orig_chars > limit;
       };
   const auto is_plain_space_stroke = [](const Stroke &stroke,
                                         int target_group) {
@@ -2544,12 +2574,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   if (!clipboard_time()) {
     return outcome;
   }
-  if (!clipboard_) {
-    clipboard_ = std::make_unique<ClipboardManager>(session_, kClipboardBudget);
-    clipboard_session_ = lease->generation();
-  }
   outcome.rejection_stage = "clipboard_open";
-  if (!clipboard_->open(deadline)) {
+  if (!open_clipboard(lease->generation(), deadline)) {
     return outcome;
   }
   outcome.rejection_stage = "clipboard_budget_after_open";

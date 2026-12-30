@@ -1220,12 +1220,15 @@ ClipboardManager::SelectionState::delivery_deadline(
 std::optional<std::chrono::steady_clock::time_point>
 ClipboardManager::observe_request_receipt_deadline(
     const SelectionState &state,
-    const xcb_selection_request_event_t &request) const noexcept {
-  // Only fresh requests from the confirmed client outlive the original
-  // receipt. Format negotiation and data reads use the same cutoff.
+    const xcb_selection_request_event_t &request,
+    std::uint32_t sequence) const noexcept {
+  // A request can already be queued in XCB when delivery is confirmed.
+  // Order it against the first successful notification (last chunk for INCR).
   if (state.owns && state.armed_receipt_id != 0 &&
       state.armed_generation == state.generation &&
       state.confirmed_receipt_id == state.armed_receipt_id &&
+      sequence - state.first_delivery_sequence <=
+          std::numeric_limits<std::uint32_t>::max() / 2 &&
       !state.receipt_pending_dispatch &&
       resource_client_id(request.requestor) == state.expected_requestor_client) {
     return std::nullopt;
@@ -1308,11 +1311,13 @@ bool ClipboardManager::handle_selection_request(
 
   const xcb_atom_t property =
       request.property == XCB_ATOM_NONE ? request.target : request.property;
+  std::uint32_t notify_sequence = 0;
   const auto send_property = [&](xcb_void_cookie_t cookie) {
     notify.property = property;
     const auto notify_cookie = xcb_send_event_checked(
         connection_, 0, request.requestor, XCB_EVENT_MASK_NO_EVENT,
         x11_detail::selection_notify_bytes(notify).data());
+    notify_sequence = notify_cookie.sequence;
     return complete_peer_requests(
         request.requestor,
         {{cookie, XCB_CHANGE_PROPERTY}, {notify_cookie, XCB_SEND_EVENT}},
@@ -1475,12 +1480,13 @@ bool ClipboardManager::handle_selection_request(
     finish_transfer(request.selection == atom_primary_ ? Selection::Primary
                                                        : Selection::Clipboard,
                     generation, credits_receipt ? receipt_id : 0,
-                    request.requestor);
+                    notify_sequence, request.requestor);
   return state->owns && state->generation == generation;
 }
 
 void ClipboardManager::finish_transfer(Selection sel, std::uint64_t generation,
                                        std::uint64_t receipt_id,
+                                       std::uint32_t sequence,
                                        xcb_window_t requestor) noexcept {
   auto &state = selection_state(sel);
   if (!state.owns || state.generation != generation)
@@ -1489,7 +1495,10 @@ void ClipboardManager::finish_transfer(Selection sel, std::uint64_t generation,
   if (receipt_id && state.armed_receipt_id == receipt_id &&
       state.armed_generation == generation &&
       resource_client_id(requestor) == state.expected_requestor_client) {
-    state.confirmed_receipt_id = receipt_id;
+    if (state.confirmed_receipt_id != receipt_id) {
+      state.first_delivery_sequence = sequence;
+      state.confirmed_receipt_id = receipt_id;
+    }
     last_delivery_ = {sel, receipt_id};
     state.receipt_request_sequence =
         next_generation(state.receipt_request_sequence);
@@ -1600,7 +1609,7 @@ bool ClipboardManager::handle_incremental_property(
     if (text)
       finish_transfer(transfer.selection, transfer.generation,
                       transfer.credits_receipt ? transfer.receipt_id : 0,
-                      transfer.requestor);
+                      cookie.sequence, transfer.requestor);
     release_transfer_watch(transfer.requestor, deadline);
   } else {
     transfer.offset += count;
@@ -2056,7 +2065,7 @@ bool ClipboardManager::process_event(
       const bool request_event = type == XCB_SELECTION_REQUEST;
       const auto receipt_deadline = request_event
                                         ? observe_request_receipt_deadline(
-                                              state, *request)
+                                              state, *request, event.full_sequence)
                                         : transfer->receipt_deadline;
       deferred_peer_events_.push_back(DeferredPeerEvent{
           event, selection, connection_generation_,
@@ -2091,7 +2100,7 @@ bool ClipboardManager::process_event(
         std::min(selection_request_deadline,
                  std::chrono::steady_clock::now() + timeout_),
         true, credits_receipt,
-        state ? observe_request_receipt_deadline(*state, request)
+        state ? observe_request_receipt_deadline(*state, request, event.full_sequence)
               : std::nullopt);
     return connection_lost() || requests == RequestScan::Yield;
   }

@@ -5108,7 +5108,9 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_explicit_selection_refuses_move_during_read(self) -> None:
         self.assert_refuses_range_or_selection_move_during_read(True)
 
-    def test_auto_allows_flat_typing_position_retry_with_unchanged_position(self) -> None:
+    def assert_auto_allows_flat_typing_position_retry_with_unchanged_position(
+        self, obsolete_reply: str | None = None
+    ) -> None:
         import gi
         gi.require_version("Atk", "1.0")
         from gi.repository import Atk
@@ -5130,6 +5132,9 @@ class EventLoopGtkE2E(unittest.TestCase):
                             widget.nudged = True
                             widget.set_position(13)
                             widget.set_position(14)
+                            if widget.obsolete_reply is not None:
+                                # This reply describes the range before the caret moved.
+                                return widget.obsolete_reply
                     return result
 
             class UnchangedRetryEntry(Gtk.Entry):
@@ -5142,6 +5147,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.entry = type(self)._unchanged_retry_entry()
         self.entry.nudged = False
         self.entry.retry_reads = 0
+        self.entry.obsolete_reply = obsolete_reply
         self.window.add(self.entry)
         self.window.show_all()
         self.entry.grab_focus()
@@ -5159,6 +5165,12 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_text(), "before привет ")
         self.assertEqual(self.entry.get_position(), 14)
         self.assertEqual(self.keyboard_group(), 1)
+
+    def test_auto_allows_flat_typing_position_retry_with_unchanged_position(self) -> None:
+        self.assert_auto_allows_flat_typing_position_retry_with_unchanged_position()
+
+    def test_auto_allows_flat_typing_position_retry_with_obsolete_get_text(self) -> None:
+        self.assert_auto_allows_flat_typing_position_retry_with_unchanged_position("x")
 
     def assert_in_job_typing_span_transition(
         self,
@@ -12245,6 +12257,83 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
                         == "startup clipboard baseline", "terminal recovery restores clipboard")
         self.assertEqual(self.output_count(KEY_PAUSE), 0)
+        for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertIsNone(self.harness.process.poll())
+
+    def test_vte_selection_sibling_focus_before_paste_refuses(self) -> None:
+        other = Vte.Terminal()
+        terminal, received = self.prepare_vte_line_editor("AbC", sibling=other)
+        daemon_pid = self.harness.process.pid
+        self.set_desktop_layout(1)
+        self.select_vte_source_word(terminal, "AbC")
+        self.layout_shortcut.enabled = False
+        strikes = []
+        other.connect(
+            "key-press-event",
+            lambda _term, event: strikes.append(event.keyval) or False,
+        )
+        terminal_before = terminal.get_text_format(Vte.Format.TEXT)
+        other_before = other.get_text_format(Vte.Format.TEXT)
+        markers = {
+            name: pathlib.Path("/run", f"punto-e2e-{name}")
+            for name in (
+                "arm-before-paste-chord",
+                "before-paste-chord",
+                "release-before-paste-chord",
+                "paste-chord-without-expiry",
+            )
+        }
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(
+            markers["release-before-paste-chord"].touch,
+            mode=0o600,
+            exist_ok=True,
+        )
+        diagnostic_start = len(self.harness.diagnostic())
+        markers["paste-chord-without-expiry"].touch(mode=0o600)
+        markers["arm-before-paste-chord"].touch(mode=0o600)
+        self.send_chord((KEY_LEFTALT,))
+        try:
+            self.pump_until(
+                markers["before-paste-chord"].exists,
+                "explicit terminal selection paste held at pre-chord barrier",
+            )
+            other.grab_focus()
+            self.pump_until(other.has_focus, "sibling terminal pane has focus")
+            self.pump_for(0.08)
+        finally:
+            markers["release-before-paste-chord"].touch(
+                mode=0o600, exist_ok=True
+            )
+        self.pump_until(
+            lambda: "Word edit dispatch status="
+            in self.harness.diagnostic()[diagnostic_start:],
+            "explicit terminal selection paste resolved",
+        )
+        self.pump_for(0.15)
+        diagnostic = self.harness.diagnostic()[diagnostic_start:]
+        self.assertIn("Word edit dispatch status=1", diagnostic)
+        self.assertIn("rejection_stage=paste_submission", diagnostic)
+        self.assertTrue(other.has_focus())
+        self.assertEqual(strikes, [])
+        self.assertEqual(
+            terminal.get_text_format(Vte.Format.TEXT), terminal_before
+        )
+        self.assertEqual(other.get_text_format(Vte.Format.TEXT), other_before)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+        self.assertFalse(received.exists())
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.desktop_source_role(), 1)
+        self.assertEqual(self.keyboard_group(), 1)
+        self.pump_until(
+            lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+            == "startup clipboard baseline",
+            "refused sibling selection paste restores clipboard",
+        )
         for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
         self.assertEqual(self.harness.process.pid, daemon_pid)

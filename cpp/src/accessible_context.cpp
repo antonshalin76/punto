@@ -1205,10 +1205,20 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           const gchar *text = nullptr;
           g_variant_get(value, "(&s)", &text);
           const gsize bytes = std::char_traits<char>::length(text);
+          const bool typing_position =
+              self->request.scope == AccessibleScope::TypingPosition;
           if (bytes > kAccessibleRangeBytes ||
-              ((word || terminal || inserted_body) &&
-               !g_utf8_validate(text, -1, nullptr)) ||
-              g_utf8_strlen(text, -1) != before.end - read_start) {
+              ((word || terminal || inserted_body || typing_position) &&
+               !g_utf8_validate(text, -1, nullptr))) {
+            self->finish(AccessibleStatus::Unknown);
+            return;
+          }
+          if (g_utf8_strlen(text, -1) != before.end - read_start) {
+            if (typing_position && !self->request.expected_range &&
+                self->range != self->state->range_generation) {
+              self->reobserve_range();
+              return;
+            }
             self->finish(AccessibleStatus::Unknown);
             return;
           }

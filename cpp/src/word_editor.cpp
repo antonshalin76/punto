@@ -1097,37 +1097,30 @@ void verify_paste_raw_key_matcher_once() noexcept {
 #endif
 
 bool tap(BoundedXcbConnection &connection, xcb_keycode_t key, bool shifted,
-         Deadline deadline, std::span<const std::uint64_t> expected_map_identity,
-         bool control = false, bool *queued = nullptr,
+         Deadline deadline, bool control = false, bool *queued = nullptr,
          std::array<std::uint32_t, 6> *sequences = nullptr,
          std::size_t *sequence_count = nullptr,
          const xcb_client_message_event_t *dispatch_marker = nullptr,
-         Deadline admit_until = Deadline::max()) {
+         Deadline admit_until = Deadline::max(), bool replay_stroke = false) {
   if (queued != nullptr) {
     *queued = false;
   }
   if (sequence_count != nullptr) {
     *sequence_count = 0;
   }
-  if (!connection.is_open() || expected_map_identity.empty() ||
+  if (!connection.is_open() ||
       (dispatch_marker != nullptr &&
        dispatch_marker->window == XCB_WINDOW_NONE)) {
     return false;
   }
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-  const bool bounded_proof = admit_until != Deadline::max();
-  if (bounded_proof) {
+  if (replay_stroke) {
     punto_e2e_replay_boundary(false);
   }
+#else
+  (void)replay_stroke;
 #endif
   const auto admit_deadline = std::min(deadline, admit_until);
-  if (Clock::now() >= admit_deadline) {
-    return false;
-  }
-  if (!xkb_map_matching_identity(connection, expected_map_identity,
-                                 admit_deadline, true)) {
-    return false;
-  }
   if (!connection.is_open() || Clock::now() >= admit_deadline) {
     return false;
   }
@@ -1180,7 +1173,7 @@ bool tap(BoundedXcbConnection &connection, xcb_keycode_t key, bool shifted,
       return false;
     }
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-    if (bounded_proof && i == 0) {
+    if (replay_stroke && i == 0) {
       punto_e2e_replay_boundary(true);
     }
 #endif
@@ -1256,7 +1249,11 @@ bool terminal_text(std::string_view text) {
 
 std::optional<Deadline>
 observation_valid_until(std::uint64_t observed_us, Deadline limit,
-                        Clock::duration validity = kSelectionClientSettle) {
+                        Clock::duration validity = kSelectionClientSettle,
+                        bool *expired = nullptr) {
+  if (expired != nullptr) {
+    *expired = false;
+  }
   if (validity <= Clock::duration::zero()) {
     return std::nullopt;
   }
@@ -1271,11 +1268,20 @@ observation_valid_until(std::uint64_t observed_us, Deadline limit,
       std::chrono::microseconds{
           static_cast<std::chrono::microseconds::rep>(observed_us)})};
   const auto now = Clock::now();
-  if (observed_at >= limit || observed_at > now) {
+  if (observed_at > now) {
+    return std::nullopt;
+  }
+  if (observed_at >= limit) {
+    if (expired != nullptr) {
+      *expired = true;
+    }
     return std::nullopt;
   }
   const auto valid_until = std::min(limit, observed_at + validity);
   if (now >= valid_until) {
+    if (expired != nullptr) {
+      *expired = true;
+    }
     return std::nullopt;
   }
   return valid_until;
@@ -1283,17 +1289,30 @@ observation_valid_until(std::uint64_t observed_us, Deadline limit,
 
 std::optional<Deadline>
 bounded_admit_until(Deadline started_at, Deadline limit,
-                    Clock::duration validity = kSelectionClientSettle) {
+                    Clock::duration validity = kSelectionClientSettle,
+                    bool *expired = nullptr) {
+  if (expired != nullptr) {
+    *expired = false;
+  }
   if (validity <= Clock::duration::zero() ||
       started_at > Deadline::max() - validity) {
     return std::nullopt;
   }
   const auto now = Clock::now();
-  if (started_at >= limit || started_at > now) {
+  if (started_at > now) {
+    return std::nullopt;
+  }
+  if (started_at >= limit) {
+    if (expired != nullptr) {
+      *expired = true;
+    }
     return std::nullopt;
   }
   const auto valid_until = std::min(limit, started_at + validity);
   if (now >= valid_until) {
+    if (expired != nullptr) {
+      *expired = true;
+    }
     return std::nullopt;
   }
   return valid_until;
@@ -1451,7 +1470,7 @@ void WordEditor::pump() {
     const auto attempt_now = Clock::now();
     const bool final_boundary_attempt =
         !pending_->final_restore_attempted &&
-        attempt_now + kRestoreAttemptBudget > pending_->retirement_deadline;
+        attempt_now >= pending_->retirement_deadline;
     if (final_boundary_attempt) {
       pending_->final_restore_attempted = true;
     }
@@ -1473,8 +1492,14 @@ void WordEditor::pump() {
     if (status == PayloadRestoreStatus::AwaitingProof) {
       pending_->uncertain_restore = true;
     }
+    const bool final_opportunity_remaining =
+        status == PayloadRestoreStatus::Retryable && !final_boundary_attempt &&
+        !pending_->final_restore_attempted && clipboard_->is_open() &&
+        clipboard_->locally_owns_generation(Selection::Clipboard,
+                                            pending_->generation);
     if (status == PayloadRestoreStatus::Terminal || final_boundary_attempt ||
-        Clock::now() >= pending_->retirement_deadline) {
+        (Clock::now() >= pending_->retirement_deadline &&
+         !final_opportunity_remaining)) {
       retire_pending();
     }
   };
@@ -1966,6 +1991,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       (word && !current_word && !paste_only_inverse && replacement->empty())) {
     return outcome;
   }
+  std::optional<AccessibleObservation> terminal_origin;
   std::string terminal_replacement;
   int terminal_target = request.target_layout;
   if (kind == ActiveWindowKind::Terminal && !selection) {
@@ -2017,6 +2043,24 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         return outcome;
     }
     outcome.terminal_history = true;
+  } else if (kind == ActiveWindowKind::Terminal && selection) {
+    outcome.rejection_stage = "editor_context";
+    const auto pid = application_pid(connection, *initial_focus, deadline);
+    if (!pid) {
+      outcome.rejection_stage = "editor_process_unavailable";
+      return outcome;
+    }
+    if (!lease->valid()) {
+      return outcome;
+    }
+    auto observed = desktop_layout_->observe_editor(
+        lease->info(), *pid, deadline, wait_, {}, std::nullopt,
+        AccessibleScope::Child);
+    if (observed.status != AccessibleStatus::Observed || !lease->valid() ||
+        observed.provider_pid != *pid || observed.token.empty()) {
+      return outcome;
+    }
+    terminal_origin = std::move(observed);
   }
   const bool observe_gui_word_transition =
       word && kind == ActiveWindowKind::Gui &&
@@ -2788,6 +2832,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     return matches;
   };
+  const auto stroke_map_matches = [&](std::optional<Deadline> limit =
+                                          std::nullopt) {
+    const auto map_deadline = limit ? std::min(deadline, *limit) : deadline;
+    return !keyboard->xkb_map_identity.empty() &&
+           Clock::now() < map_deadline &&
+           xkb_map_matching_identity(connection, keyboard->xkb_map_identity,
+                                     map_deadline, true) != nullptr;
+  };
   enum class HotkeyKeysResult { Clear, Foreign, ObservationFailed };
   const auto hotkey_keys = [&] {
     const auto keys = read_reply<xcb_query_keymap_reply_t>(
@@ -3210,7 +3262,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!cleanup_context_matches()) {
       return false;
     }
-    if (!clipboard_time()) {
+    if (!stroke_map_matches() || !clipboard_time()) {
       return false;
     }
     const auto proof_started = Clock::now();
@@ -3252,8 +3304,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!cleanup_admit_until) {
       return false;
     }
-    if (!tap(connection, kRight, false, deadline, keyboard->xkb_map_identity,
-             false, nullptr, nullptr, nullptr, nullptr, *cleanup_admit_until)) {
+    if (!tap(connection, kRight, false, deadline, false, nullptr, nullptr,
+             nullptr, nullptr, *cleanup_admit_until)) {
       return false;
     }
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
@@ -3351,7 +3403,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   };
   // A shell expansion or a changed input context can leave a different word
   // at the cursor. Check the visible boundary twice before counted erasure.
-  std::optional<AccessibleObservation> terminal_origin;
   DesktopLayoutClient::TerminalPeer terminal_peer{wait_peer_};
   const auto terminal_matches = [&] {
     if (!context_matches())
@@ -3399,21 +3450,25 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage = "terminal_echo_changed";
     return false;
   };
-  const auto terminal_child_matches = [&](Deadline *admit_until = nullptr) {
+  const auto terminal_child_matches = [&](Deadline *admit_until = nullptr,
+                                          bool *expired = nullptr) {
     if (admit_until != nullptr)
       *admit_until = {};
+    if (expired != nullptr)
+      *expired = false;
     if (!terminal_origin || !lease->valid() || !context_matches())
       return false;
     const auto observed = desktop_layout_->observe_editor(
         lease->info(), terminal_origin->provider_pid, deadline, wait_,
         terminal_origin->token, std::nullopt, AccessibleScope::Child, false,
         &terminal_peer);
-    if (observed.status != AccessibleStatus::Observed ||
+    if (observed.status != AccessibleStatus::Observed || !lease->valid() ||
+        observed.provider_pid != terminal_origin->provider_pid ||
         observed.token != terminal_origin->token || !context_matches())
       return false;
     if (admit_until != nullptr) {
-      const auto valid_until =
-          observation_valid_until(observed.observed_us, deadline);
+      const auto valid_until = observation_valid_until(
+          observed.observed_us, deadline, kSelectionClientSettle, expired);
       if (!valid_until)
         return false;
       *admit_until = *valid_until;
@@ -3568,8 +3623,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     std::uint64_t collapse_observed_us = 0;
     if (!initial_editor || range.start < 0 || count <= 0 ||
         count > static_cast<std::int32_t>(kMaxCharacters) ||
-        client_of(source.owner) != *active_client || !clipboard_time() ||
-        !context_matches() ||
+        client_of(source.owner) != *active_client || !stroke_map_matches() ||
+        !clipboard_time() || !context_matches() ||
         !clipboard_->selection_identity_matches(Selection::Primary, source,
                                                 deadline) ||
         !editor_matches(range, &collapse_observed_us))
@@ -3582,9 +3637,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     // Reorient only the proven range; this never authorizes a text write.
     bool queued = false;
     const bool collapsed =
-        tap(connection, forward ? kLeft : kRight, false, deadline,
-            keyboard->xkb_map_identity, false, &queued, nullptr, nullptr,
-            nullptr, *collapse_admit_until);
+        tap(connection, forward ? kLeft : kRight, false, deadline, false,
+            &queued, nullptr, nullptr, nullptr, *collapse_admit_until);
     if (queued) {
       outcome.status = WordEditStatus::PreparedNotReplayed;
       pre_paste_raw_key_events += stroke_raw_key_count(false, false);
@@ -3593,7 +3647,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return false;
     for (std::int32_t i = 0; i < count; ++i) {
       std::uint64_t step_observed_us = 0;
-      if (!context_matches() ||
+      if (!stroke_map_matches() || !context_matches() ||
           !editor_matches(std::nullopt, &step_observed_us))
         return false;
       const auto step_admit_until =
@@ -3602,9 +3656,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         return false;
       bool step_queued = false;
       const bool step_accepted =
-          tap(connection, forward ? kRight : kLeft, true, deadline,
-              keyboard->xkb_map_identity, false, &step_queued, nullptr, nullptr,
-              nullptr, *step_admit_until);
+          tap(connection, forward ? kRight : kLeft, true, deadline, false,
+              &step_queued, nullptr, nullptr, nullptr, *step_admit_until);
       if (step_queued)
         pre_paste_raw_key_events += stroke_raw_key_count(true, false);
       if (!step_accepted)
@@ -3627,12 +3680,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     Deadline admit_until{};
   };
   const auto admit_rich_replay_stroke =
-      [&](std::uint64_t observed_us,
-          Deadline completion_deadline) -> std::optional<ReplayStrokeBudget> {
+      [&](std::uint64_t observed_us, Deadline completion_deadline,
+          bool check_map = true) -> std::optional<ReplayStrokeBudget> {
     const auto valid_until =
         observation_valid_until(observed_us, completion_deadline);
-    if (!valid_until || !context_matches() || !lease->valid() ||
-        Clock::now() >= *valid_until) {
+    if (!valid_until || (check_map && !stroke_map_matches(valid_until)) ||
+        !context_matches() || !lease->valid() || Clock::now() >= *valid_until) {
       return std::nullopt;
     }
     return ReplayStrokeBudget{completion_deadline, *valid_until};
@@ -3811,9 +3864,13 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                  Selection::Primary, *confirmed, check_deadline);
     };
     bool source_pinned = false;
-    const auto source_matches = [&](Deadline *admit_until = nullptr) {
+    const auto source_matches = [&](Deadline *admit_until = nullptr,
+                                    bool *expired = nullptr) {
       if (admit_until != nullptr) {
         *admit_until = {};
+      }
+      if (expired != nullptr) {
+        *expired = false;
       }
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
       std::fprintf(stderr, "[punto-e2e] paste_source_validation stage=%.*s\n",
@@ -3834,12 +3891,31 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       if (!matched) {
         return false;
       }
+      Deadline child_admit_until{};
+      if (terminal &&
+          !terminal_child_matches(
+              admit_until != nullptr ? &child_admit_until : nullptr, expired)) {
+        return false;
+      }
       if (admit_until != nullptr) {
-        const auto valid_until =
-            initial_editor ? observation_valid_until(observed_us, deadline)
-                           : bounded_admit_until(proof_started, deadline);
+        auto valid_until =
+            initial_editor
+                ? observation_valid_until(observed_us, deadline,
+                                          kSelectionClientSettle, expired)
+                : bounded_admit_until(proof_started, deadline,
+                                      kSelectionClientSettle, expired);
         if (!valid_until) {
           return false;
+        }
+        if (terminal) {
+          if (child_admit_until == Deadline{} ||
+              Clock::now() >= child_admit_until) {
+            if (expired != nullptr) {
+              *expired = true;
+            }
+            return false;
+          }
+          *valid_until = std::min(*valid_until, child_admit_until);
         }
         *admit_until = *valid_until;
       }
@@ -3993,7 +4069,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         erase_count == 0 && confirmed
             ? clipboard_time() && context_matches() &&
                   clipboard_->selection_identity_matches(Selection::Primary,
-                                                         *confirmed, deadline)
+                                                         *confirmed, deadline) &&
+                  (!terminal || terminal_child_matches())
             : source_matches();
     if (!context_ready) {
       return;
@@ -4009,7 +4086,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       for (std::size_t i = 0; i < erase_count; ++i) {
         Deadline erase_admit_until{};
         const bool pane_admitted =
-            owns_pending() &&
+            stroke_map_matches() && owns_pending() &&
             (i == 0 ? admit_terminal_erase(&erase_admit_until)
                     : terminal_child_matches(&erase_admit_until));
         if (!pane_admitted || erase_admit_until == Deadline{} ||
@@ -4024,9 +4101,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         outcome.retry_policy = WordEditRetryPolicy::Never;
         bool erase_queued = false;
         const bool accepted =
-            tap(connection, kBackspace, false, deadline,
-                keyboard->xkb_map_identity, false, &erase_queued, nullptr,
-                nullptr, nullptr, erase_admit_until);
+            tap(connection, kBackspace, false, deadline, false, &erase_queued,
+                nullptr, nullptr, nullptr, erase_admit_until);
         if (erase_queued) {
           terminal_mutated = true;
           outcome.status = WordEditStatus::PartialFailure;
@@ -4050,6 +4126,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         drain_preflight_raw_keys() == RawKeyHistoryResult::Clear;
     std::array<std::uint32_t, 6> paste_sequences{};
     std::size_t paste_sequence_count = 0;
+    if (!stroke_map_matches()) {
+      if (erase_count == 0) {
+        mark_clean_refusal(primary_still_matches());
+      }
+      return;
+    }
     if (!owns_pending()) {
       mark_clean_refusal();
       return;
@@ -4060,9 +4142,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           paste_admit_until == Deadline{}) {
         return;
       }
-    } else if (!source_matches(&paste_admit_until) ||
-               paste_admit_until == Deadline{}) {
-      return;
+    } else {
+      bool paste_source_expired = false;
+      if (!source_matches(&paste_admit_until, &paste_source_expired) ||
+          paste_admit_until == Deadline{}) {
+        if (paste_source_expired) {
+          mark_clean_refusal(primary_still_matches());
+        }
+        return;
+      }
     }
     if (erase_count == 0 && input_idle_ && !input_idle_()) {
       mark_clean_refusal();
@@ -4097,8 +4185,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     // letter accelerator. Shift+Insert alone would request PRIMARY instead.
     const bool paste_accepted =
         tap(connection, terminal ? kTerminalPaste : kPaste, terminal, deadline,
-            keyboard->xkb_map_identity, true, &paste_queued, &paste_sequences,
-            &paste_sequence_count, &dispatch_marker, paste_admit_until);
+            true, &paste_queued, &paste_sequences, &paste_sequence_count,
+            &dispatch_marker, paste_admit_until);
     if (!paste_queued) {
       mark_clean_refusal();
       return;
@@ -4300,9 +4388,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                   short_body_context_valid && body_proof_fresh();
               if (space_idle && short_body_context_valid) {
                 space_sent = tap(connection, kSpace, false, repair_deadline,
-                                 keyboard->xkb_map_identity, false,
-                                 &outcome.repaired_trimmed_space, nullptr,
-                                 nullptr, nullptr, body_valid_until);
+                                 false, &outcome.repaired_trimmed_space,
+                                 nullptr, nullptr, nullptr, body_valid_until);
                 repair_reason = space_sent ? "sent" : "tap_failed";
               } else {
                 repair_reason = "submit_guard";
@@ -4380,7 +4467,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     };
     if (!ensure_layout(0))
       return outcome;
-    if (!renew_budget(kMacroBudget)) {
+    if (!renew_budget(kMacroBudget) || !stroke_map_matches()) {
       restore_native_undo_layout();
       return outcome;
     }
@@ -4400,8 +4487,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     bool undo_queued = false;
     const bool undo_accepted =
-        tap(connection, kUndo, false, deadline, keyboard->xkb_map_identity,
-            true, &undo_queued, nullptr, nullptr, nullptr, *undo_admit_until);
+        tap(connection, kUndo, false, deadline, true, &undo_queued, nullptr,
+            nullptr, nullptr, *undo_admit_until);
     if (!undo_queued) {
       restore_native_undo_layout();
       return outcome;
@@ -4618,7 +4705,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           stroke_budget = *ready;
         } else {
           std::uint64_t step_observed_us = 0;
-          if (!context_matches() ||
+          if ((replacement_started && !stroke_map_matches()) ||
+              !context_matches() ||
               !editor_matches(std::nullopt, &step_observed_us)) {
             replayed = false;
             break;
@@ -4635,14 +4723,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         }
         if (!replacement_started) {
           std::uint64_t observed_us = 0;
-          if (!selection_source_matches(*confirmed, SelectionCheck::Describe,
+          if (!stroke_map_matches() ||
+              !selection_source_matches(*confirmed, SelectionCheck::Describe,
                                         true, &observed_us)) {
             replayed = false;
             break;
           }
           if (rich_target) {
             const auto ready = admit_rich_replay_stroke(
-                observed_us, stroke_budget.completion);
+                observed_us, stroke_budget.completion, false);
             if (!ready) {
               replayed = false;
               break;
@@ -4661,9 +4750,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         bool stroke_queued = false;
         const bool accepted =
             tap(connection, stroke.key, stroke.shifted,
-                stroke_budget.completion, keyboard->xkb_map_identity, false,
-                &stroke_queued, nullptr, nullptr, nullptr,
-                stroke_budget.admit_until);
+                stroke_budget.completion, false, &stroke_queued, nullptr,
+                nullptr, nullptr, stroke_budget.admit_until, true);
         if (stroke_queued) {
           replacement_started = true;
           outcome.status = WordEditStatus::PartialFailure;
@@ -4902,7 +4990,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!prepared_selection ||
         (!prepared_selection_stable &&
          (current_word || prepared_selection->text != request.expected))) {
-      if (!initial_editor || request.expected.empty())
+      if (!initial_editor || request.expected.empty() || !stroke_map_matches())
         return false;
       auto observed = desktop_layout_->observe_editor(
           lease->info(), *editor_pid, deadline, wait_, initial_editor->token);
@@ -4928,9 +5016,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         return false;
       // PRIMARY's reader may have closed, but this independent continuous child
       // and exact range still authorize only selection collapse, never replay.
-      return tap(connection, kRight, false, deadline,
-                 keyboard->xkb_map_identity, false, nullptr, nullptr, nullptr,
-                 nullptr, *cleanup_admit_until);
+      return tap(connection, kRight, false, deadline, false, nullptr, nullptr,
+                 nullptr, nullptr, *cleanup_admit_until);
     }
     if (!connection.is_open()) {
       if (!lease->valid()) {
@@ -5036,8 +5123,19 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
            ready.token == initial_editor->token &&
            ready.object == initial_editor->object && ready.range.start >= 0;
   };
+  const bool need_late_xinput =
+      paragraph_word && xinput_opcode == 0 && !held_tab_paste &&
+      (!inverse || request.expected_position) &&
+      (current_word ||
+       (!paste_word &&
+        single_trailing_space_pair(request.expected, request.replacement,
+                                   valid_unrepaired_trimmed_inverse)));
   bool first_stroke_position_authorized = false;
   if (tracked_readiness) {
+    if (!need_late_xinput && !stroke_map_matches()) {
+      log_selection_refusal("tap", 0);
+      return outcome;
+    }
     outcome.rejection_stage =
         current_word ? "current_word_caret_not_ready" : "auto_caret_not_ready";
     const auto typed = tracked_span_count;
@@ -5095,12 +5193,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     capitalized_source =
         invert_case(first) + request.expected.substr(first.size());
   }
-  if (paragraph_word && xinput_opcode == 0 && !held_tab_paste &&
-      (!inverse || request.expected_position) &&
-      (current_word ||
-       (!paste_word &&
-        single_trailing_space_pair(request.expected, request.replacement,
-                                   valid_unrepaired_trimmed_inverse)))) {
+  if (need_late_xinput) {
     outcome.rejection_stage = "xinput";
     if (!prepare_xinput()) {
       if (inverse && request.protected_space_inverse() &&
@@ -5130,6 +5223,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       initial_editor ? initial_editor->observed_us : 0;
   if (initial_editor) {
     if (!first_stroke_position_authorized) {
+      if (!stroke_map_matches()) {
+        log_selection_refusal("tap", 0);
+        return outcome;
+      }
       // Authorize the first GUI stroke at the settled position regardless of
       // when the input extensions were initialized.
       const bool observe_count =
@@ -5224,7 +5321,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   retire_retained_context();
   for (std::size_t i = 0; i < selection_strokes; ++i) {
     std::uint64_t stroke_observed_us = first_stroke_observed_us;
-    if (i > 0 && (!context_matches() ||
+    if (i > 0 && (!stroke_map_matches() || !context_matches() ||
                   !editor_matches(std::nullopt, &stroke_observed_us))) {
       log_selection_refusal("context", i);
       if (selection_write_queued) {
@@ -5243,9 +5340,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     bool stroke_queued = false;
     const bool accepted =
-        tap(connection, kLeft, true, deadline, keyboard->xkb_map_identity,
-            current_word, &stroke_queued, nullptr, nullptr, nullptr,
-            *stroke_admit_until);
+        tap(connection, kLeft, true, deadline, current_word, &stroke_queued,
+            nullptr, nullptr, nullptr, *stroke_admit_until);
     if (stroke_queued) {
       outcome.status = WordEditStatus::PreparedNotReplayed;
       selection_write_queued = true;
@@ -5432,6 +5528,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         (void)cleanup_prepared_selection(false);
         return outcome;
       }
+      if (!stroke_map_matches()) {
+        (void)cleanup_prepared_selection(false);
+        return outcome;
+      }
       const auto revalidated =
           clipboard_->get_text_with_owner(Selection::Primary, deadline);
       if (!revalidated || !same_selection(*confirmed_selection, *revalidated) ||
@@ -5462,9 +5562,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       confirmed_selection.reset();
       bool step_queued = false;
       const bool step_accepted =
-          tap(connection, trim_front ? kRight : kLeft, true, deadline,
-              keyboard->xkb_map_identity, false, &step_queued, nullptr, nullptr,
-              nullptr, *step_admit_until);
+          tap(connection, trim_front ? kRight : kLeft, true, deadline, false,
+              &step_queued, nullptr, nullptr, nullptr, *step_admit_until);
       if (step_queued) {
         pre_paste_raw_key_events += stroke_raw_key_count(true, false);
       }
@@ -5833,7 +5932,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       stroke_budget = *ready;
     } else {
       std::uint64_t step_observed_us = 0;
-      if (!context_matches() ||
+      if ((replacement_started && stroke.group == group &&
+           !stroke_map_matches()) ||
+          !context_matches() ||
           !editor_matches(std::nullopt, &step_observed_us)) {
         log_selection_refusal("replay_context", replayed_strokes);
         replacement_replayed = false;
@@ -5844,6 +5945,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         if (!ensure_layout(stroke.group) ||
             !begin_phase_budget(kTotalMacroBudget,
                                 hard_deadline - kDesktopLayoutCleanupBudget) ||
+            (replacement_started && !stroke_map_matches()) ||
             !context_matches() ||
             !editor_matches(std::nullopt, &step_observed_us)) {
           replacement_replayed = false;
@@ -5863,6 +5965,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       }
     }
     if (!replacement_started) {
+      if (!stroke_map_matches()) {
+        log_selection_refusal("replay_tap", replayed_strokes);
+        (void)cleanup_and_retain(prepared_receipt, true, hard_deadline);
+        replacement_replayed = false;
+        break;
+      }
       std::uint64_t observed_us = 0;
       if (!selection_source_matches(prepared_receipt->selection,
                                     SelectionCheck::Describe, true,
@@ -5881,8 +5989,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         break;
       }
       if (rich_target) {
-        const auto ready =
-            admit_rich_replay_stroke(observed_us, stroke_budget.completion);
+        const auto ready = admit_rich_replay_stroke(
+            observed_us, stroke_budget.completion, false);
         if (!ready) {
           outcome.rejection_stage = "word_source_before_replay";
           (void)cleanup_and_retain(prepared_receipt, true, hard_deadline);
@@ -5905,8 +6013,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     bool stroke_queued = false;
     const bool accepted =
         tap(connection, stroke.key, stroke.shifted, stroke_budget.completion,
-            keyboard->xkb_map_identity, false, &stroke_queued, nullptr, nullptr,
-            nullptr, stroke_budget.admit_until);
+            false, &stroke_queued, nullptr, nullptr, nullptr,
+            stroke_budget.admit_until, true);
     if (stroke_queued) {
       replacement_started = true;
       outcome.status = WordEditStatus::PartialFailure;

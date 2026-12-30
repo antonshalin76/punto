@@ -1608,11 +1608,17 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
       swallow_backspace_until_release_ = false;
     return;
   }
+  const auto clear_protected_undo = [&]() noexcept {
+    protected_undo_active_ = false;
+    protected_undo_ctrl_guard_ = false;
+    protected_undo_ctrl_spent_ = false;
+    protected_undo_buffered_guard_ = false;
+  };
   if (code == KEY_BACKSPACE && !is_release && !is_repeat &&
       modifiers_.any_ctrl() && modifiers_.any_shift() &&
       !modifiers_.any_alt() && !modifiers_.any_meta() && !ingress_transport_) {
     if (learning_gesture_ == LearningGesture::Finished) {
-      protected_undo_buffered_guard_ = false;
+      clear_protected_undo();
       swallow_backspace_until_release_ = true;
       return;
     }
@@ -1634,7 +1640,7 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
           !undo_exclusion_key_.empty() &&
           user_input_sequence_ == undo_input_sequence_ &&
           std::chrono::steady_clock::now() - undo_applied_at_ <= kUndoWindow) {
-        protected_undo_buffered_guard_ = false;
+        clear_protected_undo();
         swallow_backspace_until_release_ = true;
         if (learning_gesture_ == LearningGesture::FirstPress)
           queue_undo(true);
@@ -1645,7 +1651,7 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
     }
     if (learning_gesture_ == LearningGesture::FirstPress) {
       // A started gesture must not become deletion in a different editor.
-      protected_undo_buffered_guard_ = false;
+      clear_protected_undo();
       swallow_backspace_until_release_ = true;
       learning_gesture_ = LearningGesture::Finished;
       undo_exclusion_key_.clear();
@@ -1703,10 +1709,7 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
   }
 
   ++user_input_sequence_;
-  protected_undo_active_ = false;
-  protected_undo_ctrl_guard_ = false;
-  protected_undo_ctrl_spent_ = false;
-  protected_undo_buffered_guard_ = false;
+  clear_protected_undo();
   terminal_insert_only_ = false;
   undo_request_.reset();
   undo_exclusion_key_.clear();
@@ -3663,19 +3666,14 @@ void EventLoop::process_pending_word_edit() {
   const bool submitted_protected_undo =
       protected_undo && (outcome.status == WordEditStatus::Dispatched ||
                          outcome.status == WordEditStatus::PartialFailure);
-  protected_undo_active_ =
-      submitted_protected_undo || clean_protected_undo_refusal;
+  // A buffered gesture belongs to the inverse even when its target is lost.
+  protected_undo_active_ = protected_undo;
   protected_undo_ctrl_guard_ = false;
   protected_undo_ctrl_spent_ = false;
   protected_undo_buffered_guard_ = false;
-  if (!protected_undo_active_) {
-    for (auto &event : pending_events_) {
-      event.captured_during_protected_undo = false;
-    }
-  }
   if (protected_undo_active_ && !ingress_transport_) {
     // Capture already-readable evdev events before releasing protection or
-    // re-arming a clean refusal, including uncertain paste outcomes.
+    // re-arming a clean refusal, regardless of the inverse outcome.
     for (std::size_t reads = 0;
          reads < kMacroEventCapacity &&
          pending_events_.size() < kMacroEventCapacity && !macro_input_eof_ &&

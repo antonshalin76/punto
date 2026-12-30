@@ -238,6 +238,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_held_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_bare_ctrl_during_paste",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_redirected_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo",
@@ -1088,7 +1089,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assert_paragraph_em_dash_trimmed_space_double_undo(original, end, clipboard)
 
     def check_paragraph_em_dash_trimmed_space_double_undo_during_paste(
-        self, *, at_barrier, after_release=None,
+        self, *, at_barrier, after_release=None, expect_restored=True,
     ):
         original, expected, end, clipboard = self.prepare_paragraph_em_dash_trimmed_space()
         self.assert_paragraph_clipboard_restored(clipboard)
@@ -1107,6 +1108,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         markers["no_expiry"].touch(mode=0o600)
         markers["arm"].touch(mode=0o600)
         attempts = self.word_edit_attempts()
+        diag = len(self.full_diagnostic())
+        ctrl_releases = self.output_count(gtk.KEY_LEFTCTRL, 0)
         try:
             self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
             self.pump_until(
@@ -1119,7 +1122,42 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             markers["release"].touch(mode=0o600, exist_ok=True)
         if after_release is not None:
             after_release(attempts, expected, end)
-        self.assert_paragraph_em_dash_trimmed_space_double_undo(original, end, clipboard)
+        if expect_restored:
+            self.assert_paragraph_em_dash_trimmed_space_double_undo(original, end, clipboard)
+        else:
+            self.pump_until(
+                lambda: self.word_edit_attempts() > attempts,
+                "redirected em-dash inverse resolved after pre-paste-chord release",
+            )
+            self.wait_event_loop_idle("redirected inverse duplicate Ctrl+Z drained")
+            self.pump_until(
+                lambda: self.output_count(gtk.KEY_LEFTCTRL, 0) >= ctrl_releases + 2,
+                "duplicate Ctrl+Z modifier drained without native Z",
+            )
+            self.pump_until(
+                lambda: not self.key_is_down(gtk.KEY_LEFTCTRL),
+                "duplicate Ctrl release delivered to X11",
+            )
+            self.assertIn(
+                "Word edit dispatch status=1 rejection_stage=paste_submission",
+                self.full_diagnostic()[diag:],
+            )
+            self.assert_paragraph_clipboard_restored(clipboard)
+            self.wait_for_fresh_dom(
+                self.browser_state()[-1],
+                "settled DOM after redirected em-dash inverse failure",
+            )
+            self.assertEqual(self.dispatches(), 1)
+            self.assertEqual(self.browser_state()[0], expected)
+            self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+            self.assertEqual(self.output_count(gtk.KEY_Z, 0), 0)
+            self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+            for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_SPACE,
+                        gtk.KEY_LEFTCTRL, gtk.KEY_RIGHTCTRL,
+                        gtk.KEY_LEFTSHIFT, gtk.KEY_RIGHTSHIFT,
+                        gtk.KEY_LEFTALT, gtk.KEY_RIGHTALT):
+                self.assertFalse(self.key_is_down(key), f"key {key} remains pressed")
+            self.assertIsNone(self.harness.process.poll())
         self.assertFalse(markers["no_expiry"].exists())
 
     def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_during_paste(self):
@@ -1171,6 +1209,20 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.check_paragraph_em_dash_trimmed_space_double_undo_during_paste(
             at_barrier=hold_bare_ctrl,
             after_release=finish_second_undo,
+        )
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_redirected_during_paste(self):
+        def duplicate_then_redirect():
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+            self.xdo("key", "Tab")
+            self.pump_until(
+                lambda: self.browser_state()[6] == "b",
+                "external Tab places focus on sibling before paste release",
+            )
+
+        self.check_paragraph_em_dash_trimmed_space_double_undo_during_paste(
+            at_barrier=duplicate_then_redirect,
+            expect_restored=False,
         )
 
     def check_paragraph_em_dash_trimmed_space_interior(self, *, selected):

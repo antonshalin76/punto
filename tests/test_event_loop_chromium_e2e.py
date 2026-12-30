@@ -67,6 +67,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "test_extensionless_current_en_word_with_ru_desktop": "ghbdtn",
             "test_current_word_whitespace_boundary_layout": "before ghbdtn-ghbdtn",
             "test_current_word_held_pause_keeps_field": "ghbdtn",
+            "test_current_word_new_press_during_delayed_origin": "ghbdtn",
             "test_current_word_long_plain_layout_immediate_undo": "before " + "ghbdtn" * 12,
             "test_current_word_long_plain_layout_same_group_undo": "before " + "ghbdtn" * 12,
             "test_current_word_long_plain_layout_space_undo": "before " + "ghbdtn" * 12 + " ",
@@ -113,7 +114,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.contenteditable_mutation = (
                 "duplicate" if "duplicate_switch" in self._testMethodName else
                 "replace" if "descendant_replacement" in self._testMethodName else None)
-            if self._testMethodName == "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo":
+            if self._testMethodName in {
+                "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo",
+                "test_contenteditable_paragraph_prefilled_layout_space_undo",
+            }:
                 self.contenteditable_source = ("before ", "ghbdtn ", "")
                 contents = '<div><b>before </b><span>ghbdtn </span></div>'
             elif self._testMethodName == "test_contenteditable_paragraph_trimmed_space_prefilled_combining_case_refuses":
@@ -1906,6 +1910,26 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def test_contenteditable_paragraph_trimmed_space_manual_combobox(self):
         self.check_paragraph_trimmed_space_manual()
 
+    def test_contenteditable_paragraph_prefilled_layout_space_undo(self):
+        original = "".join(self.contenteditable_source)
+        end = len(original)
+        self.set_desktop_layout(1)
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_END)
+        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+                        "rich paragraph ending in one space")
+        clipboard = self.plain_clipboard_snapshot()
+        self.send_chord(())
+        self.pump_until(lambda: self.browser_state()[:3] == ["before привет ", end, end],
+                        "layout paste leaves the separator intact")
+        self.wait_word_dispatches(1, "layout paste")
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "inverse paste in the same desktop layout")
+        self.pump_until(lambda: self.browser_state()[:3] == [original, end, end],
+                        "undo restores the word and separator")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assert_paragraph_clipboard_restored(clipboard)
+
     def test_contenteditable_paragraph_trimmed_space_prefilled_case_undo(self):
         original = "".join(self.contenteditable_source)
         converted = "before GHBDTN "
@@ -3549,17 +3573,25 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                         "fresh shortcut corrects only the second field")
         self.wait_word_dispatches(1, "fresh word command")
 
+    def test_current_word_new_press_during_delayed_origin(self):
+        self.xdo("key", "End")
+        self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
+                        "prefilled word")
+        with self.delayed_origin_bridge():
+            self.harness.send_key(gtk.KEY_PAUSE)
+            self.pump_for(0.012)
+            self.harness.send_key(gtk.KEY_PAUSE)
+            self.pump_for(0.012)
+        self.pump_until(lambda: self.browser_state()[:3] == ["привет", 6, 6],
+                        "new command retains its own observation")
+        self.wait_word_dispatches(1, "one surviving command")
+        self.pump_for(0.2)
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
+
     def test_current_word_delayed_origin_releases_control(self):
         self.xdo("key", "End")
         self.pump_for(0.18)
-        bridge = self.session_bridge_process
-        namespace = os.readlink("/proc/self/ns/pid")
-        self.assertNotEqual(namespace, os.environ["PUNTO_E2E_OUTER_PID_NAMESPACE"])
-        self.assertEqual(os.readlink(f"/proc/{bridge.pid}/ns/pid"), namespace)
-        self.assertIsNone(bridge.poll())
-        peer = os.pidfd_open(bridge.pid)
-        try:
-            signal.pidfd_send_signal(peer, signal.SIGSTOP)
+        with self.delayed_origin_bridge():
             self.harness.send_events([
                 (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
             ])
@@ -3576,11 +3608,6 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.pump_until(lambda: self.output_count(gtk.KEY_LEFTCTRL, 0) > 0, "Ctrl up")
             self.assertLess(time.monotonic() - start, 0.075)
             self.assertFalse(self.key_is_down(gtk.KEY_LEFTCTRL))
-        finally:
-            try:
-                signal.pidfd_send_signal(peer, signal.SIGCONT)
-            finally:
-                os.close(peer)
 
     def test_current_word_long_plain_layout_immediate_undo(self):
         self.check_long_plain_layout_undo(0)

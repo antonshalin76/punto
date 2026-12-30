@@ -4,6 +4,7 @@
  */
 
 #include "punto/event_loop.hpp"
+#include "punto/accessible_context.hpp"
 
 #include "punto/key_entry_text.hpp"
 #include "punto/logger.hpp"
@@ -2641,6 +2642,7 @@ void EventLoop::queue_manual_word_edit(
     const std::optional<PauseOrigin> &protected_pause_origin) {
   if (ingress_transport_)
     return;
+  const auto pressed = std::chrono::steady_clock::now();
   using Kind = RawWordCandidate::Kind;
   const auto word = buffer_.get_active_word();
   const bool word_action = action == HotkeyAction::InvertLayoutWord ||
@@ -2712,28 +2714,13 @@ void EventLoop::queue_manual_word_edit(
     if (selection_action)
       candidate.selection_origin = protected_pause_origin->selection;
   } else if (candidate.editor_token.empty()) {
-    using namespace std::chrono_literals;
-    if (!word_editor_ ||
-        (press_observation_.valid() &&
-         press_observation_.wait_for(0ms) != std::future_status::ready))
+    if (!word_editor_)
       return;
-    const auto deadline = std::chrono::steady_clock::now() + 100ms;
+    candidate.origin_deadline = pressed + kEditorOriginWindow;
     if (selection_action) {
       candidate.selection_watch = word_editor_->watch_selection();
       if (!candidate.selection_watch)
         return;
-    }
-    // Read only the child for this press. Keep serving physical releases
-    // while the session bridge answers, even when this candidate is cancelled.
-    try {
-      press_observation_ = std::async(
-          std::launch::async, [session = x11_session_.get(), deadline] {
-            WordEditor reader{*session};
-            return reader.editor_context(deadline);
-          });
-      press_request_id_ = candidate.request_id;
-    } catch (const std::system_error &) {
-      return;
     }
   }
   raw_word_candidate_ = std::move(candidate);
@@ -2991,8 +2978,7 @@ void EventLoop::capture_typing_context() {
   }
   // Observe before forwarding the first character. Slow desktop providers get
   // a bounded admission window; an unproved origin never authorizes a GUI edit.
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+  const auto deadline = std::chrono::steady_clock::now() + kEditorOriginWindow;
   process_word_observation(false);
   const auto id = ++next_word_observation_id_;
   bool started = x11_session_->start_background_keyboard_observation(id);
@@ -3145,14 +3131,38 @@ void EventLoop::process_word_observation(bool input_idle) {
     finish_word_candidate();
     return;
   }
+  auto &candidate = *raw_word_candidate_;
+  if (candidate.origin_deadline) {
+    // A cancelled read may occupy the slot, never the next press's identity
+    // or deadline. Releases remain on the input thread throughout.
+    if (press_observation_.valid() &&
+        press_observation_.wait_for(std::chrono::milliseconds{0}) !=
+            std::future_status::ready)
+      return;
+    const auto deadline = *candidate.origin_deadline;
+    if (!press_observation_.valid() ||
+        press_request_id_ != candidate.request_id) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        raw_word_candidate_.reset();
+        return;
+      }
+      try {
+        press_observation_ = std::async(
+            std::launch::async, [session = x11_session_.get(), deadline] {
+              WordEditor reader{*session};
+              return reader.editor_context(deadline);
+            });
+        press_request_id_ = candidate.request_id;
+      } catch (const std::system_error &) {
+        raw_word_candidate_.reset();
+      }
+      return;
+    }
+  }
   if (input_idle && input_frame_size_ == 0 &&
       (input_frame_accepts_.empty() || held_tab_)) {
-    auto &candidate = *raw_word_candidate_;
-    if (press_observation_.valid() &&
-        candidate.request_id == press_request_id_) {
-      if (press_observation_.wait_for(std::chrono::milliseconds{0}) !=
-          std::future_status::ready)
-        return;
+    if (candidate.origin_deadline) {
+      candidate.origin_deadline.reset();
       auto child = press_observation_.get();
       if (!child || child->empty() || !word_editor_) {
         raw_word_candidate_.reset();

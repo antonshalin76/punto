@@ -733,7 +733,12 @@ plan_text(std::string_view text, const std::vector<Stroke> &alphabet,
     return std::nullopt;
   }
   std::vector<Stroke> plan;
+  const auto target_group = preferred_group;
   while (!text.empty() && plan.size() < kMaxCharacters) {
+    // The final separator belongs to the destination layout, even when
+    // the preceding letter needs the other group (e.g. a same-layout undo).
+    if (text == " ")
+      preferred_group = target_group;
     const Stroke *found = nullptr;
     for (const auto &stroke : alphabet) {
       if (stroke.group == preferred_group && text.starts_with(stroke.text)) {
@@ -2516,15 +2521,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   std::optional<Stroke> validated_paste_space;
   std::optional<std::array<PrintableKeys, 2>> printable_keys_by_group;
   if (expected && replacement) {
-    // The last letter can belong to a different group from the desktop
-    // restored by undo. Validate the repair space in that desktop group.
-    if (inverse && request.layout_word_pasted && !replacement->empty() &&
-        single_trailing_space_pair(request.expected, request.replacement)) {
-      const auto space = prepare_space_stroke(replacement_group);
-      if (!space)
-        return outcome;
-      replacement->back() = *space;
-    }
     std::array<PrintableKeys, 2> resolved_printable{};
     if (!resolve_locked_levels(
             connection, initial_state->locked_mods, keyboard->num_lock_mask,
@@ -2725,6 +2721,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   };
   const bool tracked_manual = current_word && !request.expected.empty() &&
                               !request.expected_editor_token.empty();
+  const auto observe_gui = [&](
+      Deadline until, const std::optional<AccessibleRange> &range = std::nullopt,
+      AccessibleScope scope = AccessibleScope::Range) {
+    const auto &token =
+        initial_editor ? initial_editor->token : request.expected_editor_token;
+    auto observed = desktop_layout_->observe_editor(
+        lease->info(), *editor_pid, until, wait_, token, range, scope);
+    // A change discovered at any verification retires the same typing
+    // history. A temporary outage gives us no evidence of a different field.
+    if (tracked_manual &&
+        (observed.status == AccessibleStatus::Stale ||
+         (observed.status == AccessibleStatus::Observed &&
+          observed.token != token)))
+      outcome.stale_word_origin = true;
+    return observed;
+  };
   const bool renderer_layout =
       renderer != GuiRenderer::Other && !held_tab_paste &&
       (request.operation == WordEditOperation::CurrentWordLayout ||
@@ -2793,9 +2805,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return outcome;
     }
     const std::string_view expected_gui_token{request.expected_editor_token};
-    auto observed = desktop_layout_->observe_editor(
-        lease->info(), *editor_pid, deadline, wait_, expected_gui_token,
-        std::nullopt,
+    auto observed = observe_gui(
+        deadline, std::nullopt,
         selection                                     ? AccessibleScope::Selection
         : (track_typing_position || paste_only_inverse ||
            valid_unrepaired_trimmed_inverse)
@@ -2803,11 +2814,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
             : AccessibleScope::Range);
     if (observed.status != AccessibleStatus::Observed || !lease->valid() ||
         (!expected_gui_token.empty() && observed.token != expected_gui_token)) {
-      outcome.stale_word_origin =
-          tracked_manual &&
-          (observed.status == AccessibleStatus::Stale ||
-           (observed.status == AccessibleStatus::Observed &&
-            observed.token != expected_gui_token));
       const auto now = Clock::now();
       std::fprintf(
           stderr,
@@ -2910,9 +2916,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!initial_editor)
       return kind == ActiveWindowKind::Terminal;
     const bool check_object = range || native_undo;
-    const auto observed = desktop_layout_->observe_editor(
-        lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-        range,
+    const auto observed = observe_gui(
+        deadline, range,
         check_object
             ? (selection ? AccessibleScope::Selection : AccessibleScope::Range)
             : AccessibleScope::Child);
@@ -3921,8 +3926,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const auto proof_started = Clock::now();
     std::uint64_t range_observed_us = 0;
     if (initial_editor) {
-      auto observed = desktop_layout_->observe_editor(
-          lease->info(), *editor_pid, deadline, wait_, initial_editor->token);
+      auto observed = observe_gui(deadline);
       gchar *hash = g_compute_checksum_for_data(
           G_CHECKSUM_SHA256,
           reinterpret_cast<const guchar *>(prepared.text.data()),
@@ -4054,11 +4058,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const auto finish_layout = [&] {
     return ensure_layout(outcome.target_layout);
   };
-  const auto settle_layout_client = [&] {
+  const auto settle_layout_client = [&](Deadline since = Clock::now()) {
     // Client propagation must not consume the editor verification interval.
     // renew_budget still caps both phases at the original macro deadline.
     return renew_budget(kExtendedLayoutClientSettle + kMacroBudget) &&
-           wait(Clock::now() + kExtendedLayoutClientSettle);
+           wait(since + kExtendedLayoutClientSettle);
   };
   // A shell expansion or a changed input context can leave a different word
   // at the cursor. Check the visible boundary twice before counted erasure.
@@ -4176,9 +4180,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         !g_utf8_validate(source.text.data(),
                          static_cast<gssize>(source.text.size()), nullptr))
       return std::nullopt;
-    const auto observed = desktop_layout_->observe_editor(
-        lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-        std::nullopt,
+    const auto observed = observe_gui(
+        deadline, std::nullopt,
         require_boundary ? AccessibleScope::Word : AccessibleScope::Range);
     if (observed_range && observed.status == AccessibleStatus::Observed)
       *observed_range = observed.range;
@@ -4233,9 +4236,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
             text.size());
         const AccessibleRange span{start, position.caret, hash};
         g_free(hash);
-        seen = desktop_layout_->observe_editor(
-            lease->info(), *editor_pid, until, wait_, initial_editor->token,
-            span, AccessibleScope::TypingPosition);
+        seen = observe_gui(until, span, AccessibleScope::TypingPosition);
         return same_accessible_editor(seen, object) &&
                seen.caret == span.end && seen.initial_caret == span.end &&
                seen.selection_start == span.end && seen.selection_end == span.end &&
@@ -4248,9 +4249,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       [&](std::string_view object, const AccessibleRange &range,
           std::optional<std::int32_t> original_count = std::nullopt)
           -> std::optional<AccessibleObservation> {
-    auto seen = desktop_layout_->observe_editor(
-        lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-        std::nullopt, AccessibleScope::TypingPosition);
+    auto seen = observe_gui(
+        deadline, std::nullopt, AccessibleScope::TypingPosition);
     if (!same_accessible_editor(seen, object) || range.start < 0 ||
         range.end <= range.start || seen.character_count < range.end ||
         (original_count && seen.character_count != *original_count) ||
@@ -4483,10 +4483,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
               !context_matches() || Clock::now() >= step_deadline) {
             return std::nullopt;
           }
-          const auto observed = desktop_layout_->observe_editor(
-              lease->info(), *editor_pid, step_deadline, wait_,
-              initial_editor->token, std::nullopt,
-              AccessibleScope::TypingPosition);
+          const auto observed = observe_gui(
+              step_deadline, std::nullopt, AccessibleScope::TypingPosition);
           if (!lease->valid()) {
             return std::nullopt;
           }
@@ -4661,9 +4659,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           G_CHECKSUM_SHA256,
           reinterpret_cast<const guchar *>(outcome.original.data()),
           outcome.original.size());
-      const auto proof = desktop_layout_->observe_editor(
-          lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-          std::nullopt, AccessibleScope::PlainSelection);
+      const auto proof = observe_gui(
+          deadline, std::nullopt, AccessibleScope::PlainSelection);
       const bool exact = proof.range.start == start && proof.range.end == end &&
                          proof.range.sha256 == hash;
       g_free(hash);
@@ -5065,6 +5062,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                            : clipboard_->paste_receipt_seen(*receipt))) {
       return;
     }
+    const auto delivered_at = Clock::now();
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     const auto fixture_pause =
         std::chrono::nanoseconds{punto_e2e_after_paste_delivered(
@@ -5092,7 +5090,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       (void)reason;
 #endif
     };
-    if (!finish_layout() || !settle_layout_client() || !context_matches()) {
+    // Counted terminal edits already set the layout before erasing. Verify it
+    // during the client's settle interval, keeping the receipt grace separate.
+    if (!finish_layout() ||
+        !settle_layout_client(erase_count != 0 ? delivered_at : Clock::now()) ||
+        !context_matches()) {
       if (trimmed_spec) {
         if (keyboard_binding.intervening_input_rejected())
           report_trimmed_space_repair(AccessibleStatus::Unavailable,
@@ -5106,9 +5108,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       const auto repair_deadline = std::min(deadline, hard_deadline);
       const auto full_end =
           static_cast<std::int32_t>(outcome.replacement_position->caret);
-      const auto post_paste = desktop_layout_->observe_editor(
-          lease->info(), *editor_pid, repair_deadline, wait_,
-          initial_editor->token, std::nullopt, AccessibleScope::TypingPosition);
+      const auto post_paste = observe_gui(
+          repair_deadline, std::nullopt, AccessibleScope::TypingPosition);
       const bool short_by_one = post_paste.caret == full_end - 1 &&
                                 post_paste.character_count == spec.replacement_count - 1;
       const bool full_extent = post_paste.caret == full_end &&
@@ -5888,8 +5889,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
          (current_word || prepared_selection->text != request.expected))) {
       if (!initial_editor || request.expected.empty() || !stroke_map_matches())
         return false;
-      auto observed = desktop_layout_->observe_editor(
-          lease->info(), *editor_pid, deadline, wait_, initial_editor->token);
+      auto observed = observe_gui(deadline);
       gchar *hash = g_compute_checksum_for_data(
           G_CHECKSUM_SHA256,
           reinterpret_cast<const guchar *>(request.expected.data()),
@@ -6060,9 +6060,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage =
         current_word ? "current_word_caret_not_ready" : "auto_caret_not_ready";
     const auto typed = tracked_span_count;
-    auto ready = desktop_layout_->observe_editor(
-        lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-        std::nullopt, AccessibleScope::TypingPosition);
+    auto ready = observe_gui(
+        deadline, std::nullopt, AccessibleScope::TypingPosition);
     TypingTrajectory trajectory;
     const bool hops_valid =
         typed > 0 && collapsed_typing_observation(*initial_editor) &&
@@ -6172,9 +6171,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           valid_unrepaired_trimmed_inverse ||
           ((paragraph_word || current_word || renderer_layout) &&
            collapsed_editor_range(*initial_editor));
-      const auto ready = desktop_layout_->observe_editor(
-          lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
-          std::nullopt,
+      const auto ready = observe_gui(
+          deadline, std::nullopt,
           observe_count ? AccessibleScope::TypingPosition
                         : AccessibleScope::Range);
       if (!same_editor_identity(ready) ||
@@ -6329,9 +6327,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
             initial_editor) {
           if (!prepared_owner_continuous(*observed))
             break;
-          const auto selected = desktop_layout_->observe_editor(
-              lease->info(), *editor_pid, deadline, wait_,
-              initial_editor->token);
+          const auto selected = observe_gui(deadline);
           if (selected.status == AccessibleStatus::Observed &&
               selected.range.start >= 0 &&
               selected.range.end > selected.range.start &&
@@ -6479,8 +6475,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         return outcome;
       }
       if (prepared_selection_forward) {
-        const auto selected = desktop_layout_->observe_editor(
-            lease->info(), *editor_pid, deadline, wait_, initial_editor->token);
+        const auto selected = observe_gui(deadline);
         if (selected.status != AccessibleStatus::Observed ||
             !orient_native_selection(*revalidated, selected.range, false,
                                      &step_observed_us)) {

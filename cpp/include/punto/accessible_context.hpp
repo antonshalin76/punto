@@ -2,6 +2,7 @@
 
 #include <gio/gio.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -10,6 +11,11 @@
 #include <string_view>
 
 namespace punto {
+
+// Unpinned origin requests carry the end of this fixed CLOCK_MONOTONIC
+// interval, including queueing and transport time.
+inline constexpr std::chrono::microseconds kEditorOriginWindow =
+    std::chrono::milliseconds{100};
 
 inline constexpr int kAccessibleRangeCharacters = 4096;
 inline constexpr int kAccessibleRangeBytes = 4096;

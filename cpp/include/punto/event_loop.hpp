@@ -290,6 +290,7 @@ private:
     std::string editor_token = {};
     std::optional<SelectionIdentity> selection_origin = {};
     std::optional<std::uint64_t> selection_watch = {};
+    std::optional<std::chrono::steady_clock::time_point> origin_deadline = {};
   };
   std::optional<RawWordCandidate> raw_word_candidate_;
   std::deque<RawWordCandidate> queued_word_candidates_;

@@ -121,6 +121,11 @@ struct AccessibleContext::State : std::enable_shared_from_this<State> {
   guint window_subscription = 0, focus_subscription = 0;
   guint cache_subscription = 0, owner_subscription = 0;
   guint64 epoch = 0, focus_generation = 1, range_generation = 1;
+  guint64 last_focus_event_us = 0;
+  void focus_changed() {
+    ++focus_generation;
+    last_focus_event_us = now();
+  }
   bool ready = false;
   std::unordered_map<std::string, guint> provider_pids;
   guint prepared_pid = 0;
@@ -1718,6 +1723,15 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     return token;
   }
   void complete() {
+    // An unpinned lookup can discover a sibling that acquired focus while
+    // the request was queued. Its current token alone cannot prove origin.
+    if (request.scope == AccessibleScope::Child && !request.preparation &&
+        request.expected_token.empty() &&
+        state->last_focus_event_us + kEditorOriginWindow.count() >=
+            request.deadline_us) {
+      finish(AccessibleStatus::Stale);
+      return;
+    }
     if (request.scope != AccessibleScope::Child &&
         range != state->range_generation) {
       reobserve_range();
@@ -1773,7 +1787,7 @@ void AccessibleContext::State::reset() {
 }
 void AccessibleContext::State::invalidate_editor() {
   clear_prepared();
-  ++focus_generation;
+  focus_changed();
   ++range_generation;
   watched_provider.clear();
   watched_object.clear();
@@ -1834,7 +1848,7 @@ void AccessibleContext::State::event(GDBusConnection *connection,
   }
   if (g_str_equal(member, "StateChanged")) {
     if (g_variant_n_children(parameters) < 1) {
-      ++state->focus_generation;
+      state->focus_changed();
       return;
     }
     GVariant *detail = g_variant_get_child_value(parameters, 0);
@@ -1854,9 +1868,9 @@ void AccessibleContext::State::event(GDBusConnection *connection,
            (state->watched_object == path ||
             std::find(state->range_objects.begin(), state->range_objects.end(),
                       path) != state->range_objects.end())))
-        ++state->focus_generation;
+        state->focus_changed();
     } else
-      ++state->focus_generation;
+      state->focus_changed();
     g_variant_unref(detail);
   } else if ((g_str_equal(interface, "org.a11y.atspi.Event.Window") &&
               (g_str_equal(member, "Activate") ||
@@ -1864,7 +1878,7 @@ void AccessibleContext::State::event(GDBusConnection *connection,
              (g_str_equal(interface, "org.a11y.atspi.Event.Focus") &&
               (state->watched_provider != sender ||
                state->watched_object != path)))
-    ++state->focus_generation;
+    state->focus_changed();
   else if (g_str_equal(member, "RemoveAccessible") ||
            g_str_equal(member, "ChildrenChanged") ||
            g_str_equal(member, "ActiveDescendantChanged")) {
@@ -1882,7 +1896,7 @@ void AccessibleContext::State::event(GDBusConnection *connection,
           (state->watched_object == object ||
            std::find(state->range_objects.begin(), state->range_objects.end(),
                      object) != state->range_objects.end()))
-        ++state->focus_generation;
+        state->focus_changed();
     }
     g_variant_unref(reference);
     g_variant_unref(value);

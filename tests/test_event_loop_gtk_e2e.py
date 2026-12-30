@@ -3,6 +3,7 @@
 import ctypes
 import ctypes.util
 import array
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -12946,7 +12947,30 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_vte_selection_during_paste_same_pane_completes(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=False, during_paste=True)
 
+    @contextlib.contextmanager
+    def delayed_origin_bridge(self):
+        bridge = self.session_bridge_process
+        namespace = os.readlink("/proc/self/ns/pid")
+        self.assertNotEqual(namespace, os.environ["PUNTO_E2E_OUTER_PID_NAMESPACE"])
+        self.assertEqual(os.readlink(f"/proc/{bridge.pid}/ns/pid"), namespace)
+        self.assertIsNone(bridge.poll())
+        peer = os.pidfd_open(bridge.pid)
+        try:
+            signal.pidfd_send_signal(peer, signal.SIGSTOP)
+            yield
+        finally:
+            try:
+                signal.pidfd_send_signal(peer, signal.SIGCONT)
+            finally:
+                os.close(peer)
+
+    def test_vte_selection_delayed_origin_rejects_sibling(self) -> None:
+        self.check_vte_selection_origin(delayed=True)
+
     def test_vte_selection_held_hotkey_keeps_original_pane(self) -> None:
+        self.check_vte_selection_origin(delayed=False)
+
+    def check_vte_selection_origin(self, *, delayed: bool) -> None:
         other = Vte.Terminal()
         terminal, _ = self.prepare_vte_line_editor("AbC", sibling=other)
         self.set_desktop_layout(1)
@@ -12955,15 +12979,18 @@ class EventLoopGtkE2E(unittest.TestCase):
         strikes = []
         other.connect("key-press-event",
                       lambda _term, event: strikes.append(event.keyval) or False)
-        self.harness.send_events([
-            (EV_KEY, KEY_LEFTALT, 1), (EV_SYN, SYN_REPORT, 0),
-            (EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0),
-        ])
-        self.pump_until(lambda: self.output_count(KEY_LEFTALT) > 0, "Alt delivered")
-        self.pump_for(0.12)
-        other.grab_focus()
-        self.pump_until(other.has_focus, "focused sibling pane")
-        self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+        with self.delayed_origin_bridge() if delayed else contextlib.nullcontext():
+            self.harness.send_events([
+                (EV_KEY, KEY_LEFTALT, 1), (EV_SYN, SYN_REPORT, 0),
+                (EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0),
+            ])
+            self.pump_until(lambda: self.output_count(KEY_LEFTALT) > 0, "Alt delivered")
+            self.pump_for(0.014 if delayed else 0.12)
+            other.grab_focus()
+            self.pump_until(other.has_focus, "focused sibling pane")
+            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+        if delayed:
+            self.pump_for(0.14)
         self.harness.send_events([
             (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
             (EV_KEY, KEY_LEFTALT, 0), (EV_SYN, SYN_REPORT, 0),

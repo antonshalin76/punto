@@ -175,6 +175,9 @@ public:
   /** Snapshot observable PRIMARY history without waiting or serving peers. */
   [[nodiscard]] std::optional<SelectionIdentity>
   capture_primary_identity(std::chrono::steady_clock::time_point deadline);
+  [[nodiscard]] bool
+  primary_owner_continuous(const SelectionRead &before,
+                           const SelectionRead &after) const noexcept;
   /** Verify an existing XFixes owner identity without requiring a text payload.
    */
   [[nodiscard]] bool selection_identity_matches(Selection sel,
@@ -331,10 +334,12 @@ private:
     std::uint64_t armed_receipt_id = 0;
     std::uint64_t armed_generation = 0;
     std::uint32_t expected_requestor_client = 0;
-    xcb_window_t receipt_context_owner = XCB_WINDOW_NONE;
-    xcb_timestamp_t receipt_context_timestamp = XCB_CURRENT_TIME;
-    std::uint64_t receipt_context_owner_generation = 0;
-    std::uint64_t receipt_context_connection_generation = 0;
+    std::optional<SelectionIdentity> publication_primary;
+    std::optional<SelectionIdentity> receipt_primary;
+    [[nodiscard]] std::optional<SelectionIdentity>
+    payload_primary() const noexcept {
+      return publication_primary ? publication_primary : receipt_primary;
+    }
     std::uint64_t confirmed_receipt_id = 0;
     std::uint64_t receipt_request_sequence = 0;
     bool receipt_pending_dispatch = false;
@@ -347,6 +352,9 @@ private:
     std::uint8_t observed_subtype = 255;
     xcb_window_t previous_observed_owner = XCB_WINDOW_NONE;
     std::uint64_t owner_generation = 0;
+    xcb_window_t last_nonempty_owner = XCB_WINDOW_NONE;
+    std::uint64_t nonempty_owner_since = 0;
+    void observe_owner_generation(xcb_window_t owner) noexcept;
     std::uint64_t owner_identity_generation = 0;
     std::uint64_t armed_transition_id = 0;
     xcb_window_t transition_source_owner = XCB_WINDOW_NONE;
@@ -366,6 +374,7 @@ private:
     std::size_t offset = 0;
     std::uint64_t generation = 0;
     std::uint64_t receipt_id = 0;
+    std::optional<SelectionIdentity> primary_context;
     bool credits_receipt = false;
     std::chrono::steady_clock::time_point deadline;
     std::uint64_t id = 0;
@@ -377,6 +386,7 @@ private:
     std::uint64_t generation;
     std::uint64_t receipt_id;
     std::uint64_t transfer_id;
+    bool transfer_source_bound;
     bool credits_receipt;
     std::chrono::steady_clock::time_point deadline;
   };
@@ -428,7 +438,10 @@ private:
   current_connection(const SelectionRead &read) const noexcept;
   [[nodiscard]] bool
   observed_identity_matches(Selection sel,
-                            const SelectionRead &expected) const noexcept;
+                            const SelectionIdentity &expected) const noexcept;
+  [[nodiscard]] bool
+  selection_identity_matches(Selection sel, const SelectionIdentity &expected,
+                             std::chrono::steady_clock::time_point deadline);
   enum class RequestScan {
     Yield,
     FinishQueuedHistory,

@@ -87,10 +87,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "real_layout_bridge_paste_retains_payload_during_layout_settle",
             "test_extensionless_unsent_receipt_refusal_restores_and_recovers",
             "test_extensionless_unsent_context_refusal_restores_and_recovers",
+            "test_extensionless_unsent_armed_primary_refusal_restores_and_recovers",
             "test_extensionless_unsent_chord_expiry_restores_and_recovers",
             "test_extensionless_unsent_rollback_preserves_foreign_clipboard",
         }
         contenteditable = self._testMethodName.startswith("test_contenteditable_")
+        single_final_tab = self._testMethodName.endswith("_em_dash_single_tab_refuses")
         if contenteditable:
             self.contenteditable_paragraphs = "paragraph" in self._testMethodName
             self.contenteditable_mutation = (
@@ -128,6 +130,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             elif self._testMethodName == "test_contenteditable_paragraph_selection_em_dash_trimmed_space_tab_refuses":
                 self.contenteditable_source = ("before ", "ghbdtn—ghbdtn \t", " after")
                 contents = '<div><b>before </b><span>ghbdtn—ghbdtn \t</span><i> after</i></div>'
+            elif single_final_tab:
+                self.contenteditable_source = ("before ", "ghbdtn—ghbdtn\t", " after")
+                contents = '<div><b>before </b><span>ghbdtn—ghbdtn\t</span><i> after</i></div>'
             elif self.contenteditable_paragraphs:
                 source = ("привет мир\nкак дела" if "translit" in self._testMethodName else
                           "hELLo wORld\nmIXed cASe" if "case" in self._testMethodName else
@@ -227,7 +232,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 'p.setEnd(r.startContainer,r.startOffset);const start=p.toString().length;'
                 'p.setEnd(r.endContainer,r.endOffset);return[start,p.toString().length]}')
             first_state = "a.innerText,...rangeOffsets(),"
-            if self._testMethodName in {
+            if single_final_tab or self._testMethodName in {
                 "test_contenteditable_paragraph_automatic_layout_trimmed_space",
                 "test_contenteditable_paragraph_automatic_layout_trimmed_space_numlock_decimal",
                 "test_contenteditable_paragraph_trimmed_space_undo",
@@ -1295,6 +1300,47 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "привет—привет \t", (gtk.KEY_LEFTSHIFT,), 1, expect_refusal=True,
         )
         self.assertEqual(self.output_count(gtk.KEY_V), 0)
+
+    def check_paragraph_em_dash_single_tab_refuses(self, *, selected):
+        original, start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
+            selected=selected
+        )
+        modifiers = (gtk.KEY_LEFTSHIFT,) if selected else ()
+        attempts = self.word_edit_attempts()
+        diag = len(self.full_diagnostic())
+        self.send_chord(modifiers)
+        self.pump_until(lambda: self.word_edit_attempts() > attempts,
+                        "single trailing tab edit resolved")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "DOM after trailing tab refusal")
+        self.assertEqual(self.browser_state()[:3],
+                         [original, start if selected else end, end])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertIn("rejection_stage=trimmed_space_unrepairable",
+                      self.full_diagnostic()[diag:])
+        self.assertNotIn("clipboard_publish generation=", self.full_diagnostic()[diag:])
+        self.assert_paragraph_clipboard_restored(clipboard)
+
+        self.send_chord(modifiers, key=gtk.KEY_LEFT)
+        self.pump_until(
+            lambda: self.browser_state()[:3] ==
+            [original, start if selected else end - 1, end - 1],
+            "fresh range excludes the trailing tab",
+        )
+        self.send_chord(modifiers)
+        self.wait_word_dispatches(1, "fresh correction before the trailing tab")
+        self.pump_until(
+            lambda: self.browser_state()[:3] ==
+            ["before привет—привет\t after", end - 1, end - 1],
+            "correction leaves the excluded tab and following word in place",
+        )
+        self.assert_paragraph_clipboard_restored(clipboard)
+
+    def test_contenteditable_paragraph_current_word_em_dash_single_tab_refuses(self):
+        self.check_paragraph_em_dash_single_tab_refuses(selected=False)
+
+    def test_contenteditable_paragraph_selection_em_dash_single_tab_refuses(self):
+        self.check_paragraph_em_dash_single_tab_refuses(selected=True)
 
     def assert_paragraph_em_dash_trimmed_space_double_undo(self, original, end, clipboard):
         self.wait_word_dispatches(2, "em-dash trimmed-space double Ctrl+Z inverse dispatch")
@@ -3816,7 +3862,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(gtk.process_start_time(daemon_pid), daemon_start)
         self.assertIsNone(self.harness.process.poll())
 
-    def assert_unsent_paste_rollback(self, boundary, stage, *, foreign_clipboard=False):
+    def assert_unsent_paste_rollback(self, boundary, stage, *, foreign_clipboard=False,
+                                     replace_primary=False):
         self.prepare_unrepresentable_selection()
         daemon_pid = self.harness.process.pid
         source = self.browser_state()[:7]
@@ -3847,7 +3894,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         else:
             baseline = "startup clipboard baseline"
             markers["punto-e2e-drop-rollback-timestamp"].touch(mode=0o600)
-        if boundary == "before-paste-receipt":
+        replace_primary = replace_primary or boundary == "before-paste-receipt"
+        if replace_primary:
             self.set_selection(gtk.Gdk.SELECTION_PRIMARY, "foreign PRIMARY")
         elif boundary == "after-paste-receipt" and not foreign_clipboard:
             self.xdo("mousemove", str(pointer[0] + 40), str(pointer[1]))
@@ -3855,6 +3903,11 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.word_edit_attempts() > attempts,
                         "real unsent paste branch returned a terminal outcome")
         self.assertIn(f"rejection_stage={stage}", self.full_diagnostic())
+        if replace_primary:
+            self.assertIn(
+                self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD), (None, baseline),
+                "an unsent replacement cannot be read while rollback is deferred",
+            )
         self.wait_for_fresh_dom(self.browser_state()[-1], "fresh refused-paste DOM")
         self.assertEqual(self.browser_state()[:7], source)
         self.assertEqual(self.browser_state()[-2], [0, 0],
@@ -3873,7 +3926,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                             == baseline,
                             "transient rollback failure retains and later restores baseline",
                             timeout=2)
-        if boundary == "before-paste-receipt":
+        if replace_primary:
             self.assertEqual(self.external_selection_text("primary"), "foreign PRIMARY",
                              "clipboard rollback has no foreign-selection cleanup authority")
         for key in (gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT):
@@ -3906,6 +3959,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_extensionless_unsent_context_refusal_restores_and_recovers(self):
         self.assert_unsent_paste_rollback("after-paste-receipt", "paste_context_before_dispatch")
+
+    def test_extensionless_unsent_armed_primary_refusal_restores_and_recovers(self):
+        self.assert_unsent_paste_rollback("after-paste-receipt", "paste_context_before_dispatch",
+                                         replace_primary=True)
 
     def test_extensionless_unsent_chord_expiry_restores_and_recovers(self):
         try:

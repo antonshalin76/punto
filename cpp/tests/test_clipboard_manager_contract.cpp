@@ -3826,6 +3826,35 @@ void test_primary_restore_after_exact_client_release() {
   expect(restored && *restored == "saved primary",
          "restored PRIMARY owns the exact saved text");
 
+  const auto publish_owner = [&](xcb_connection_t *connection,
+                                 xcb_window_t owner) {
+    expect(!xcb_ptr(xcb_request_check(
+               connection, xcb_set_selection_owner_checked(
+                               connection, owner, primary, XCB_CURRENT_TIME))),
+           "publish real PRIMARY ownership transition");
+  };
+  publish_owner(source.value, source_window);
+  const auto before =
+      manager->get_selection_identity(punto::Selection::Primary);
+  publish_owner(source.value, XCB_WINDOW_NONE);
+  publish_owner(source.value, source_window);
+  const auto reacquired =
+      manager->get_selection_identity(punto::Selection::Primary);
+  expect(before && reacquired && before->identity() != reacquired->identity() &&
+             manager->primary_owner_continuous(*before, *reacquired),
+         "the original PRIMARY window remains continuous across a release");
+
+  publish_owner(previous_owner.value, previous_window);
+  publish_owner(previous_owner.value, XCB_WINDOW_NONE);
+  publish_owner(source.value, source_window);
+  const auto returned =
+      manager->get_selection_identity(punto::Selection::Primary);
+  expect(returned && returned->owner == source_window &&
+             !manager->primary_owner_continuous(*reacquired, *returned) &&
+             !manager->primary_owner_continuous(*before, *reacquired) &&
+             manager->primary_owner_continuous(*returned, *returned),
+         "foreign PRIMARY ABA breaks old observations but admits a fresh one");
+
   xcb_disconnect(previous_owner.value);
   xcb_disconnect(source.value);
 }
@@ -8837,6 +8866,124 @@ void test_prewrite_timeout_retry_contract() {
   }
 }
 
+void test_selection_payload_binding_survives_receipt_lifetime() {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  using Access = punto::ClipboardManagerTestAccess;
+  constexpr auto sel = punto::Selection::Clipboard;
+  constexpr auto primary = punto::Selection::Primary;
+  NestedXServer server = start_nested_xvfb();
+  for (const std::string_view stage : {"before-arm", "after-cancel", "incr"}) {
+    auto manager = raw_manager(server.display.c_str());
+    Connection editor = connect_to(server.display.c_str());
+    Connection reader = connect_to(server.display.c_str());
+    const auto editor_window = create_window(editor.value, editor.screen);
+    const auto reader_window = create_window(reader.value, reader.screen);
+    const auto clipboard = intern_atom(reader.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(reader.value, "UTF8_STRING");
+    const auto property = intern_atom(reader.value, "PUNTO_BOUND_PUBLICATION");
+    const auto own_primary = [&](xcb_window_t owner) {
+      expect(!xcb_ptr(xcb_request_check(
+                 editor.value,
+                 xcb_set_selection_owner_checked(
+                     editor.value, owner, XCB_ATOM_PRIMARY, XCB_CURRENT_TIME))),
+             "server confirms actual PRIMARY transition");
+    };
+    const auto request = [&] {
+      return request_selection(reader.value, reader_window, *manager, clipboard,
+                               utf8, property);
+    };
+    const auto property_type = [&] {
+      const auto reply = xcb_ptr(xcb_get_property_reply(
+          reader.value,
+          xcb_get_property(reader.value, 0, reader_window, property,
+                           XCB_GET_PROPERTY_TYPE_ANY, 0, 1),
+          nullptr));
+      expect(reply != nullptr, "read actual secondary-client property type");
+      return reply->type;
+    };
+    set_active_window(editor.value, editor.screen, editor_window);
+    own_primary(editor_window);
+    const auto source = manager->get_selection_identity(primary);
+    expect(source && source->owner == editor_window, "capture exact source");
+    expect(manager->set_text(sel, "saved baseline") ==
+               punto::ClipboardResult::Ok,
+           "publish ordinary clipboard baseline");
+    const auto saved = manager->capture_payload(sel, Clock::now() + 500ms);
+    expect(saved && saved->payload, "save clipboard including its payload");
+    const std::string replacement(stage == "incr" ? 8192U : 7U, 'r');
+    const auto publication = manager->set_payload_if_owner(
+        sel, saved->origin, manager->text_payload(replacement),
+        Clock::now() + 500ms, false, &*source);
+    expect(publication.completed, "publish PRIMARY-bound clipboard payload");
+    if (stage == "after-cancel") {
+      const auto receipt = manager->arm_paste_receipt(sel);
+      expect(receipt && request().property == property &&
+                 manager->paste_receipt_request_seq(*receipt) == 0,
+             "unchanged secondary reader transfers without credit");
+      manager->cancel_paste_receipt(*receipt);
+      expect(request().property == property &&
+                 read_property(reader.value, reader_window, property, utf8) ==
+                     replacement,
+             "cancel preserves an unchanged publication and its payload");
+      const auto queued =
+          xcb_convert_selection_checked(reader.value, reader_window, clipboard,
+                                        utf8, property, XCB_CURRENT_TIME);
+      expect(
+          !xcb_ptr(xcb_request_check(reader.value, queued)) &&
+              manager->capture_primary_identity(Clock::now() + 500ms) ==
+                  source->identity() &&
+              property_type() == XCB_ATOM_NONE,
+          "snapshot defers an actual secondary request before PRIMARY changes");
+    } else if (stage == "incr") {
+      expect(
+          request().property == property &&
+              property_type() == intern_atom(reader.value, "INCR") &&
+              Access::outgoing_transfer_id(*manager, reader_window, property),
+          "unchanged publication admits a real pre-arm INCR header");
+    }
+
+    own_primary(XCB_WINDOW_NONE);
+    own_primary(editor_window);
+    if (stage == "incr") {
+      const auto ack =
+          xcb_delete_property_checked(reader.value, reader_window, property);
+      expect(!xcb_ptr(xcb_request_check(reader.value, ack)), "admit INCR ACK");
+      pump_until(
+          *manager,
+          [&] {
+            return !Access::outgoing_transfer_id(*manager, reader_window,
+                                                 property);
+          },
+          "PRIMARY change retires pre-arm INCR");
+      expect(property_type() == XCB_ATOM_NONE,
+             "changed PRIMARY denies the first incremental data property");
+    } else {
+      const auto denied = stage == "after-cancel"
+                              ? await_selection_notify(reader.value, *manager)
+                              : request();
+      expect(denied.property == XCB_ATOM_NONE &&
+                 property_type() == XCB_ATOM_NONE,
+             "changed PRIMARY denies delivery without writing the property");
+    }
+    const auto fresh = manager->get_selection_identity(primary);
+    expect(fresh && fresh->owner == source->owner &&
+               fresh->identity() != source->identity() &&
+               !manager->arm_paste_receipt(sel) &&
+               !manager->arm_paste_receipt(sel, *fresh),
+           "arm cannot bypass or replace the original publication source");
+    expect(
+        manager->restore_payload_if_generation(sel, publication.generation,
+                                               *saved) &&
+            request().property == property &&
+            read_property(reader.value, reader_window, property, utf8) ==
+                "saved baseline",
+        "new clipboard generation restores an independently readable snapshot");
+    xcb_disconnect(reader.value);
+    xcb_disconnect(editor.value);
+  }
+}
+
 void test_guarded_paste_receipt_arm_contract() {
   using namespace std::chrono_literals;
   using Clock = std::chrono::steady_clock;
@@ -9573,6 +9720,10 @@ int main(int argc, char **argv) {
         test_prewrite_timeout_retry_contract();
       } else if (selected == "paste-receipt-arm") {
         test_guarded_paste_receipt_arm_contract();
+      } else if (selected == "publication-primary-binding") {
+        test_selection_payload_binding_survives_receipt_lifetime();
+      } else if (selected == "released-primary-restore") {
+        test_primary_restore_after_exact_client_release();
       } else {
         throw std::runtime_error{"unknown focused test"};
       }
@@ -9653,6 +9804,8 @@ int main(int argc, char **argv) {
         test_set_payload_protected_cap_and_restore_budget);
     run("prewrite-timeout-retry", test_prewrite_timeout_retry_contract);
     run("paste-receipt-arm", test_guarded_paste_receipt_arm_contract);
+    run("publication-primary-binding",
+        test_selection_payload_binding_survives_receipt_lifetime);
     run("publication-grab-uncertain", [] {
       test_conditional_publication_uncertainty_releases_server(
           publication_guard_fault::Stage::GrabStop);

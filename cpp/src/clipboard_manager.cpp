@@ -469,10 +469,8 @@ void ClipboardManager::close_impl(std::source_location where,
   clipboard_.armed_receipt_id = 0;
   clipboard_.armed_generation = 0;
   clipboard_.expected_requestor_client = 0;
-  clipboard_.receipt_context_owner = XCB_WINDOW_NONE;
-  clipboard_.receipt_context_timestamp = XCB_CURRENT_TIME;
-  clipboard_.receipt_context_owner_generation = 0;
-  clipboard_.receipt_context_connection_generation = 0;
+  clipboard_.publication_primary.reset();
+  clipboard_.receipt_primary.reset();
   clipboard_.confirmed_receipt_id = 0;
   clipboard_.receipt_request_sequence = 0;
   clipboard_.receipt_pending_dispatch = false;
@@ -490,10 +488,8 @@ void ClipboardManager::close_impl(std::source_location where,
   primary_.armed_receipt_id = 0;
   primary_.armed_generation = 0;
   primary_.expected_requestor_client = 0;
-  primary_.receipt_context_owner = XCB_WINDOW_NONE;
-  primary_.receipt_context_timestamp = XCB_CURRENT_TIME;
-  primary_.receipt_context_owner_generation = 0;
-  primary_.receipt_context_connection_generation = 0;
+  primary_.publication_primary.reset();
+  primary_.receipt_primary.reset();
   primary_.confirmed_receipt_id = 0;
   primary_.receipt_request_sequence = 0;
   primary_.receipt_pending_dispatch = false;
@@ -529,16 +525,27 @@ bool ClipboardManager::current_connection(
 }
 
 bool ClipboardManager::observed_identity_matches(
-    Selection sel, const SelectionRead &expected) const noexcept {
+    Selection sel, const SelectionIdentity &expected) const noexcept {
   if (expected.owner == XCB_WINDOW_NONE ||
       expected.selection_timestamp == XCB_CURRENT_TIME ||
-      !current_connection(expected)) {
+      expected.connection_generation == 0 ||
+      expected.connection_generation != connection_generation_) {
     return false;
   }
   const SelectionState &state = selection_state(sel);
   return state.observed_owner == expected.owner &&
          state.observed_selection_timestamp == expected.selection_timestamp &&
          state.owner_generation == expected.owner_generation;
+}
+
+void ClipboardManager::SelectionState::observe_owner_generation(
+    xcb_window_t owner) noexcept {
+  owner_generation = next_generation(owner_generation);
+  // Releases may interrupt a run of the same nonempty owner.
+  if (owner != XCB_WINDOW_NONE && owner != last_nonempty_owner) {
+    last_nonempty_owner = owner;
+    nonempty_owner_since = owner_generation;
+  }
 }
 
 bool ClipboardManager::wait_for_reply(
@@ -648,6 +655,8 @@ bool ClipboardManager::initialize_selection_baseline(
   state.baseline_initialized = false;
   state.observed_owner = XCB_WINDOW_NONE;
   state.observed_selection_timestamp = XCB_CURRENT_TIME;
+  state.last_nonempty_owner = XCB_WINDOW_NONE;
+  state.nonempty_owner_since = 0;
 
   while (connection_healthy() && std::chrono::steady_clock::now() < deadline) {
     const auto owner_cookie =
@@ -762,7 +771,7 @@ bool ClipboardManager::initialize_selection_baseline(
         state.observed_owner = confirmed->owner;
         state.observed_selection_timestamp = *local_fence;
         state.baseline_initialized = true;
-        state.owner_generation = next_generation(state.owner_generation);
+        state.observe_owner_generation(state.observed_owner);
         state.owner_identity_generation =
             next_generation(state.owner_identity_generation);
         return true;
@@ -791,7 +800,7 @@ bool ClipboardManager::initialize_selection_baseline(
         state.observed_owner = owner->owner;
         state.observed_selection_timestamp = timestamp;
         state.baseline_initialized = true;
-        state.owner_generation = next_generation(state.owner_generation);
+        state.observe_owner_generation(state.observed_owner);
         state.owner_identity_generation =
             next_generation(state.owner_identity_generation);
       }
@@ -882,8 +891,17 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
         state.generation != *expected_generation))) {
     return std::nullopt;
   }
-  if (source_context != nullptr && expected_client &&
-      resource_client_id(source_context->owner) != *expected_client) {
+  const auto publication_primary = state.publication_primary;
+  const auto source_primary =
+      source_context ? std::optional{source_context->identity()} : std::nullopt;
+  if (publication_primary && source_primary &&
+      publication_primary != source_primary) {
+    return std::nullopt;
+  }
+  const auto primary_context =
+      publication_primary ? publication_primary : source_primary;
+  if (primary_context && expected_client &&
+      resource_client_id(primary_context->owner) != *expected_client) {
     return std::nullopt;
   }
   const auto active = active_window(deadline);
@@ -895,12 +913,12 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
       (expected_client && active_client != *expected_client)) {
     return std::nullopt;
   }
-  if (source_context != nullptr) {
-    if (expected_generation &&
-        resource_client_id(source_context->owner) != active_client) {
+  if (primary_context) {
+    if ((expected_generation || publication_primary) &&
+        resource_client_id(primary_context->owner) != active_client) {
       return std::nullopt;
     }
-    if (!selection_identity_matches(Selection::Primary, *source_context,
+    if (!selection_identity_matches(Selection::Primary, *primary_context,
                                     deadline)) {
       return std::nullopt;
     }
@@ -913,6 +931,7 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
     }
   }
   if (!is_open() || !state.owns ||
+      state.publication_primary != publication_primary ||
       (expected_generation && state.generation != *expected_generation) ||
       std::chrono::steady_clock::now() >= deadline) {
     return std::nullopt;
@@ -921,16 +940,7 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
   state.armed_receipt_id = next_receipt_id_;
   state.armed_generation = state.generation;
   state.expected_requestor_client = active_client;
-  state.receipt_context_owner = source_context == nullptr
-                                    ? xcb_window_t{XCB_WINDOW_NONE}
-                                    : source_context->owner;
-  state.receipt_context_timestamp = source_context == nullptr
-                                        ? XCB_CURRENT_TIME
-                                        : source_context->selection_timestamp;
-  state.receipt_context_owner_generation =
-      source_context == nullptr ? 0 : source_context->owner_generation;
-  state.receipt_context_connection_generation =
-      source_context == nullptr ? 0 : source_context->connection_generation;
+  state.receipt_primary = publication_primary ? std::nullopt : source_primary;
   state.confirmed_receipt_id = 0;
   state.receipt_request_sequence = 0;
   state.receipt_pending_dispatch = expected_generation.has_value();
@@ -970,16 +980,9 @@ bool ClipboardManager::check_pending_paste(
       std::chrono::steady_clock::now() >= deadline) {
     return false;
   }
-  if (state.receipt_context_owner != XCB_WINDOW_NONE &&
-      !observed_identity_matches(
-          Selection::Primary,
-          SelectionRead{"", state.receipt_context_owner,
-                        state.receipt_context_timestamp,
-                        state.receipt_context_owner_generation,
-                        state.receipt_context_connection_generation})) {
-    return false;
-  }
-  return true;
+  const auto primary_context = state.payload_primary();
+  return !primary_context ||
+         observed_identity_matches(Selection::Primary, *primary_context);
 }
 
 bool ClipboardManager::activate_paste_receipt(
@@ -1063,10 +1066,7 @@ void ClipboardManager::cancel_paste_receipt(
     state.armed_receipt_id = 0;
     state.armed_generation = 0;
     state.expected_requestor_client = 0;
-    state.receipt_context_owner = XCB_WINDOW_NONE;
-    state.receipt_context_timestamp = XCB_CURRENT_TIME;
-    state.receipt_context_owner_generation = 0;
-    state.receipt_context_connection_generation = 0;
+    state.receipt_primary.reset();
     state.receipt_request_sequence = 0;
     state.receipt_pending_dispatch = false;
     state.receipt_dispatch_marker.reset();
@@ -1341,17 +1341,12 @@ bool ClipboardManager::handle_selection_request(
   punto_e2e_before_clipboard_payload_transfer(state->armed_receipt_id);
 #endif
 
-  if (state->armed_receipt_id != 0 &&
-      state->receipt_context_owner != XCB_WINDOW_NONE) {
-    const SelectionRead expected_context{
-        "", state->receipt_context_owner, state->receipt_context_timestamp,
-        state->receipt_context_owner_generation,
-        state->receipt_context_connection_generation};
-    if (!selection_identity_matches(Selection::Primary, expected_context,
-                                    deadline)) {
-      (void)send_notify(XCB_ATOM_NONE);
-      return false;
-    }
+  const std::uint64_t generation = state->generation;
+  const auto primary_context = state->payload_primary();
+  if (primary_context && !selection_identity_matches(
+                             Selection::Primary, *primary_context, deadline)) {
+    (void)send_notify(XCB_ATOM_NONE);
+    return false;
   }
 
   if (state->armed_receipt_id != 0 &&
@@ -1364,7 +1359,6 @@ bool ClipboardManager::handle_selection_request(
     return false;
   }
 
-  const std::uint64_t generation = state->generation;
   const std::uint64_t receipt_id = text_target ? state->armed_receipt_id : 0;
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   if (request.selection == atom_clipboard_) {
@@ -1424,7 +1418,7 @@ bool ClipboardManager::handle_selection_request(
     outgoing_.push_back(IncrementalTransfer{
         sel, request.requestor, property, payload,
         static_cast<std::size_t>(found - payload->begin()), 0, generation,
-        receipt_id, credits_receipt,
+        receipt_id, primary_context, credits_receipt,
         std::min(std::chrono::steady_clock::now() + kTransferBudget,
                  state->armed_receipt_id
                      ? state->receipt_deadline
@@ -1524,28 +1518,24 @@ bool ClipboardManager::handle_incremental_property(
     release_transfer_watch(transfer.requestor, deadline);
     return true;
   };
+  const bool publication_bound =
+      transfer.receipt_id || transfer.primary_context;
+  const auto owns_publication = [&] {
+    return state.owns && state.generation == transfer.generation &&
+           state.payload == transfer.payload;
+  };
   if (!connection_healthy() || std::chrono::steady_clock::now() >= deadline ||
-      (transfer.receipt_id &&
-       (!state.owns || state.generation != transfer.generation ||
-        state.payload != transfer.payload)))
+      (publication_bound && !owns_publication()))
     return abort();
   if (transfer.receipt_id) {
     if (state.armed_receipt_id != transfer.receipt_id ||
         std::chrono::steady_clock::now() >= state.receipt_deadline)
       return abort();
-    if (state.receipt_context_owner != XCB_WINDOW_NONE &&
-        !selection_identity_matches(
-            Selection::Primary,
-            SelectionRead{"", state.receipt_context_owner,
-                          state.receipt_context_timestamp,
-                          state.receipt_context_owner_generation,
-                          state.receipt_context_connection_generation},
-            deadline))
-      return abort();
   }
-  if (transfer.receipt_id &&
-      (!state.owns || state.generation != transfer.generation ||
-       state.payload != transfer.payload))
+  if (transfer.primary_context &&
+      (!selection_identity_matches(Selection::Primary,
+                                   *transfer.primary_context, deadline) ||
+       !owns_publication()))
     return abort();
   const auto &data = transfer.payload->at(transfer.entry);
   const auto remaining = data.bytes.size() - transfer.offset;
@@ -1711,10 +1701,8 @@ void ClipboardManager::handle_selection_clear(
     state->armed_receipt_id = 0;
     state->armed_generation = 0;
     state->expected_requestor_client = 0;
-    state->receipt_context_owner = XCB_WINDOW_NONE;
-    state->receipt_context_timestamp = XCB_CURRENT_TIME;
-    state->receipt_context_owner_generation = 0;
-    state->receipt_context_connection_generation = 0;
+    state->publication_primary.reset();
+    state->receipt_primary.reset();
     state->confirmed_receipt_id = 0;
     state->receipt_request_sequence = 0;
     state->receipt_pending_dispatch = false;
@@ -1777,10 +1765,12 @@ void ClipboardManager::handle_owner_change(
   state->observed_owner = change.owner;
   state->observed_selection_timestamp = change.selection_timestamp;
   state->baseline_initialized = true;
-  state->owner_generation = next_generation(state->owner_generation);
+  state->observe_owner_generation(change.owner);
   if (change.owner != window_) {
     state->owns = false;
     state->payload.reset();
+    state->publication_primary.reset();
+    state->receipt_primary.reset();
   }
 }
 
@@ -1826,7 +1816,7 @@ std::size_t ClipboardManager::pump_events_until(
 
   for (auto it = outgoing_.begin(); it != outgoing_.end();) {
     if (std::chrono::steady_clock::now() < it->deadline &&
-        (!it->receipt_id ||
+        ((!it->receipt_id && !it->primary_context) ||
          (selection_state(it->selection).owns &&
           selection_state(it->selection).generation == it->generation))) {
       ++it;
@@ -1881,15 +1871,16 @@ void ClipboardManager::service_deferred_peer_event(
   record_polled_event();
   const auto deadline = std::min(operation_deadline, pending.deadline);
   const auto type = pending.event.response_type & 0x7fU;
-  const bool publication_bound =
+  const bool receipt_bound =
       type == XCB_SELECTION_REQUEST || pending.receipt_id != 0;
+  const bool publication_bound = receipt_bound || pending.transfer_source_bound;
   auto &state = selection_state(pending.selection);
   const auto current_authority = [&] {
     return pending.connection_generation == connection_generation_ &&
            std::chrono::steady_clock::now() < deadline &&
            (!publication_bound ||
             (state.owns && state.generation == pending.generation &&
-             state.armed_receipt_id == pending.receipt_id &&
+             (!receipt_bound || state.armed_receipt_id == pending.receipt_id) &&
              (!pending.receipt_id ||
               std::chrono::steady_clock::now() < state.receipt_deadline)));
   };
@@ -2016,6 +2007,7 @@ bool ClipboardManager::process_event(
           request_event ? state.generation : transfer->generation,
           request_event ? state.armed_receipt_id : transfer->receipt_id,
           request_event ? 0 : transfer->id,
+          !request_event && transfer->primary_context.has_value(),
           request_event && !state.receipt_pending_dispatch,
           std::min({selection_request_deadline,
                     request_event ? state.receipt_deadline : transfer->deadline,
@@ -2616,6 +2608,17 @@ std::optional<SelectionIdentity> ClipboardManager::capture_primary_identity(
                            primary_.owner_generation, connection_generation_};
 }
 
+bool ClipboardManager::primary_owner_continuous(
+    const SelectionRead &before, const SelectionRead &after) const noexcept {
+  return is_open() && current_connection(before) &&
+         before.owner == after.owner &&
+         before.selection_timestamp != XCB_CURRENT_TIME &&
+         observed_identity_matches(Selection::Primary, after.identity()) &&
+         primary_.nonempty_owner_since != 0 &&
+         before.owner_generation >= primary_.nonempty_owner_since &&
+         before.owner_generation <= after.owner_generation;
+}
+
 std::optional<SelectionRead> ClipboardManager::get_selection_identity(
     Selection sel, std::chrono::steady_clock::time_point deadline) {
   if ((!is_open() && !open(deadline)) ||
@@ -2676,9 +2679,15 @@ bool ClipboardManager::selection_identity_matches(
 bool ClipboardManager::selection_identity_matches(
     Selection sel, const SelectionRead &expected,
     std::chrono::steady_clock::time_point deadline) {
+  return selection_identity_matches(sel, expected.identity(), deadline);
+}
+
+bool ClipboardManager::selection_identity_matches(
+    Selection sel, const SelectionIdentity &expected,
+    std::chrono::steady_clock::time_point deadline) {
   if (!is_open() || expected.owner == XCB_WINDOW_NONE ||
       expected.selection_timestamp == XCB_CURRENT_TIME ||
-      !current_connection(expected) ||
+      expected.connection_generation != connection_generation_ ||
       std::chrono::steady_clock::now() >= deadline) {
     return false;
   }
@@ -2798,8 +2807,8 @@ bool ClipboardManager::publish_payload(
         payload_bytes(payload) > kRawPayloadBytes ||
         !std::all_of(payload->begin(), payload->end(), valid_data))) ||
       (expected && !current_connection(*expected)) ||
-      (pinned_primary &&
-       !observed_identity_matches(Selection::Primary, *pinned_primary))) {
+      (pinned_primary && !observed_identity_matches(
+                             Selection::Primary, pinned_primary->identity()))) {
     return false;
   }
 
@@ -2956,7 +2965,8 @@ bool ClipboardManager::publish_payload(
       if (!deferred_peer_events_.empty() || !connection_healthy() ||
           !current_connection(*expected) ||
           (pinned_primary &&
-           !observed_identity_matches(Selection::Primary, *pinned_primary)) ||
+           !observed_identity_matches(Selection::Primary,
+                                      pinned_primary->identity())) ||
           !event_budget_available() ||
           std::chrono::steady_clock::now() >= deadline) {
         return false;
@@ -3006,7 +3016,8 @@ bool ClipboardManager::publish_payload(
                expected->selection_timestamp) ||
           state.owner_generation != expected->owner_generation ||
           (pinned_primary &&
-           !observed_identity_matches(Selection::Primary, *pinned_primary)) ||
+           !observed_identity_matches(Selection::Primary,
+                                      pinned_primary->identity())) ||
           !connection_healthy() ||
           std::chrono::steady_clock::now() >= deadline) {
         return false;
@@ -3048,6 +3059,8 @@ bool ClipboardManager::publish_payload(
   if (*owner != published_owner || !connection_healthy()) {
     state.owns = false;
     state.payload.reset();
+    state.publication_primary.reset();
+    state.receipt_primary.reset();
     if (!connection_healthy()) {
       fail_closed();
     }
@@ -3069,10 +3082,10 @@ bool ClipboardManager::publish_payload(
   state.armed_receipt_id = 0;
   state.armed_generation = 0;
   state.expected_requestor_client = 0;
-  state.receipt_context_owner = XCB_WINDOW_NONE;
-  state.receipt_context_timestamp = XCB_CURRENT_TIME;
-  state.receipt_context_owner_generation = 0;
-  state.receipt_context_connection_generation = 0;
+  // The first confirmation pump can already serve conversions.
+  state.publication_primary =
+      pinned_primary ? std::optional{pinned_primary->identity()} : std::nullopt;
+  state.receipt_primary.reset();
   state.confirmed_receipt_id = 0;
   state.receipt_request_sequence = 0;
   state.receipt_pending_dispatch = false;
@@ -3230,8 +3243,8 @@ PayloadPublication ClipboardManager::set_payload_if_owner(
   PayloadPublication publication;
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||
       !current_connection(expected) ||
-      (pinned_primary &&
-       !observed_identity_matches(Selection::Primary, *pinned_primary)) ||
+      (pinned_primary && !observed_identity_matches(
+                             Selection::Primary, pinned_primary->identity())) ||
       !payload || payload->size() > kDataTargets ||
       payload_bytes(payload) > kRawPayloadBytes)
     return publication;

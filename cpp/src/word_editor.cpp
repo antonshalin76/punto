@@ -2342,14 +2342,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         g_utf8_find_prev_char(text.data(), text.data() + text.size());
     return last != nullptr && g_unichar_isspace(g_utf8_get_char(last));
   };
-  const auto preserved_trailing_literal_tab = [&](std::string_view orig,
-                                                  std::string_view repl) {
-    const auto single_final_tab = [&](std::string_view text) {
-      return text.size() > 1 && text.ends_with('\t') &&
-             !ends_with_whitespace(text.substr(0, text.size() - 1));
-    };
-    return single_final_tab(orig) && single_final_tab(repl);
-  };
   const auto single_trailing_space_pair =
       [&](std::string_view orig, std::string_view repl,
           bool allow_unrepaired_short_orig = false) {
@@ -4492,10 +4484,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const bool trailing_whitespace =
         ends_with_whitespace(outcome.original) ||
         ends_with_whitespace(outcome.replacement);
-    const bool trailing_literal_tab =
-        preserved_trailing_literal_tab(outcome.original, outcome.replacement);
     if (!terminal && !held_tab_paste && trailing_whitespace &&
-        !trailing_literal_tab &&
         (cross_block_rich_selection ||
          ((paragraph_word || single_rich_paragraph_selection) &&
           (has_unsupported_trailing_whitespace(
@@ -4661,7 +4650,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage = "clipboard_ownership";
     prepared->publication = clipboard_->set_payload_if_owner(
         Selection::Clipboard, prepared->previous.origin, replacement_payload,
-        deadline, !inverse, protected_publication ? pinned_primary : nullptr,
+        deadline, !inverse, pinned_primary,
         protected_publication ? &admit_idle_input : &admit_raw_input, true);
     if (!prepared->publication.submitted &&
         prepared->publication.retryable_prewrite_timeout) {
@@ -5157,8 +5146,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         return outcome;
       auto oriented =
           clipboard_->get_text_with_owner(Selection::Primary, deadline);
-      if (!oriented || oriented->owner != source->owner ||
-          oriented->connection_generation != source->connection_generation)
+      if (!oriented || !clipboard_->primary_owner_continuous(*source, *oriented))
         return outcome;
       source = std::move(oriented);
     }
@@ -5453,12 +5441,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const bool selection_trailing_whitespace =
         ends_with_whitespace(outcome.original) ||
         ends_with_whitespace(outcome.replacement);
-    const bool trailing_literal_tab_selection =
-        single_rich_paragraph_selection &&
-        preserved_trailing_literal_tab(outcome.original, outcome.replacement);
     const bool needs_rich_selection_space_repair =
-        single_rich_paragraph_selection && selection_trailing_whitespace &&
-        !trailing_literal_tab_selection;
+        single_rich_paragraph_selection && selection_trailing_whitespace;
     if (needs_rich_selection_space_repair) {
       if (outcome.original.find_first_of("\r\n\t") != std::string::npos ||
           outcome.replacement.find_first_of("\r\n\t") != std::string::npos ||
@@ -6051,8 +6035,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         !direct_replay_interior_paragraph &&
         (ends_with_whitespace(request.expected) ||
          ends_with_whitespace(request.replacement)) &&
-        !preserved_trailing_literal_tab(request.expected,
-                                        request.replacement) &&
         (paste_word || !confirmed_paragraph_extent() ||
          keyboard_binding.xinput_opcode() == 0 ||
          (!inverse && !protected_forward_inverse_eligible(

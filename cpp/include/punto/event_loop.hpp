@@ -287,7 +287,7 @@ private:
     std::optional<X11Session::KeyboardObservation> history_context =
         std::nullopt;
     std::string editor_token = {};
-    bool retained_editor_origin = false;
+    bool bind_editor_token = false;
     std::optional<SelectionIdentity> selection_origin = {};
   };
   std::optional<RawWordCandidate> raw_word_candidate_;

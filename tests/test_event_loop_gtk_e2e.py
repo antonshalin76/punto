@@ -7547,6 +7547,72 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
                          "startup clipboard baseline")
 
+    def test_queued_word_layout_keeps_its_editor(self) -> None:
+        self.check_queued_word_replay_origin((), "привет", change_focus=True)
+
+    def test_queued_word_case_keeps_its_editor(self) -> None:
+        self.check_queued_word_replay_origin((KEY_LEFTCTRL,), "GHBDTN", change_focus=True)
+
+    def test_queued_word_case_can_complete_in_the_same_editor(self) -> None:
+        self.check_queued_word_replay_origin((KEY_LEFTCTRL,), "before AB after",
+                                             change_focus=False)
+
+    def check_queued_word_replay_origin(self, modifiers: tuple[int, ...],
+                                        expected: str, *, change_focus: bool) -> None:
+        self.window.remove(self.entry)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        other = Gtk.Entry(text="ghbdtn")
+        box.pack_start(self.entry, False, False, 0)
+        box.pack_start(other, False, False, 0)
+        self.window.add(box)
+        self.window.show_all()
+        self.entry.grab_focus()
+        self.pump_until(self.entry.has_focus, "original entry focused")
+        self.prepare_word_editor()
+        self.entry.set_text("before AB after")
+        self.entry.select_region(7, 9)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "AB",
+                        "source selected for direct replay")
+        arm = pathlib.Path("/run/punto-e2e-arm-replay-ack")
+        held = pathlib.Path("/run/punto-e2e-replay-ack-held")
+        release = pathlib.Path("/run/punto-e2e-release-replay-ack")
+        for marker in (arm, held, release):
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        arm.touch(mode=0o600)
+        try:
+            self.send_chord((KEY_LEFTALT,))
+            self.pump_until(held.exists, "first replay stroke held")
+            self.pump_until(lambda: self.entry.get_text() == "before a after",
+                            "first replay letter visible")
+            self.send_chord(modifiers)
+            if change_focus:
+                other.grab_focus()
+                other.set_position(-1)
+                self.pump_until(other.has_focus, "other entry focused before acknowledgment")
+            self.assertTrue(held.exists())
+        finally:
+            release.touch(mode=0o600, exist_ok=True)
+
+        if change_focus:
+            self.pump_until(
+                lambda: "Word edit dispatch status=0 rejection_stage=editor_context"
+                in self.harness.diagnostic(),
+                "queued word hotkey refused in a different entry",
+            )
+            self.assertEqual(self.entry.get_text(), "before a after")
+            self.assertEqual(other.get_text(), "ghbdtn")
+            self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+            self.send_chord(modifiers)
+            self.wait_word_dispatches(1, "fresh hotkey edits the focused entry",
+                                      ready=lambda: other.get_text() == expected)
+        else:
+            self.wait_word_dispatches(2, "queued hotkey stays in the same entry",
+                                      ready=lambda: self.entry.get_text() == expected)
+            self.assertEqual(other.get_text(), "ghbdtn")
+        self.assertEqual(self.output_count(KEY_PAUSE), 0)
+        self.assertFalse(self.key_is_down(KEY_LEFTCTRL))
+
     def test_selection_case_paste_expiry_preserves_published_source(self) -> None:
         self.prepare_plain_case_paste_from_russian()
         marker = pathlib.Path("/run/punto-e2e-expire-before-paste-publication")

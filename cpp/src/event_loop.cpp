@@ -2668,9 +2668,9 @@ void EventLoop::queue_manual_word_edit(
   }
   // Queue replacement cancels pending analysis, not the completed editor edit.
   reset_async_state();
-  if (selection_action && protected_pause_origin &&
+  if (protected_pause_origin &&
       (protected_pause_origin->editor_token.empty() ||
-       !protected_pause_origin->selection)) {
+       (selection_action && !protected_pause_origin->selection))) {
     return;
   }
   if (preserve_active_word) {
@@ -2699,16 +2699,17 @@ void EventLoop::queue_manual_word_edit(
   if (!selection_action)
     candidate.visible = std::move(visible);
   candidate.input_sequence = user_input_sequence_;
-  if (selection_action) {
-    if (protected_pause_origin) {
-      candidate.editor_token = protected_pause_origin->editor_token;
-      candidate.selection_origin = protected_pause_origin->selection;
-    }
-  } else if (!word.empty()) {
+  if (!selection_action && !word.empty()) {
     candidate.history_context = history_context;
     candidate.editor_token = editor_token;
-    candidate.retained_editor_origin =
+    candidate.bind_editor_token =
         retained_origin != RetainedWordOrigin::None;
+  }
+  if (protected_pause_origin) {
+    candidate.editor_token = protected_pause_origin->editor_token;
+    candidate.bind_editor_token = true;
+    if (selection_action)
+      candidate.selection_origin = protected_pause_origin->selection;
   }
   raw_word_candidate_ = std::move(candidate);
 }
@@ -2814,8 +2815,8 @@ void EventLoop::finish_word_candidate(
                         terminal_history,
                         0,
                         std::nullopt};
-    if (terminal_history || candidate.retained_editor_origin)
-      pending_word_edit_->expected_editor_token = candidate.editor_token;
+    if (terminal_history || candidate.bind_editor_token)
+      pending_word_edit_->expected_editor_token = std::move(candidate.editor_token);
     if (terminal_history) {
       for (const char character : candidate.trailing)
         source_keys.emplace_back(character == '\t' ? KEY_TAB : KEY_SPACE,

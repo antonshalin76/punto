@@ -155,7 +155,7 @@ public:
     return active_editor_token_;
   }
   [[nodiscard]] std::optional<SelectionIdentity>
-  selection_origin() const noexcept;
+  selection_origin(std::chrono::steady_clock::time_point deadline) const;
   [[nodiscard]] std::optional<std::string>
   editor_context(std::chrono::steady_clock::time_point deadline,
                  std::string_view expected_token = {}, WaitFunction wait = {},
@@ -180,8 +180,6 @@ private:
   // Negative provenance only: it cannot authorize an old selection or replay.
   std::unique_ptr<RevokedWordContext> revoked_word_context_;
   std::string active_editor_token_;
-  std::optional<SelectionIdentity> active_selection_origin_;
-  bool executing_ = false;
   std::uint64_t clipboard_session_ = 0;
 };
 

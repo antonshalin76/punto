@@ -526,8 +526,8 @@ bool EventLoop::set_ingress_transport(
   return true;
 }
 
-EventLoop::CapturedEvent
-EventLoop::capture_event(const input_event &event) {
+EventLoop::CapturedEvent EventLoop::capture_event(
+    const input_event &event, std::chrono::steady_clock::time_point deadline) {
   CapturedEvent captured{};
   static_cast<input_event &>(captured) = event;
   captured.source_index = next_capture_source_index_;
@@ -541,7 +541,8 @@ EventLoop::capture_event(const input_event &event) {
           origin.editor_token = word_editor_->active_editor_token();
         else if (pending_paste)
           origin.editor_token = pending_paste_editor_token_;
-        origin.selection = word_editor_->selection_origin();
+        if (!origin.editor_token.empty())
+          origin.selection = word_editor_->selection_origin(deadline);
       }
     }
   }
@@ -3828,7 +3829,7 @@ bool EventLoop::macro_input_idle(
                  !pending_msc && input_frame_size_ == 0;
         if (ready < 0 || descriptors[0].revents != POLLIN ||
             pending_events_.size() >= kMacroEventCapacity ||
-            read_and_buffer_input_event() != MacroReadStatus::Ready ||
+            read_and_buffer_input_event(deadline) != MacroReadStatus::Ready ||
             input_frame_size_ != 0 || next_event == pending_events_.size() ||
             pending_events_.size() >= kMacroEventCapacity)
           return false;
@@ -3915,7 +3916,7 @@ bool EventLoop::macro_input_idle(
         return pending_events_.empty() || saw_syn;
       if (ready < 0 || !held_tab_macro || saw_syn ||
           descriptors[0].revents != POLLIN ||
-          read_and_buffer_input_event() != MacroReadStatus::Ready ||
+          read_and_buffer_input_event(deadline) != MacroReadStatus::Ready ||
           input_frame_size_ != 0 || next_event == pending_events_.size())
         return false;
     }
@@ -4017,7 +4018,8 @@ bool EventLoop::macro_can_complete_space(
   }
 }
 
-EventLoop::MacroReadStatus EventLoop::read_and_buffer_input_event() {
+EventLoop::MacroReadStatus EventLoop::read_and_buffer_input_event(
+    std::chrono::steady_clock::time_point deadline) {
   input_event event{};
   const auto status = read_input_event(
       STDIN_FILENO, event, input_frame_bytes_, input_frame_size_);
@@ -4034,7 +4036,7 @@ EventLoop::MacroReadStatus EventLoop::read_and_buffer_input_event() {
     return MacroReadStatus::Ignored;
 #endif
   note_input_event_accepted(event);
-  pending_events_.push_back(capture_event(event));
+  pending_events_.push_back(capture_event(event, deadline));
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   if (pending_events_.size() == kMacroEventCapacity) {
     std::cerr << "[punto-e2e] macro_event_capacity reached=4096\n";
@@ -4089,7 +4091,7 @@ bool EventLoop::wait_and_buffer(std::chrono::steady_clock::time_point deadline,
       return false;
     }
     if (descriptors[0].revents & (POLLIN | POLLHUP)) {
-      const auto status = read_and_buffer_input_event();
+      const auto status = read_and_buffer_input_event(deadline);
       if (status == MacroReadStatus::Closed)
         return false;
       if (status == MacroReadStatus::Ignored) {

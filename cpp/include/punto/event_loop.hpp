@@ -124,7 +124,10 @@ private:
   };
   /// Обрабатывает входящее событие
   void handle_event(const CapturedEvent &ev);
-  [[nodiscard]] CapturedEvent capture_event(const input_event &ev);
+  [[nodiscard]] CapturedEvent capture_event(
+      const input_event &ev,
+      std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::time_point::max());
   void handle_captured_event(const CapturedEvent &ev);
   void emit_captured_event(const CapturedEvent &ev);
   void emit_private_pause(int value);
@@ -161,7 +164,9 @@ private:
   bool macro_input_idle(std::chrono::steady_clock::time_point deadline);
   bool macro_can_complete_space(const std::bitset<KEY_CNT> &printable);
   enum class MacroReadStatus { Ready, Ignored, Closed };
-  MacroReadStatus read_and_buffer_input_event();
+  MacroReadStatus read_and_buffer_input_event(
+      std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::time_point::max());
   bool wait_and_buffer(std::chrono::steady_clock::time_point deadline,
                        int peer_fd = -1, short peer_events = 0);
   void drain_pending_events();

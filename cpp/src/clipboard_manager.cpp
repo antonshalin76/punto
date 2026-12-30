@@ -1983,6 +1983,7 @@ bool ClipboardManager::process_event(
   }
   if ((handling_selection_request_ || !deferred_peer_events_.empty() ||
        requests == RequestScan::BeforePasteDispatch ||
+       requests == RequestScan::CapturePrimary ||
        (requests == RequestScan::AfterGuardRelease &&
         type == XCB_PROPERTY_NOTIFY)) &&
       (type == XCB_SELECTION_REQUEST || type == XCB_PROPERTY_NOTIFY)) {
@@ -2082,22 +2083,26 @@ bool ClipboardManager::process_event(
 bool ClipboardManager::drain_queued_events_to_fence(
     std::chrono::steady_clock::time_point deadline, RequestScan requests,
     xcb_generic_event_t **guarded_request) {
+  const bool read_wire = requests == RequestScan::BeforePasteDispatch ||
+                         requests == RequestScan::CapturePrimary;
+  // Observing PRIMARY cannot shorten a previous paste's peer budget.
+  const auto peer_deadline = requests == RequestScan::CapturePrimary
+                                 ? std::chrono::steady_clock::time_point::max()
+                                 : deadline;
   std::size_t processed = 0;
   while (connection_healthy() && event_budget_available() &&
          processed < kPumpEventBudget &&
-         (requests != RequestScan::BeforePasteDispatch ||
-          deferred_peer_events_.size() < kPumpEventBudget) &&
+         (!read_wire || deferred_peer_events_.size() < kPumpEventBudget) &&
          std::chrono::steady_clock::now() < deadline) {
-    // Other scans stop at the reply. Before dispatch even reads already on
-    // the socket belong to the pre-paste interval.
-    auto event = xcb_ptr(requests == RequestScan::BeforePasteDispatch
-                             ? xcb_poll_for_event(connection_)
-                             : xcb_poll_for_queued_event(connection_));
+    // Wire scans include events already on the socket. Reply fences only
+    // process events already delivered to XCB's local event queue.
+    auto event = xcb_ptr(read_wire ? xcb_poll_for_event(connection_)
+                                   : xcb_poll_for_queued_event(connection_));
     if (!event) {
       if (!connection_healthy()) {
         return false;
       }
-      if (requests == RequestScan::BeforePasteDispatch) {
+      if (read_wire) {
         pollfd descriptor{xcb_get_file_descriptor(connection_), POLLIN, 0};
         const int ready = ::poll(&descriptor, 1, 0);
         if (ready < 0) {
@@ -2146,7 +2151,7 @@ bool ClipboardManager::drain_queued_events_to_fence(
         return false;
       }
     }
-    if (process_event(*event, deadline,
+    if (process_event(*event, peer_deadline,
                       handling_selection_request_
                           ? RequestScan::FinishQueuedHistory
                           : requests) ||
@@ -2594,6 +2599,23 @@ std::optional<SelectionRead>
 ClipboardManager::get_selection_identity(Selection sel) {
   return get_selection_identity(sel,
                                 std::chrono::steady_clock::now() + timeout_);
+}
+
+std::optional<SelectionIdentity> ClipboardManager::capture_primary_identity(
+    std::chrono::steady_clock::time_point deadline) {
+  const auto scan_deadline = std::min(
+      deadline, std::chrono::steady_clock::now() + kPumpTimeBudget);
+  if (!is_open() || handling_selection_request_ ||
+      !drain_queued_events_to_fence(scan_deadline, RequestScan::CapturePrimary) ||
+      std::chrono::steady_clock::now() >= scan_deadline ||
+      !primary_.baseline_initialized ||
+      primary_.observed_owner == XCB_WINDOW_NONE ||
+      primary_.observed_selection_timestamp == XCB_CURRENT_TIME) {
+    return std::nullopt;
+  }
+  return SelectionIdentity{primary_.observed_owner,
+                           primary_.observed_selection_timestamp,
+                           primary_.owner_generation, connection_generation_};
 }
 
 std::optional<SelectionRead> ClipboardManager::get_selection_identity(

@@ -172,6 +172,9 @@ public:
   [[nodiscard]] std::optional<SelectionRead>
   get_selection_identity(Selection sel,
                          std::chrono::steady_clock::time_point deadline);
+  /** Snapshot observable PRIMARY history without waiting or serving peers. */
+  [[nodiscard]] std::optional<SelectionIdentity>
+  capture_primary_identity(std::chrono::steady_clock::time_point deadline);
   /** Verify an existing XFixes owner identity without requiring a text payload.
    */
   [[nodiscard]] bool selection_identity_matches(Selection sel,
@@ -431,6 +434,7 @@ private:
     FinishQueuedHistory,
     AfterGuardRelease,
     BeforePasteDispatch,
+    CapturePrimary,
   };
   enum class ReplyIntent { Fence, Observation };
   [[nodiscard]] bool process_event(

@@ -7646,7 +7646,9 @@ class EventLoopGtkE2E(unittest.TestCase):
         )
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
 
-    def delay_selection_paste(self, arm_hold: float = 0.0) -> float:
+    def delay_selection_paste(
+        self, arm_hold: float = 0.0, after_intercept=None
+    ) -> float:
         self.prepare_selected_case_paste()
         markers = None
         if arm_hold > 0.0:
@@ -7677,6 +7679,8 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.pump_for(arm_hold)
             markers["punto-e2e-release-after-paste-receipt"].touch(mode=0o600)
         self.pump_until(lambda: len(intercepted) == 1, "application receives paste chord")
+        if after_intercept is not None:
+            after_intercept()
         self.pump_until(lambda: "Word edit dispatch status=3" in self.harness.diagnostic(),
                         "bounded paste transfer wait expires")
         self.assertEqual(self.entry.get_text(), PASTE_CASE_ORIGINAL)
@@ -7911,6 +7915,41 @@ class EventLoopGtkE2E(unittest.TestCase):
             lambda: self.entry.get_text() == PASTE_CASE_RESULT,
             "selection correction is admitted after unused paste expiry",
         )
+
+    def test_paused_driver_during_pending_paste_restores_clipboard_and_recovers(
+        self,
+    ) -> None:
+        def hold_driver() -> None:
+            pid = self.harness.process.pid
+            os.kill(pid, signal.SIGSTOP)
+            try:
+                self.assertNotIn("Word edit dispatch status=", self.harness.diagnostic())
+                self.pump_for(3.25)
+                self.assertNotIn("Word edit dispatch status=", self.harness.diagnostic())
+            finally:
+                os.kill(pid, signal.SIGCONT)
+
+        self.delay_selection_paste(after_intercept=hold_driver)
+        self.pump_until(
+            lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+            == "startup clipboard baseline",
+            "original clipboard restored after paused driver resumes past retirement",
+        )
+        self.send_chord((KEY_LEFTALT,))
+        self.pump_until(
+            lambda: self.entry.get_text() == PASTE_CASE_RESULT,
+            "next selection edit succeeds after clipboard restoration",
+        )
+        self.pump_until(
+            lambda: self.stats_fields()[1]["word_dispatches"] == "1",
+            "next selection edit dispatch counted",
+        )
+        self.pump_until(
+            lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+            == "startup clipboard baseline",
+            "original clipboard preserved after recovered edit",
+        )
+        self.assertIsNone(self.harness.process.poll())
 
     def test_foreign_copy_after_paste_timeout_is_preserved_and_recovers(self) -> None:
         self.delay_selection_paste()
@@ -12261,6 +12300,26 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.assertFalse(self.key_is_down(key))
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertIsNone(self.harness.process.poll())
+
+    def test_vte_selection_focused_search_field_rejects_paste(self) -> None:
+        search = Gtk.Entry()
+        terminal, received = self.prepare_vte_line_editor("AbC", sibling=search)
+        self.set_desktop_layout(1)
+        self.select_vte_source_word(terminal, "AbC")
+        search.grab_focus()
+        self.pump_until(search.has_focus, "Find field focused in terminal window")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+        keys = []
+        search.connect("key-press-event", lambda _w, e: keys.append(e.keyval) or False)
+        start = len(self.harness.diagnostic())
+        self.send_chord((KEY_LEFTALT,))
+        self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic()[start:],
+                        "terminal selection command resolved")
+        self.assertNotIn(Gdk.KEY_Insert, keys)
+        self.assertEqual(search.get_text(), "")
+        self.assertFalse(received.exists())
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
 
     def test_vte_selection_sibling_focus_before_paste_refuses(self) -> None:
         other = Vte.Terminal()

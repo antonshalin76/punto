@@ -121,6 +121,21 @@ struct TypingTrajectory {
   }
 };
 
+inline std::string terminal_editor_token(const char *helper, std::uint64_t epoch,
+                                         const char *registry, const char *provider,
+                                         const char *object, std::uint64_t focus,
+                                         std::uint32_t pid) {
+  auto *identity = g_variant_ref_sink(g_variant_new(
+      "(stssotuu)", helper, epoch, registry, provider, object, focus, pid, 60U));
+  auto *hash = g_compute_checksum_for_data(
+      G_CHECKSUM_SHA256, static_cast<const guchar *>(g_variant_get_data(identity)),
+      g_variant_get_size(identity));
+  std::string token{hash};
+  g_free(hash);
+  g_variant_unref(identity);
+  return token;
+}
+
 struct AccessibleObservation {
   AccessibleObservation() = default;
   explicit AccessibleObservation(AccessibleStatus value) : status(value) {}
@@ -132,6 +147,7 @@ struct AccessibleObservation {
   std::int32_t character_count = -1, initial_caret = -1;
   std::int32_t initial_character_count = -1;
   bool typing_gap_opened = false;
+  bool terminal_child = false;
   std::string selection_object = "/";
   std::int32_t selection_start_offset = -1;
   AccessibleRange range;

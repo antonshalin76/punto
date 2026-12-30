@@ -1644,6 +1644,12 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     finish(AccessibleStatus::Stale);
   }
   std::string editor_token() const {
+    if (terminal_search)
+      return terminal_editor_token(state->helper.c_str(), epoch,
+                                   state->registry.c_str(),
+                                   observation.provider.c_str(),
+                                   observation.object.c_str(), focus,
+                                   request.provider_pid);
     GVariant *identity = g_variant_ref_sink(
         g_variant_new("(stssotu)", state->helper.c_str(), epoch,
                       state->registry.c_str(), observation.provider.c_str(),

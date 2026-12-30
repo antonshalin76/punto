@@ -952,6 +952,19 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
         expected_range->sha256 != value.range.sha256 ||
         (selection && expected_range->identity != value.range.identity))))
     return fail();
+  if (scope == AccessibleScope::Child || terminal) {
+    const bool terminal_token =
+        g_variant_is_object_path(value.object.c_str()) &&
+        value.token ==
+            terminal_editor_token(descriptor->helper_instance.c_str(),
+                                  value.bus_epoch, value.registry_owner.c_str(),
+                                  value.provider.c_str(), value.object.c_str(),
+                                  value.focus_generation, value.provider_pid);
+    if ((terminal || terminal_peer != nullptr) && !terminal_token)
+      return fail();
+    if (scope == AccessibleScope::Child)
+      value.terminal_child = terminal_token;
+  }
   return std::move(value);
 }
 

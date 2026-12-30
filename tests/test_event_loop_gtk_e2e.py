@@ -8119,15 +8119,17 @@ class EventLoopGtkE2E(unittest.TestCase):
                 os.kill(pid, signal.SIGCONT)
             if probe_expired_payload:
                 self.pump_until(dropped.exists, "expired paste loses its first restore timestamp")
+                dropped.unlink()
+                drop.touch(mode=0o600)
                 self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), PASTE_CASE_SOURCE)
                 try:
                     for _ in range(10):
                         drop.touch(mode=0o600, exist_ok=True)
-                        self.assertIn(
+                        self.assertIsNone(
                             self.selection_text(Gdk.SELECTION_CLIPBOARD),
-                            (None, "startup clipboard baseline"),
                             "same GTK client must not receive the expired replacement",
                         )
+                    self.pump_until(dropped.exists, "background restore also lost its timestamp")
                 finally:
                     drop.unlink(missing_ok=True)
                 self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), PASTE_CASE_SOURCE)
@@ -8629,6 +8631,60 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.entry.get_text(), "HellO")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
                          "startup clipboard baseline")
+
+    def test_gui_queued_inverse_survives_transient_clipboard_restore_failure(self) -> None:
+        self.prepare_selected_case_paste()
+        native_undo_keys = []
+
+        def observe_native_undo(_entry, event) -> bool:
+            if event.keyval in (Gdk.KEY_z, Gdk.KEY_Z) and event.state & Gdk.ModifierType.CONTROL_MASK:
+                native_undo_keys.append(event.keyval)
+            return False
+
+        self.entry.connect("key-press-event", observe_native_undo)
+        markers = {name: pathlib.Path("/run", f"punto-e2e-{name}") for name in (
+            "arm-after-paste-delivered", "after-paste-delivered", "release-after-paste-delivered",
+            "drop-rollback-timestamp", "rollback-timestamp-dropped",
+        )}
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        markers["arm-after-paste-delivered"].touch(mode=0o600)
+        dispatch_start = len(self.harness.stderr)
+        self.send_chord((KEY_LEFTALT,))
+        try:
+            self.pump_until(lambda: markers["after-paste-delivered"].exists()
+                            and self.entry.get_text() == PASTE_CASE_RESULT,
+                            "GTK paste delivered and held before edit completion")
+            markers["drop-rollback-timestamp"].touch(mode=0o600)
+            self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+            self.assertEqual(self.output_count(KEY_Z), 0)
+            self.assertFalse(markers["rollback-timestamp-dropped"].exists())
+            self.assertNotIn(b"Word edit dispatch status=", self.harness.stderr[dispatch_start:])
+        finally:
+            markers["release-after-paste-delivered"].touch(mode=0o600)
+        queued_at = time.monotonic()
+
+        self.pump_until(markers["rollback-timestamp-dropped"].exists,
+                        "queued undo overlaps one dropped restore timestamp")
+        self.assertFalse(markers["drop-rollback-timestamp"].exists())
+        second = markers["drop-rollback-timestamp"]
+        second.touch(mode=0o600, exist_ok=False)
+        self.pump_until(lambda: not second.exists(), "service retry loses the second timestamp")
+        print("GUI queued before two confirmed timestamp losses", flush=True)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline", "original clipboard restored")
+        restored_ms = (time.monotonic() - queued_at) * 1000
+        self.wait_word_dispatches(
+            2, "retired clipboard allows queued GUI undo",
+            ready=lambda: len(native_undo_keys) == 1 or self.entry.get_text() == PASTE_CASE_ORIGINAL,
+        )
+        print(f"GTK transient fault: recovery_ms={restored_ms:.0f} "
+              f"completion_ms={(time.monotonic()-queued_at)*1000:.0f} "
+              f"native_Z={len(native_undo_keys)} relay_Z={self.output_count(KEY_Z)} "
+              f"dispatches={self.stats_fields()[1]['word_dispatches']}", flush=True)
+        self.assertEqual(self.output_count(KEY_Z), 0)
+        self.assertEqual(self.output_count(KEY_Z, 0), 0)
 
     def test_inverse_restores_exact_explicit_selection_inside_word(self) -> None:
         self.prepare_word_editor()
@@ -11714,6 +11770,9 @@ class EventLoopGtkE2E(unittest.TestCase):
                 and received.exists() and received.read_bytes() == expected,
                 "one exact canonical PTY line during the timestamp outage",
             )
+            dropped.unlink()
+            drop.touch(mode=0o600)
+            self.pump_until(dropped.exists, "restore still pending after PTY delivery")
         finally:
             drop.unlink(missing_ok=True)
 
@@ -11722,6 +11781,50 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "original clipboard is restored after timestamps resume")
         self.assertEqual(received.read_bytes(), expected)
         self.assertEqual(self.output_count(KEY_ENTER), 1)
+
+    def test_vte_word_undo_after_single_clipboard_restore_timestamp_loss(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        drop = pathlib.Path("/run/punto-e2e-drop-rollback-timestamp")
+        dropped = pathlib.Path("/run/punto-e2e-rollback-timestamp-dropped")
+        for marker in (drop, dropped):
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+
+        dispatch_start = len(self.harness.stderr)
+
+        def last_line() -> list[str]:
+            return terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1:]
+
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: last_line() == ["ghbdtn"], "physical terminal source word")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: last_line() == ["привет"], "replacement is visible in VTE")
+        fault_started = time.monotonic()
+        drop.touch(mode=0o600)
+        self.pump_until(dropped.exists, "restore loses one actual server timestamp")
+        self.assertFalse(drop.exists())
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline", "original clipboard restored")
+        self.pump_until(lambda: self.harness.stderr.find(b"Word edit dispatch status=", dispatch_start) >= 0,
+                        "visible terminal correction returned")
+        dispatch = self.harness.stderr[dispatch_start:].decode(errors="replace").splitlines()
+        print(f"PTY single fault: recovery_ms={(time.monotonic()-fault_started)*1000:.0f} "
+              f"dispatch={[line for line in dispatch if 'Word edit dispatch' in line]}", flush=True)
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(lambda: last_line() == ["ghbdtn"] or self.output_count(KEY_Z, 0) > 0,
+                        "inverse restores the terminal or unexpectedly reaches the PTY")
+        print(f"PTY single fault: line={last_line()!r} Z={self.output_count(KEY_Z)} "
+              f"Z_release={self.output_count(KEY_Z, 0)}", flush=True)
+        self.assertEqual(self.output_count(KEY_Z), 0)
+        self.wait_vte_word_dispatch(terminal, 2, "ghbdtn", "exact inverse after restoration")
+        self.assertEqual(self.output_count(KEY_Z, 0), 0)
+        self.assertFalse(received.exists())
+        self.harness.send_key(KEY_ENTER)
+        self.pump_until(lambda: received.exists() and received.read_bytes() == b"ghbdtn\n",
+                        "canonical PTY receives the original line once")
+        self.assertEqual(self.output_count(KEY_ENTER), 1)
+        print(f"PTY single fault: bytes={received.read_bytes()!r} Z={self.output_count(KEY_Z)}",
+              flush=True)
 
     def test_vte_remapped_insert_refuses_before_delete_and_recovers(self) -> None:
         terminal, received = self.prepare_vte_line_editor()

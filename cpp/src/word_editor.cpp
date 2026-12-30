@@ -1862,6 +1862,11 @@ struct WordEditor::PendingPaste {
   bool uncertain_restore = false;
   std::optional<Deadline> restore_only_at;
   Deadline retirement_deadline{};
+
+  [[nodiscard]] bool waiting_for_delivery() const noexcept {
+    return !restore_only_at && receipt && !receipt_quiet_deadline &&
+           Clock::now() < edit_block_deadline;
+  }
 };
 
 struct WordEditor::RetainedWordSelection {
@@ -1895,13 +1900,15 @@ WordEditor::WordEditor(
 WordEditor::~WordEditor() = default;
 
 bool WordEditor::busy() const noexcept {
-  return has_pending_paste() && pending_->receipt &&
-         !pending_->receipt_quiet_deadline &&
-         Clock::now() < pending_->edit_block_deadline;
+  return has_pending_paste() &&
+         (pending_->restore_only_at || pending_->waiting_for_delivery());
 }
 
 bool WordEditor::has_pending_paste() const noexcept {
-  return pending_ && !pending_->restore_only_at;
+  // Keep the origin and queued gesture pinned during a transient restore.
+  // Only clipboard maintenance may outlive the original transaction.
+  return pending_ && (!pending_->restore_only_at ||
+                      Clock::now() < pending_->retirement_deadline);
 }
 
 std::optional<SelectionIdentity>
@@ -2033,7 +2040,7 @@ void WordEditor::pump() {
       pending_->restore_only_at = pending_->restore_only_at
                                       ? now + kPendingPasteReceiptQuietBudget
                                       : now;
-    } else if (now < pending_->retirement_deadline) {
+    } else if (!pending_->restore_only_at && now < pending_->retirement_deadline) {
       pending_->uncertain_restore =
           status == PayloadRestoreStatus::AwaitingProof;
     } else {
@@ -2041,8 +2048,9 @@ void WordEditor::pump() {
     }
   };
   if (!clipboard_->is_open() || pending_->uncertain_restore) {
-    if (pending_->restore_only_at &&
-        Clock::now() >= pending_->retirement_deadline) {
+    // Witness adoption can resolve an uncertain publication. A deferred
+    // pre-submit restore has authority only on the original connection.
+    if (pending_->restore_only_at) {
       retire_pending();
       return;
     }
@@ -2134,9 +2142,13 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const bool counted = request.operation == WordEditOperation::Word || inverse;
   const bool word = counted || current_word;
   const bool require_boundary = word && !inverse;
-  bool paste_word =
-      word && (request.expected.find('\t') != std::string::npos ||
-               request.replacement.find('\t') != std::string::npos);
+  const auto contains_literal_tab = [](std::string_view orig,
+                                       std::string_view repl) {
+    return orig.find('\t') != std::string_view::npos ||
+           repl.find('\t') != std::string_view::npos;
+  };
+  bool paste_word = word && contains_literal_tab(request.expected,
+                                                 request.replacement);
   const bool native_undo = request.operation == WordEditOperation::NativeUndo;
   const bool selection =
       request.operation == WordEditOperation::SelectionLayout ||
@@ -2198,7 +2210,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   if (needs_clipboard_payload) {
     const auto retirement_deadline =
         hard_deadline - kMacroBudget - kSelectionCleanupBudget;
-    while (has_pending_paste() && pending_->receipt &&
+    while (pending_ && !pending_->restore_only_at && pending_->receipt &&
            pending_->restore_admitted &&
            clipboard_ &&
            clipboard_->paste_receipt_status(*pending_->receipt) ==
@@ -2314,7 +2326,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const auto chars = utf8_codepoint_count(text);
     return chars > 0 && chars <= kMaxCharacters;
   };
-  const auto safe_codepoint_cursor_steps = [](std::string_view text) {
+  const auto safe_codepoint_cursor_steps = [](std::string_view text,
+                                               bool plain_tabs = false) {
     if (text.empty() ||
         !g_utf8_validate(text.data(), static_cast<gssize>(text.size()),
                          nullptr)) {
@@ -2326,7 +2339,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       const gunichar ch = g_utf8_get_char(cursor);
       const auto type = g_unichar_type(ch);
       if (g_unichar_ismark(ch) || type == G_UNICODE_FORMAT ||
-          g_unichar_iscntrl(ch) || (ch >= 0x1100U && ch <= 0x11FFU) ||
+          (g_unichar_iscntrl(ch) && !(plain_tabs && ch == '\t')) ||
+          (ch >= 0x1100U && ch <= 0x11FFU) ||
           (ch >= 0xA960U && ch <= 0xA97FU) ||
           (ch >= 0xD7B0U && ch <= 0xD7FFU) ||
           (ch >= 0x1F1E6U && ch <= 0x1F1FFU) ||
@@ -2376,13 +2390,16 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                !ends_with_whitespace(orig_body) &&
                !ends_with_whitespace(repl_body);
       };
+  // A tab anywhere in a blank-terminated paste requires PlainSelection.
+  // Rich single-space repair cannot account for a normalized internal tab.
   const auto has_unsupported_trailing_whitespace =
       [&](std::string_view orig, std::string_view repl,
           bool allow_unrepaired_short_orig = false) {
         if (!ends_with_whitespace(orig) && !ends_with_whitespace(repl)) {
           return false;
         }
-        if (!single_trailing_space_pair(orig, repl,
+        if (contains_literal_tab(orig, repl) ||
+            !single_trailing_space_pair(orig, repl,
                                         allow_unrepaired_short_orig)) {
           return true;
         }
@@ -2437,10 +2454,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     const auto body = request.expected.find_last_not_of(" \t") + 1;
     const auto original_body = request.replacement.find_last_not_of(" \t") + 1;
     const auto suffix = std::string_view{request.expected}.substr(body);
-    return !suffix.empty() && suffix != " " && original_body != 0 &&
+    return !suffix.empty() && (suffix != " " || paste_word) &&
+           original_body != 0 &&
            suffix == std::string_view{request.replacement}.substr(original_body) &&
            safe_codepoint_cursor_steps(
-               std::string_view{request.expected}.substr(0, body));
+               std::string_view{request.expected}.substr(0, body), true);
   }();
   outcome.rejection_stage = "text_plan";
   auto expected =
@@ -4146,6 +4164,26 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
            seen.provider == initial_editor->provider &&
            seen.token == initial_editor->token && seen.object == object;
   };
+  const auto confirm_text_before_caret =
+      [&](std::string_view object, const AccessibleObservation &position,
+          std::int32_t start, std::string_view text, Deadline until,
+          AccessibleObservation &seen) {
+        gchar *hash = g_compute_checksum_for_data(
+            G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(text.data()),
+            text.size());
+        const AccessibleRange span{start, position.caret, hash};
+        g_free(hash);
+        seen = desktop_layout_->observe_editor(
+            lease->info(), *editor_pid, until, wait_, initial_editor->token,
+            span, AccessibleScope::TypingPosition);
+        return same_accessible_editor(seen, object) &&
+               seen.caret == span.end && seen.initial_caret == span.end &&
+               seen.selection_start == span.end && seen.selection_end == span.end &&
+               seen.range.start == span.start && seen.range.end == span.end &&
+               seen.range.sha256 == span.sha256 && !seen.typing_gap_opened &&
+               seen.character_count == position.character_count &&
+               seen.initial_character_count == seen.character_count;
+      };
   const auto paragraph_selection_proof =
       [&](std::string_view object, const AccessibleRange &range,
           std::optional<std::int32_t> original_count = std::nullopt)
@@ -4956,7 +4994,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!paste_accepted) {
       return;
     }
-    while (busy() && clipboard_time() &&
+    while (pending_ && pending_->waiting_for_delivery() && clipboard_time() &&
            wait(Clock::now() + std::chrono::milliseconds{1})) {
       (void)keyboard_binding.poll_valid(connection, deadline);
       pump();
@@ -5037,30 +5075,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       };
       const std::string_view pasted_text =
           short_by_one ? spec.body : std::string_view{outcome.replacement};
-      gchar *hash = g_compute_checksum_for_data(
-          G_CHECKSUM_SHA256,
-          reinterpret_cast<const guchar *>(pasted_text.data()),
-          pasted_text.size());
-      const AccessibleRange pasted_range{spec.anchor, post_paste.caret, hash};
-      g_free(hash);
-      const auto confirmed_body = desktop_layout_->observe_editor(
-          lease->info(), *editor_pid, repair_deadline, wait_,
-          initial_editor->token, pasted_range, AccessibleScope::TypingPosition);
+      AccessibleObservation confirmed_body;
+      const bool body_matches = confirm_text_before_caret(
+          spec.object, post_paste, spec.anchor, pasted_text, repair_deadline,
+          confirmed_body);
       const auto body_valid_until =
           observation_valid_until(confirmed_body.observed_us, repair_deadline);
-      const bool body_proven =
-          same_accessible_editor(confirmed_body, spec.object) &&
-          confirmed_body.caret == pasted_range.end &&
-          confirmed_body.selection_start == pasted_range.end &&
-          confirmed_body.selection_end == pasted_range.end &&
-          confirmed_body.range.start == pasted_range.start &&
-          confirmed_body.range.end == pasted_range.end &&
-          confirmed_body.range.sha256 == pasted_range.sha256 &&
-          confirmed_body.character_count == post_paste.character_count &&
-          confirmed_body.initial_character_count == confirmed_body.character_count &&
-          confirmed_body.initial_caret == confirmed_body.caret &&
-          !confirmed_body.typing_gap_opened && body_valid_until &&
-          proof_is_current(*body_valid_until);
+      const bool body_proven = body_matches && body_valid_until &&
+                               proof_is_current(*body_valid_until);
       if (full_extent && !body_proven) {
         drop_unproven_paste_position();
         return;
@@ -5099,7 +5121,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           if (!space_queued && body_proven && proof_is_current(*body_valid_until)) {
             outcome.replacement.assign(spec.body.data(), spec.body.size());
             outcome.trimmed_space_unrepaired = true;
-            outcome.replacement_position->caret = pasted_range.end;
+            outcome.replacement_position->caret = post_paste.caret;
             if (!outcome.replacement_keys.empty() &&
                 outcome.replacement_keys.back().code == KEY_SPACE) {
               outcome.replacement_keys.pop_back();
@@ -5118,26 +5140,29 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return;
     }
     if (erase_count != 0) {
-      // A counted terminal edit completes only after its temporary payload
-      // retires. Preserve the delivered receipt's existing quiet deadline;
-      // restarting it here would delay the immediately queued inverse.
+      // The receipt already proved delivery. After its quiet period a failed
+      // pre-submit restore is independent of the PTY edit and its undo.
       if (!begin_phase_budget(kTotalMacroBudget, hard_deadline)) {
         return;
       }
       if (pending_ && pending_->generation == generation) {
         pending_->restore_admitted = true;
       }
-      while (has_pending_paste() && pending_->generation == generation &&
-             Clock::now() < deadline) {
+      const auto restoring = [&] {
+        return pending_ && pending_->generation == generation &&
+               !pending_->restore_only_at;
+      };
+      while (restoring() && Clock::now() < deadline) {
         pump();
-        if (has_pending_paste() && pending_->generation == generation &&
-            !wait(Clock::now() + std::chrono::milliseconds{1})) {
+        if (restoring() && !wait(Clock::now() + std::chrono::milliseconds{1})) {
           return;
         }
       }
+      const bool deferred = pending_ && pending_->generation == generation &&
+                            pending_->restore_only_at.has_value();
       if (!clipboard_ || !clipboard_->is_open() ||
-          clipboard_->locally_owns_generation(Selection::Clipboard,
-                                              generation) ||
+          (!deferred && clipboard_->locally_owns_generation(
+                            Selection::Clipboard, generation)) ||
           !terminal_child_matches()) {
         return;
       }
@@ -5517,11 +5542,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     // Inline and nested editors can trim the same clipboard text. An
     // identical object path says nothing about preservation of that space.
     const bool verify_selection_space =
-        !terminal && single_trailing_space_pair(outcome.original,
-                                                outcome.replacement);
+        !terminal && !contains_literal_tab(outcome.original, outcome.replacement) &&
+        single_trailing_space_pair(outcome.original, outcome.replacement);
     if (verify_selection_space) {
-      if (outcome.original.find_first_of("\r\n\t") != std::string::npos ||
-          outcome.replacement.find_first_of("\r\n\t") != std::string::npos ||
+      if (outcome.original.find_first_of("\r\n") != std::string::npos ||
+          outcome.replacement.find_first_of("\r\n") != std::string::npos ||
           !initial_editor || !editor_pid || !outcome.replacement_position ||
           outcome.replacement_position->object !=
               initial_editor->selection_object ||
@@ -5891,7 +5916,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage =
         current_word ? "current_word_caret_not_ready" : "auto_caret_not_ready";
     const auto settle = started + kSelectionClientSettle;
-    if (Clock::now() < settle && !wait(settle))
+    // Count the quiet interval already observed by EventLoop only when the
+    // editor has published the full typed span and its trailing space. This
+    // proof can shorten the wait, never authorize the selection or a key.
+    const auto &first = *initial_editor;
+    AccessibleObservation rendered;
+    const bool settled =
+        allow_trailing_space_gap && request.last_text_input_at != Deadline{} &&
+        started - request.last_text_input_at >= kSelectionClientSettle &&
+        first.caret >= tracked_span_count && first.initial_caret == first.caret &&
+        first.initial_character_count == first.character_count &&
+        !first.typing_gap_opened && Clock::now() < settle &&
+        confirm_text_before_caret(
+            first.object, first,
+            static_cast<std::int32_t>(first.caret - tracked_span_count),
+            request.expected, std::min(settle, deadline), rendered);
+    if (!settled && Clock::now() < settle && !wait(settle))
       return outcome;
   }
   // Check context and child identity (detecting paragraph_word) before the

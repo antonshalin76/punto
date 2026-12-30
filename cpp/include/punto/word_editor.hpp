@@ -66,7 +66,7 @@ struct WordEditRequest {
   bool single_paste_selection = false;
   // True when the edit may have submitted a separate trailing Space tap.
   bool repaired_trimmed_space = false;
-  // Last physical text input for the terminal echo grace period.
+  // Last physical text input for terminal echo and rendered GUI text.
   std::chrono::steady_clock::time_point last_text_input_at{};
   // True only when a confirmed trimEnd paste skipped separate trailing Space.
   bool trimmed_space_unrepaired = false;

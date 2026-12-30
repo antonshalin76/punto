@@ -802,6 +802,10 @@ struct ClipboardManagerTestAccess {
     return 0;
   }
 
+  static std::size_t deferred_peer_count(const ClipboardManager &manager) {
+    return manager.deferred_peer_events_.size();
+  }
+
   static std::size_t deferred_ack_count(const ClipboardManager &manager,
                                         std::uint64_t transfer_id) {
     return static_cast<std::size_t>(std::count_if(
@@ -4209,6 +4213,147 @@ void test_context_bound_concurrent_requests_deliver_to_both_clients() {
          "only editor confirms paste; payload and PRIMARY authority unchanged");
   for (const auto &client : clients)
     xcb_disconnect(client.value);
+}
+
+void test_confirmed_receipt_concurrent_requests_after_deadline() {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  using Access = punto::ClipboardManagerTestAccess;
+  constexpr auto selection = punto::Selection::Clipboard;
+  constexpr std::string_view payload = "confirmed receipt payload";
+  constexpr std::string_view sentinel = "untouched request property";
+  for (const std::string_view scenario :
+       {"lost-primary", "unconfirmed", "confirmed"}) {
+    const bool confirm = scenario != "unconfirmed";
+    const bool deliver = scenario == "confirmed";
+    Connection owner = connect_to();
+    auto manager = Access::make(owner.value, owner.screen);
+    Connection witness = connect_to();
+    Access::attach_witness(*manager, Access::make(witness.value, witness.screen));
+    Connection client = connect_to();
+    const std::array windows{create_window(client.value, client.screen),
+                             create_window(client.value, client.screen)};
+    const auto clipboard = intern_atom(client.value, "CLIPBOARD");
+    const auto utf8 = intern_atom(client.value, "UTF8_STRING");
+    const std::array properties{
+        intern_atom(client.value, "PUNTO_DELIVERED_FIRST"),
+        intern_atom(client.value, "PUNTO_DELIVERED_DEFERRED")};
+    const auto own_primary = [&](xcb_window_t window) {
+      const auto error = xcb_ptr(xcb_request_check(
+          client.value, xcb_set_selection_owner_checked(
+                            client.value, window, XCB_ATOM_PRIMARY,
+                            XCB_CURRENT_TIME)));
+      expect(!error, "process actual PRIMARY ownership change at X server");
+    };
+    const auto client_fence = [&] {
+      auto reply = xcb_ptr(xcb_get_input_focus_reply(
+          client.value, xcb_get_input_focus(client.value), nullptr));
+      expect(reply != nullptr, "client requests reach actual X server");
+    };
+    own_primary(windows[0]);
+    set_active_window(client.value, client.screen, windows[0]);
+    const auto context = manager->get_selection_identity(punto::Selection::Primary);
+    const auto origin = manager->get_selection_identity(selection);
+    expect(context && context->owner == windows[0] && origin,
+           "capture exact PRIMARY context and CLIPBOARD baseline");
+    const auto publication = manager->set_payload_if_owner(
+        selection, *origin, manager->text_payload(payload), Clock::now() + 500ms,
+        false, &*context);
+    expect(publication.completed, "publish exact PRIMARY-bound clipboard bytes");
+    const auto receipt = manager->arm_paste_receipt(
+        selection, Access::resource_client_id(*manager, windows[0]),
+        publication.generation, Clock::now() + 500ms, &*context);
+    expect(receipt.has_value(), "reserve exact same-client paste receipt");
+    const auto receipt_deadline = Clock::now() + 200ms;
+    expect(manager->owns_generation(selection, publication.generation,
+                                    receipt_deadline) &&
+               manager->activate_paste_receipt(*receipt, receipt_deadline,
+                                               receipt_deadline),
+           "activate receipt within its original deadline");
+    using Status = punto::PasteReceiptStatus;
+    if (confirm) {
+      const auto initial = request_selection(client.value, windows[0], *manager,
+                                             clipboard, utf8, properties[0]);
+      expect(Clock::now() < receipt_deadline && initial.property == properties[0] &&
+                 read_property(client.value, windows[0], properties[0], utf8) ==
+                     payload &&
+                 manager->paste_receipt_status(*receipt) == Status::Delivered &&
+                 manager->paste_receipt_request_seq(*receipt) == 1,
+             "same client completes exact delivery before receipt deadline");
+    }
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+      const auto error = xcb_ptr(xcb_request_check(
+          client.value, xcb_change_property_checked(
+                            client.value, XCB_PROP_MODE_REPLACE, windows[i],
+                            properties[i], utf8, 8,
+                            static_cast<std::uint32_t>(sentinel.size()),
+                            sentinel.data())));
+      expect(!error, "install sentinel on both requested properties");
+    }
+    std::this_thread::sleep_until(receipt_deadline);
+    if (scenario == "lost-primary")
+      own_primary(windows[1]);
+    expect(Clock::now() >= receipt_deadline &&
+               manager->paste_receipt_status(*receipt) ==
+                   (confirm ? Status::Delivered : Status::Expired) &&
+               manager->selection_identity_matches(punto::Selection::Primary,
+                                                   *context) ==
+                   (scenario != "lost-primary"),
+           "past original receipt deadline with the expected PRIMARY identity");
+
+    for (std::size_t i = 0; i < windows.size(); ++i)
+      xcb_convert_selection(client.value, windows[i], clipboard, utf8,
+                            properties[i], XCB_CURRENT_TIME);
+    client_fence();
+    std::array<std::optional<xcb_selection_notify_event_t>, 2> responses;
+    const auto collect = [&] {
+      client_fence();
+      while (auto event = xcb_ptr(xcb_poll_for_event(client.value))) {
+        if ((event->response_type & 0x7fU) != XCB_SELECTION_NOTIFY)
+          continue;
+        const auto &notify =
+            *reinterpret_cast<const xcb_selection_notify_event_t *>(event.get());
+        const auto i = notify.requestor == windows[0] ? 0U : 1U;
+        expect(notify.requestor == windows[i] && notify.selection == clipboard &&
+                   notify.target == utf8 && notify.time == XCB_CURRENT_TIME &&
+                   !responses[i],
+               "both same-client conversions have one exact notification");
+        responses[i] = notify;
+      }
+    };
+    expect(manager->pump_events() <= 64, "first pump retains its event budget");
+    collect();
+    const bool second_deferred = Access::deferred_peer_count(*manager) == 1;
+    if (deliver) {
+      expect(responses[0] && responses[0]->property == properties[0] &&
+                 !responses[1] && second_deferred &&
+                 manager->paste_receipt_request_seq(*receipt) == 2,
+             "first late read succeeds and the second is actually deferred");
+    }
+    pump_until(*manager, [&] {
+      collect();
+      return responses[0].has_value() && responses[1].has_value();
+    }, "both late same-client reads finish");
+    const auto sequence = manager->paste_receipt_request_seq(*receipt);
+    std::cerr << "[punto-contract] late_receipt scenario=" << scenario
+              << " first=" << (responses[0]->property == properties[0])
+              << " second=" << (responses[1]->property == properties[1])
+              << " deferred=" << second_deferred << " sequence=" << sequence
+              << '\n';
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+      expect(responses[i]->property ==
+                     (deliver ? properties[i] : xcb_atom_t{XCB_ATOM_NONE}) &&
+                 read_property(client.value, windows[i], properties[i], utf8) ==
+                     (deliver ? payload : sentinel),
+             "both late reads obey receipt authority and preserve exact bytes");
+    }
+    expect(sequence == (deliver ? 3U : confirm ? 1U : 0U) &&
+               manager->paste_receipt_status(*receipt) ==
+                   (confirm ? Status::Delivered : Status::Expired) &&
+               manager->locally_owns_generation(selection, publication.generation),
+           "late reads preserve generation and advance only legitimate receipts");
+    xcb_disconnect(client.value);
+  }
 }
 
 void test_deferred_request_lifetime_and_fresh_recovery() {
@@ -9671,6 +9816,8 @@ int main(int argc, char **argv) {
         test_context_bound_request_flood_does_not_reenter_payload();
       } else if (selected == "receipt-concurrent-clients") {
         test_context_bound_concurrent_requests_deliver_to_both_clients();
+      } else if (selected == "confirmed-receipt-concurrent-after-deadline") {
+        test_confirmed_receipt_concurrent_requests_after_deadline();
       } else if (selected == "deferred-request-lifetime") {
         test_deferred_request_lifetime_and_fresh_recovery();
       } else if (selected == "preexisting-baseline") {
@@ -9911,6 +10058,8 @@ int main(int argc, char **argv) {
         test_context_bound_request_flood_does_not_reenter_payload);
     run("receipt-concurrent-clients",
         test_context_bound_concurrent_requests_deliver_to_both_clients);
+    run("confirmed-receipt-concurrent-after-deadline",
+        test_confirmed_receipt_concurrent_requests_after_deadline);
     run("deferred-request-lifetime",
         test_deferred_request_lifetime_and_fresh_recovery);
     run("disconnect", test_disconnect_is_fail_closed_not_process_fatal);

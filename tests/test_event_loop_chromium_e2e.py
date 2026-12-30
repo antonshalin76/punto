@@ -208,6 +208,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             first_control = '<input id="a" autofocus value="hELLo.">'
         elif self._testMethodName == "test_extensionless_current_word_uses_actual_literal_tab":
             first_control = '<textarea id="a" autofocus>ghbdtn&#9;</textarea>'
+        elif self._testMethodName == "test_extensionless_textarea_selected_tab_and_space_roundtrip":
+            first_control = '<textarea id="a" autofocus>before ghbdtn&#9;vbh after</textarea>'
         elif self._testMethodName in textarea_endings:
             ending = textarea_endings[self._testMethodName]
             first_control = f'<textarea id="a" autofocus>ghbdtn—ghbdtn{ending}</textarea>'
@@ -3863,6 +3865,38 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.dispatches(), 3)
         for key in (gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT):
             self.assertFalse(self.key_is_down(key))
+
+    def test_extensionless_textarea_selected_tab_and_space_roundtrip(self):
+        source = "ghbdtn\tvbh "
+        original = "before " + source + "after"
+        converted = "before привет\tмир after"
+        start = len("before ")
+        end = start + len(source)
+        sibling = ["ghbdtn", 0, 0, "a"]
+        self.set_desktop_layout(0)
+        clipboard = self.plain_clipboard_snapshot()
+        self.xdo("key", "Home", *(["Right"] * start), *(["shift+Right"] * len(source)))
+        self.pump_until(lambda: self.browser_state()[:7] ==
+                        [original, start, end] + sibling,
+                        "exact native textarea selection with an internal Tab and trailing space")
+        self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_PRIMARY) == source,
+                        "PRIMARY contains both words and both separators")
+        self.send_chord((gtk.KEY_LEFTSHIFT,))
+        self.wait_word_dispatches(1, "textarea selection correction")
+        self.pump_until(lambda: self.browser_state()[:7] ==
+                        [converted, end, end] + sibling,
+                        "both words translated while separators and neighbors are preserved")
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assert_paragraph_clipboard_restored(clipboard)
+
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "textarea selection inverse")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "fresh textarea inverse DOM")
+        self.assertEqual(self.browser_state()[:7], [original, end, end] + sibling)
+        self.assertEqual(self.browser_state()[9], [0, 0])
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
 
     def check_extensionless_textarea_em_dash_immediate_undo(self, ending):
         original = "ghbdtn—ghbdtn" + ending

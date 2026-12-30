@@ -346,6 +346,9 @@ private:
     std::optional<std::array<std::uint8_t, 20>> receipt_dispatch_marker;
     std::chrono::steady_clock::time_point receipt_deadline =
         std::chrono::steady_clock::time_point::max();
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    delivery_deadline(std::optional<std::chrono::steady_clock::time_point>
+                          observed_deadline) const noexcept;
     xcb_window_t observed_owner = XCB_WINDOW_NONE;
     xcb_timestamp_t observed_selection_timestamp = XCB_CURRENT_TIME;
     bool baseline_initialized = false;
@@ -376,6 +379,7 @@ private:
     std::uint64_t receipt_id = 0;
     std::optional<SelectionIdentity> primary_context;
     bool credits_receipt = false;
+    std::optional<std::chrono::steady_clock::time_point> receipt_deadline;
     std::chrono::steady_clock::time_point deadline;
     std::uint64_t id = 0;
   };
@@ -388,6 +392,7 @@ private:
     std::uint64_t transfer_id;
     bool transfer_source_bound;
     bool credits_receipt;
+    std::optional<std::chrono::steady_clock::time_point> receipt_deadline;
     std::chrono::steady_clock::time_point deadline;
   };
   struct PublicationProof {
@@ -491,10 +496,15 @@ private:
   event_precedes_publication(const SelectionState &state,
                              std::uint32_t sequence) noexcept;
 
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+  observe_request_receipt_deadline(
+      const SelectionState &state,
+      const xcb_selection_request_event_t &request) const noexcept;
   [[nodiscard]] bool handle_selection_request(
       const xcb_selection_request_event_t &request, std::uint32_t sequence,
-      std::chrono::steady_clock::time_point deadline, bool current = true,
-      bool credits_receipt = true);
+      std::chrono::steady_clock::time_point deadline, bool current,
+      bool credits_receipt,
+      std::optional<std::chrono::steady_clock::time_point> receipt_deadline);
   struct PeerRequest {
     xcb_void_cookie_t cookie;
     std::uint8_t opcode;

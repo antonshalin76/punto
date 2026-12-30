@@ -4133,7 +4133,8 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
   using Clock = std::chrono::steady_clock;
   for (const std::string_view scenario :
        {"cancel-rearm", "deadline", "foreign-receipt-expiry", "new-generation",
-        "foreign-clipboard", "primary-aba", "reopen"}) {
+        "foreign-clipboard", "primary-aba", "foreign-reader-primary-aba",
+        "reopen"}) {
     try {
       Connection owner = connect_to();
       auto manager =
@@ -4141,7 +4142,10 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
       Connection client = connect_to();
       Connection foreign = connect_to();
       const auto foreign_window = create_window(foreign.value, foreign.screen);
-      const bool foreign_reader = scenario == "foreign-receipt-expiry";
+      const bool foreign_expiry = scenario == "foreign-receipt-expiry";
+      const bool foreign_aba = scenario == "foreign-reader-primary-aba";
+      const bool primary_aba = scenario == "primary-aba" || foreign_aba;
+      const bool foreign_reader = foreign_expiry || foreign_aba;
       const std::array<xcb_connection_t *, 2> requesters{
           client.value, foreign_reader ? foreign.value : client.value};
       const std::array<xcb_window_t, 2> windows{
@@ -4192,7 +4196,7 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
               utf8, 8, static_cast<std::uint32_t>(sentinel.size()),
               sentinel.data())));
       expect(!error, "install deferred property write sentinel");
-      const auto deadline = Clock::now() + (foreign_reader ? 20ms : 1000ms);
+      const auto deadline = Clock::now() + (foreign_expiry ? 20ms : 1000ms);
       manager->activate_paste_receipt(*receipt, deadline);
       for (std::size_t index = 0; index < windows.size(); ++index) {
         xcb_convert_selection(requesters[index], windows[index], clipboard,
@@ -4240,7 +4244,7 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
                      generation,
              "one public pump delivers first request and leaves second "
              "actually deferred");
-      if (foreign_reader)
+      if (foreign_expiry)
         expect(Clock::now() < deadline,
                "ordinary reader is deferred before receipt authority expires");
 
@@ -4251,7 +4255,7 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
         // Context-free rearm does not pump away the old request before R2
         // exists.
         fresh_receipt = manager->arm_paste_receipt(punto::Selection::Clipboard);
-      } else if (scenario == "deadline" || foreign_reader) {
+      } else if (scenario == "deadline" || foreign_expiry) {
         // Cross the captured bound, not an arbitrary application settle delay.
         std::this_thread::sleep_until(deadline + 1ms);
       } else if (scenario == "new-generation") {
@@ -4263,7 +4267,7 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
         fresh_receipt = manager->arm_paste_receipt(punto::Selection::Clipboard);
       } else if (scenario == "foreign-clipboard") {
         own(foreign.value, foreign_window, clipboard);
-      } else if (scenario == "primary-aba") {
+      } else if (primary_aba) {
         own(foreign.value, foreign_window, XCB_ATOM_PRIMARY);
         own(client.value, windows[0], XCB_ATOM_PRIMARY);
       } else {
@@ -4318,7 +4322,7 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
               manager->paste_receipt_status(*receipt) ==
                       punto::PasteReceiptStatus::Delivered &&
                   manager->paste_receipt_request_seq(*receipt) == 1,
-              "ordinary peer expiry does not erase first completed delivery");
+              "ordinary peer refusal does not erase first completed delivery");
       } else {
         (void)manager->pump_events();
         collect();
@@ -4360,7 +4364,7 @@ void test_deferred_request_lifetime_and_fresh_recovery() {
                "fresh explicit publication after foreign owner releases");
         expected_payload = fresh_payload;
       }
-      if (scenario == "primary-aba") {
+      if (primary_aba) {
         const auto changed =
             manager->get_selection_identity(punto::Selection::Primary);
         expect(changed && changed->owner == context->owner &&

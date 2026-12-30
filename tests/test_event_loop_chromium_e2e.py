@@ -149,7 +149,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 prefix = ("before AFTER" if self._testMethodName.endswith("_replay_moves")
                           else "before ")
                 suffix = ("" if (("em_dash_trimmed_space" in self._testMethodName and
-                                  not self._testMethodName.endswith("_interior")) or
+                                  not self._testMethodName.endswith(("_interior", "_interior_verbatim"))) or
                                  "current_word_double_space" in self._testMethodName)
                           else "after" if ("em_dash_trimmed_space" in self._testMethodName or
                                            "multiline_phrase_single_space" in self._testMethodName)
@@ -1501,36 +1501,69 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(state[3:7], sibling_before)
         self.assertEqual(self.output_count(gtk.KEY_Z, 2), 0)
 
-    def check_paragraph_em_dash_trimmed_space_interior(self, *, selected):
-        original, start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
+    def check_paragraph_em_dash_trimmed_space_interior(self, *, selected, trims_space):
+        original, _start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
             selected=selected
         )
-        attempts = self.word_edit_attempts()
+        expected = "before привет—привет after"
         diag = len(self.full_diagnostic())
         self.send_chord((gtk.KEY_LEFTSHIFT,) if selected else ())
-        self.pump_until(
-            lambda: self.word_edit_attempts() > attempts,
-            "interior em-dash trimmed-space operation resolved",
+        self.wait_word_dispatches(
+            1, "interior em-dash Shift+Pause dispatch" if selected
+            else "interior em-dash Pause dispatch",
         )
-        self.wait_for_fresh_dom(self.browser_state()[-1],
-                                "fresh DOM after interior em-dash refusal")
-        expected_bounds = [original, start, end] if selected else [original, end, end]
-        self.assertEqual(self.browser_state()[:3], expected_bounds)
-        self.assertEqual(self.dispatches(), 0)
+        self.pump_until(
+            lambda: self.browser_state()[:3] == [expected, end, end],
+            "conversion preserves the interior space, following word and caret",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1], "fresh DOM after interior conversion")
+        self.assertEqual(self.browser_state()[:3], [expected, end, end])
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.desktop_source_role(), 1)
+        self.assertEqual(
+            [line for line in self.full_diagnostic()[diag:].splitlines()
+             if line.startswith("[punto-e2e] trimmed_space_repair ")],
+            ["[punto-e2e] trimmed_space_repair status=0 sent=1 reason=sent"]
+            if trims_space else [],
+        )
+        self.assert_paragraph_clipboard_restored(clipboard)
+
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "interior em-dash inverse dispatch")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == [original, end, end],
+            "undo restores original text, space, following word and caret",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1], "fresh DOM after interior undo")
+        self.assertEqual(self.browser_state()[:3], [original, end, end])
         self.assertEqual(self.keyboard_group(), 0)
         self.assertEqual(self.desktop_source_role(), 0)
-        self.assertNotIn("clipboard_publish generation=", self.full_diagnostic()[diag:])
-        self.assert_paragraph_clipboard_restored(clipboard)
+        restored = self.assert_paragraph_clipboard_restored(clipboard)
+        self.harness.type_word("f")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == [original[:end] + "f" + original[end:], end + 1, end + 1],
+            "next physical key uses restored layout at the interior caret",
+        )
+        self.assertEqual(self.plain_clipboard_snapshot(), restored)
+        self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+        self.assertEqual(self.dispatches(), 2)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
-        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+        for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
         self.assertIsNone(self.harness.process.poll())
 
     def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior(self):
-        self.check_paragraph_em_dash_trimmed_space_interior(selected=False)
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=False, trims_space=True)
 
     def test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior(self):
-        self.check_paragraph_em_dash_trimmed_space_interior(selected=True)
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=True)
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior_verbatim(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=False, trims_space=False)
+
+    def test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior_verbatim(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=False)
 
     def check_paragraph_em_dash_trimmed_space_immediate_undo(
         self, *, fail_xinput_version=False,

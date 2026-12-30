@@ -1104,7 +1104,13 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     }
     const bool word = request.scope == AccessibleScope::Word;
     const bool terminal = request.scope == AccessibleScope::Terminal;
-    const bool inserted_body = request.scope == AccessibleScope::InsertedBody;
+    const bool legacy_inserted_body =
+        request.scope == AccessibleScope::InsertedBody;
+    const bool inserted_body =
+        legacy_inserted_body ||
+        (request.scope == AccessibleScope::TypingPosition &&
+         request.include_typing_span && request.expected_range &&
+         request.expected_range->start < request.expected_range->end);
     if (terminal &&
         (!request.expected_range || request.expected_range->start != 0 ||
          request.expected_range->end <= 0 ||
@@ -1122,8 +1128,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
          request.expected_range->end - request.expected_range->start >
              kAccessibleWordSelectionCharacters ||
          request.expected_range->sha256.empty() || before.selections != 0 ||
-         before.start != before.caret || before.end != before.caret ||
-         before.caret != before.count ||
+         !collapsed_typing_meta(before) ||
+         (legacy_inserted_body && before.caret != before.count) ||
          before.caret != request.expected_range->end ||
          epoch != state->epoch || focus != state->focus_generation ||
          range != state->range_generation || !state->ready ||

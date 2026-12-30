@@ -539,7 +539,8 @@ EventLoop::CapturedEvent EventLoop::capture_event(
       if (word_editor_) {
         if (macro_active_)
           origin.editor_token = word_editor_->active_editor_token();
-        else if (pending_paste)
+        // A new macro waiting for retirement has not observed its own editor yet.
+        if (origin.editor_token.empty() && pending_paste)
           origin.editor_token = pending_paste_editor_token_;
         if (!origin.editor_token.empty())
           origin.selection = word_editor_->selection_origin(deadline);
@@ -3309,7 +3310,8 @@ void EventLoop::complete_word_edit(const WordEditRequest &request,
   if (outcome.status != WordEditStatus::Dispatched)
     return;
   ++word_dispatches_;
-  if (undo && exact_inverse && !learned_word.empty() && undo_detector_)
+  if (undo && exact_inverse && !outcome.unverified_paste_extent &&
+      !learned_word.empty() && undo_detector_)
     undo_detector_->add_exclusion(std::string{learned_word});
   if (sound_manager_ && current_layout_ != layout_before_edit)
     sound_manager_->play_for_layout(current_layout_);
@@ -3545,9 +3547,8 @@ void EventLoop::process_pending_word_edit() {
   complete_word_edit(request, outcome, undo, corrected_task,
                      corrected_original_key, exact_inverse, learned_word);
   if (outcome.status == WordEditStatus::Dispatched &&
-      outcome.trimmed_space_unrepaired) {
-    // The trailing space was trimmed and not repaired; drop buffered separator
-    // history while keeping any newly bound undo for the shorter body.
+      (outcome.trimmed_space_unrepaired || outcome.unverified_paste_extent)) {
+    // A proven short body can still authorize undo without separator history.
     clear_word_history();
     buffer_.reset_all();
   } else if (outcome.status == WordEditStatus::Dispatched &&

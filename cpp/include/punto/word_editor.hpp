@@ -121,11 +121,12 @@ struct WordEditOutcome {
   bool allow_native_undo_fallback = false;
   // True only when a non-terminal Selection* edit completed via a single paste.
   bool single_paste_selection = false;
-  // True when optional repair queued a trailing Space, including uncertain ACK.
+  // True when a verified short paste was completed by a trailing Space.
   bool repaired_trimmed_space = false;
-  // True when a short-by-one trimEnd paste did not submit separate Space.
-  // replacement_position is bound only when fresh body proof authorizes inverse.
+  // True when a verified short paste remained one Space short.
   bool trimmed_space_unrepaired = false;
+  // Delivery was observed but the resulting span could not authorize history.
+  bool unverified_paste_extent = false;
 };
 
 // Bounded X11 executor. Dispatched means the server accepted the

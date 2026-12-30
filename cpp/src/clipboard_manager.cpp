@@ -1342,8 +1342,6 @@ bool ClipboardManager::handle_selection_request(
 #endif
 
   if (state->armed_receipt_id != 0 &&
-      resource_client_id(request.requestor) ==
-          state->expected_requestor_client &&
       state->receipt_context_owner != XCB_WINDOW_NONE) {
     const SelectionRead expected_context{
         "", state->receipt_context_owner, state->receipt_context_timestamp,

@@ -7494,11 +7494,23 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "case correction leaves caret after replacement")
 
     def test_selection_case_replay_stops_after_external_select_all(self) -> None:
+        self.check_selection_case_replay_interruption(click=False)
+
+    def test_selection_case_replay_stops_after_same_position_click(self) -> None:
+        self.check_selection_case_replay_interruption(click=True)
+
+    def check_selection_case_replay_interruption(self, *, click: bool) -> None:
         self.prepare_word_editor()
         self.entry.set_text("before AB after")
         self.entry.select_region(7, 9)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "AB",
                         "initial selection for direct case replay")
+        if click:
+            x, y = self.entry.translate_coordinates(
+                self.window, 15, self.entry.get_allocated_height() // 2)
+            self.xdo("mousemove", "--window", str(self.window.get_window().get_xid()),
+                     str(x), str(y))
+            pointer = self.pointer_position()
         arm = pathlib.Path("/run/punto-e2e-arm-replay-ack")
         held = pathlib.Path("/run/punto-e2e-replay-ack-held")
         release = pathlib.Path("/run/punto-e2e-release-replay-ack")
@@ -7512,14 +7524,22 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.pump_until(held.exists, "replay acknowledgment held after first stroke")
             self.pump_until(lambda: self.entry.get_text() == partial,
                             "first replay letter visible with surrounding text")
-            self.xdo("key", "--delay", "0", "ctrl+a")
-            self.pump_until(lambda: self.entry.get_selection_bounds() == (0, len(partial)),
-                            "external Ctrl+A selects the whole entry before the second stroke")
-            self.assertFalse(self.key_is_down(KEY_LEFTCTRL))
+            if click:
+                self.assertEqual(self.entry.get_position(), 8)
+                self.xdo("mousedown", "1", "mouseup", "1")
+                self.assertEqual(self.pointer_position(), pointer)
+            else:
+                self.xdo("key", "--delay", "0", "ctrl+a")
+                self.pump_until(lambda: self.entry.get_selection_bounds() == (0, len(partial)),
+                                "external Ctrl+A selects the whole entry before the second stroke")
+                self.assertFalse(self.key_is_down(KEY_LEFTCTRL))
         finally:
             release.touch(mode=0o600, exist_ok=True)
         self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
                         "interrupted case replay settled")
+        if click:
+            self.pump_until(lambda: self.entry.get_position() < 6,
+                            "same-position click moves the caret before the replayed range")
         self.assertEqual(self.entry.get_text(), partial)
         self.assertFalse(any(phase == "press" and key in {"b", "B"}
                              for phase, key, _ in self.key_events))
@@ -12399,7 +12419,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def check_vte_selection_late_receipt(
         self, *, switch_pane: bool, during_paste: bool = False,
-        past_busy_budget: bool = False,
+        past_busy_budget: bool = False, probe_foreign_reader: bool = False,
         change_primary: Literal["before_press", "after_press"] | None = None,
     ) -> None:
         other = Vte.Terminal()
@@ -12476,6 +12496,17 @@ class EventLoopGtkE2E(unittest.TestCase):
             # Keep the original clipboard receipt open beyond the old 500 ms edit block.
             self.pump_for(.7)
             self.assertNotIn("aBc", terminal.get_text_format(Vte.Format.TEXT))
+        if probe_foreign_reader:
+            if change_primary == "after_press":
+                with self.assertRaisesRegex(AssertionError, "not available"):
+                    self.external_selection_text()
+            else:
+                self.assertEqual(self.external_selection_text(), "aBc")
+                # A credited transfer would restore the clipboard after 250 ms of quiet.
+                self.pump_for(0.35)
+                self.assertEqual(self.external_selection_text(), "aBc")
+            self.assertEqual(dispatch_attempts(), 1)
+            self.assertEqual(terminal.get_text_format(Vte.Format.TEXT), terminal_before)
         terminal.paste_clipboard()
         if not change_primary:
             self.pump_until(
@@ -12565,10 +12596,11 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.check_vte_selection_late_receipt(switch_pane=True)
 
     def test_vte_selection_late_receipt_same_pane_completes(self) -> None:
-        self.check_vte_selection_late_receipt(switch_pane=False)
+        self.check_vte_selection_late_receipt(switch_pane=False, probe_foreign_reader=True)
 
     def test_vte_selection_late_receipt_refuses_changed_primary(self) -> None:
-        self.check_vte_selection_late_receipt(switch_pane=False, change_primary="after_press")
+        self.check_vte_selection_late_receipt(
+            switch_pane=False, change_primary="after_press", probe_foreign_reader=True)
 
     def test_vte_selection_late_receipt_accepts_fresh_primary(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=False, change_primary="before_press")

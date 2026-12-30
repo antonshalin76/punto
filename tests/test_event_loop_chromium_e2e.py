@@ -67,6 +67,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "test_extensionless_current_en_word_with_ru_desktop": "ghbdtn",
             "test_current_word_whitespace_boundary_layout": "before ghbdtn-ghbdtn",
             "test_current_word_long_plain_layout_immediate_undo": "before " + "ghbdtn" * 12,
+            "test_extensionless_selection_case_reselects_after_first_stroke": "before AB after",
+            "test_extensionless_current_word_case_reselects_after_first_stroke": "before AB after",
             "test_extensionless_selected_ru_word_with_en_desktop": "привет",
             "test_extensionless_selected_en_word_with_ru_desktop": "ghbdtn",
             "test_selected_primary_punctuation_key_levels": "бБюЮжЖэЭхХъЪёЁ",
@@ -132,7 +134,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 contents = '<div><b>before </b><span>ghbdtn—ghbdtn \t</span><i> after</i></div>'
             elif single_final_tab:
                 self.contenteditable_source = ("before ", "ghbdtn—ghbdtn\t", " after")
-                contents = '<div><b>before </b><span>ghbdtn—ghbdtn\t</span><i> after</i></div>'
+                contents = '<b>before </b><span>ghbdtn—ghbdtn\t</span><i> after</i>'
+                if self.contenteditable_paragraphs:
+                    contents = '<div>' + contents + '</div>'
             elif self.contenteditable_paragraphs:
                 source = ("привет мир\nкак дела" if "translit" in self._testMethodName else
                           "hELLo wORld\nmIXed cASe" if "case" in self._testMethodName else
@@ -204,6 +208,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         cleanup_script = ""
         cleanup_state = ""
         mutation_state = ""
+        if self._testMethodName.endswith("_case_reselects_after_first_stroke"):
+            cleanup_script = 'a.addEventListener("input",()=>a.select(),{once:true});'
         if self._testMethodName == "test_manual_word_after_delayed_last_character":
             cleanup_script = (
                 'a.addEventListener("keydown",e=>{if(e.code==="KeyN"){'
@@ -1335,11 +1341,25 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "correction leaves the excluded tab and following word in place",
         )
         self.assert_paragraph_clipboard_restored(clipboard)
+        if not selected and not self.contenteditable_paragraphs:
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+            self.wait_word_dispatches(2, "inverse of the inline word")
+            self.pump_until(
+                lambda: self.browser_state()[:3] == [original, end - 1, end - 1],
+                "inverse leaves the tab and following word intact",
+            )
+            self.assert_paragraph_clipboard_restored(clipboard)
 
     def test_contenteditable_paragraph_current_word_em_dash_single_tab_refuses(self):
         self.check_paragraph_em_dash_single_tab_refuses(selected=False)
 
     def test_contenteditable_paragraph_selection_em_dash_single_tab_refuses(self):
+        self.check_paragraph_em_dash_single_tab_refuses(selected=True)
+
+    def test_contenteditable_inline_current_word_em_dash_single_tab_refuses(self):
+        self.check_paragraph_em_dash_single_tab_refuses(selected=False)
+
+    def test_contenteditable_inline_selection_em_dash_single_tab_refuses(self):
         self.check_paragraph_em_dash_single_tab_refuses(selected=True)
 
     def assert_paragraph_em_dash_trimmed_space_double_undo(self, original, end, clipboard):
@@ -4110,6 +4130,53 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_extensionless_maximum_word_remains_eligible(self):
         self.assert_native_current_word_case("a" * 128, "A" * 128)
+
+    def check_extensionless_case_reselects_after_first_stroke(self, *, selected):
+        modifiers = (gtk.KEY_LEFTALT,) if selected else (gtk.KEY_LEFTCTRL,)
+        clipboard = self.plain_clipboard_snapshot()
+        self.xdo("key", "Home", *(["Right"] * (7 if selected else 9)))
+        if selected:
+            self.xdo("key", "shift+Right", "shift+Right")
+        self.pump_until(
+            lambda: self.browser_state()[:3] ==
+            ["before AB after", 7 if selected else 9, 9],
+            "initial case correction range",
+        )
+        diag = len(self.full_diagnostic())
+        self.send_chord(modifiers)
+        stage = "selection_replay" if selected else "replacement_replay"
+        self.pump_until(
+            lambda: f"Word edit dispatch status=3 rejection_stage={stage}" in
+            self.full_diagnostic()[diag:],
+            "first input handler redirects the remaining case replay",
+        )
+        self.wait_for_fresh_dom(self.browser_state()[-1], "DOM after replay interruption")
+        self.assertEqual(self.browser_state()[:7],
+                         ["before a after", 0, 14, "ghbdtn", 0, 0, "a"])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+
+        self.xdo("key", "Home", *(["Right"] * (7 if selected else 8)))
+        if selected:
+            self.xdo("key", "shift+Right")
+        self.pump_until(
+            lambda: self.browser_state()[:3] ==
+            ["before a after", 7 if selected else 8, 8],
+            "fresh range after the one-shot input handler",
+        )
+        self.send_chord(modifiers)
+        self.wait_word_dispatches(1, "new case correction after interrupted replay")
+        self.pump_until(
+            lambda: self.browser_state()[:3] == ["before A after", 8, 8],
+            "fresh correction preserves both neighboring words",
+        )
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+
+    def test_extensionless_selection_case_reselects_after_first_stroke(self):
+        self.check_extensionless_case_reselects_after_first_stroke(selected=True)
+
+    def test_extensionless_current_word_case_reselects_after_first_stroke(self):
+        self.check_extensionless_case_reselects_after_first_stroke(selected=False)
 
     def test_extensionless_selection_case_long_replay(self):
         source, expected = "a" * 128, "A" * 128

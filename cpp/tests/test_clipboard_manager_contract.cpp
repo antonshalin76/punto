@@ -3957,13 +3957,22 @@ void test_context_bound_concurrent_requests_deliver_to_both_clients() {
   // Two requests leave one for the final identity fence: the preliminary pump
   // can serve only one. Peer replies are collected without another manager
   // pump.
-  for (const bool replace_primary : {true, false}) {
+  for (const auto &[bind_publication, replace_primary] :
+       {std::pair{false, true}, std::pair{false, false}, std::pair{true, true},
+        std::pair{true, false}}) {
     Connection publisher = connect_to();
     auto candidate = punto::ClipboardManagerTestAccess::make(publisher.value,
                                                              publisher.screen);
+    if (bind_publication) {
+      auto witness = connect_to();
+      punto::ClipboardManagerTestAccess::attach_witness(
+          *candidate, punto::ClipboardManagerTestAccess::make(witness.value,
+                                                              witness.screen));
+    }
     Connection editor = connect_to();
     const auto editor_window = create_window(editor.value, editor.screen);
-    const std::array<Connection, 2> readers{connect_to(), connect_to()};
+    const std::array<Connection, 2> readers{
+        connect_to(), bind_publication ? editor : connect_to()};
     const std::array<xcb_window_t, 2> reader_windows{
         create_window(readers[0].value, readers[0].screen),
         create_window(readers[1].value, readers[1].screen)};
@@ -3985,6 +3994,19 @@ void test_context_bound_concurrent_requests_deliver_to_both_clients() {
         candidate->get_selection_identity(punto::Selection::Primary);
     expect(original && original->owner == editor_window,
            "capture exact original PRIMARY before queued readers");
+    if (bind_publication) {
+      const auto baseline =
+          candidate->get_selection_identity(punto::Selection::Clipboard);
+      expect(baseline && candidate
+                             ->set_payload_if_owner(
+                                 punto::Selection::Clipboard, *baseline,
+                                 candidate->text_payload("pre-arm payload"),
+                                 std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds{500},
+                                 false, &*original)
+                             .completed,
+             "publish through production PRIMARY-bound entry point");
+    }
     const auto generation =
         candidate->selection_generation(punto::Selection::Clipboard);
     const auto request_sequence =
@@ -4008,35 +4030,52 @@ void test_context_bound_concurrent_requests_deliver_to_both_clients() {
     }
     const auto started = std::chrono::steady_clock::now();
     const auto armed =
-        candidate->arm_paste_receipt(punto::Selection::Clipboard, *original);
+        bind_publication
+            ? candidate->arm_paste_receipt(
+                  punto::Selection::Clipboard,
+                  punto::ClipboardManagerTestAccess::resource_client_id(
+                      *candidate, editor_window),
+                  generation, started + std::chrono::milliseconds{500},
+                  &*original)
+            : candidate->arm_paste_receipt(punto::Selection::Clipboard,
+                                           *original);
     const auto serviced =
         candidate->selection_request_seq(punto::Selection::Clipboard) -
         request_sequence;
-    std::cerr << "[punto-contract] prearm_peer_fence replaced_primary="
-              << replace_primary << " request_delta=" << serviced
+    std::cerr << "[punto-contract] prearm_peer_fence bound=" << bind_publication
+              << " replaced_primary=" << replace_primary
+              << " request_delta=" << serviced
               << " receipt=" << armed.has_value() << '\n';
-    expect(
-        serviced == 2,
-        "arm itself serves both real requests across the final identity fence");
+    const bool deny_payload = bind_publication && replace_primary;
+    expect(serviced == (deny_payload ? 0U : 2U),
+           "arm serves exactly the current real requests across the identity "
+           "fence");
     expect(std::chrono::steady_clock::now() - started <
                std::chrono::milliseconds{500},
            "pre-arm request service retains the original operation budget");
     std::array<std::size_t, 2> responses{};
     for (std::size_t index = 0; index < readers.size(); ++index) {
-      while (auto event = xcb_ptr(xcb_poll_for_event(readers[index].value))) {
-        if ((event->response_type & 0x7fU) != XCB_SELECTION_NOTIFY)
-          continue;
-        const auto &notify =
-            *reinterpret_cast<xcb_selection_notify_event_t *>(event.get());
+      const auto check_reply = [&](const xcb_selection_notify_event_t &notify) {
         ++responses[index];
         expect(notify.requestor == reader_windows[index] &&
                    notify.selection == clipboard_atom &&
                    notify.target == utf8_atom &&
-                   notify.property == properties[index] &&
-                   read_property(readers[index].value, reader_windows[index],
-                                 properties[index],
-                                 utf8_atom) == "pre-arm payload",
-               "ordinary pre-arm reader receives exact real payload and reply");
+                   notify.property == (deny_payload ? xcb_atom_t{XCB_ATOM_NONE}
+                                                    : properties[index]),
+               "pre-arm reader receives exact conversion status");
+        if (!deny_payload) {
+          expect(read_property(readers[index].value, reader_windows[index],
+                               properties[index],
+                               utf8_atom) == "pre-arm payload",
+                 "ordinary pre-arm reader receives exact published bytes");
+        }
+      };
+      if (deny_payload)
+        check_reply(await_selection_notify(readers[index].value, *candidate));
+      while (auto event = xcb_ptr(xcb_poll_for_event(readers[index].value))) {
+        if ((event->response_type & 0x7fU) == XCB_SELECTION_NOTIFY)
+          check_reply(
+              *reinterpret_cast<xcb_selection_notify_event_t *>(event.get()));
       }
     }
     expect(responses == std::array<std::size_t, 2>{1, 1},
@@ -4065,10 +4104,25 @@ void test_context_bound_concurrent_requests_deliver_to_both_clients() {
                   punto::PasteReceiptStatus::Pending &&
               candidate->paste_receipt_request_seq(*armed) == 0,
           "unchanged PRIMARY admits a pending receipt after ordinary readers");
+      if (bind_publication) {
+        expect(candidate->activate_paste_receipt(
+                   *armed,
+                   std::chrono::steady_clock::now() + std::chrono::seconds{1},
+                   started + std::chrono::milliseconds{500}) &&
+                   candidate->paste_receipt_request_seq(*armed) == 0,
+               "dispatch grants no credit to the earlier same-client read");
+        const auto delivered =
+            request_selection(editor.value, reader_windows[1], *candidate,
+                              clipboard_atom, utf8_atom, properties[1]);
+        expect(delivered.property == properties[1] &&
+                   candidate->paste_receipt_request_seq(*armed) == 1,
+               "only the new matching client read earns receipt credit");
+      }
     }
-    xcb_disconnect(editor.value);
     for (const auto &reader : readers)
-      xcb_disconnect(reader.value);
+      if (reader.value != editor.value)
+        xcb_disconnect(reader.value);
+    xcb_disconnect(editor.value);
   }
   Connection owner = connect_to();
   auto manager =

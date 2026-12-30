@@ -30,7 +30,8 @@ enum class AccessibleScope {
   Word = 3,
   Terminal = 4,
   InsertedBody = 5,
-  TypingPosition = 6
+  TypingPosition = 6,
+  PlainSelection = 7
 };
 
 struct AccessibleRange {

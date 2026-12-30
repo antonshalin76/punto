@@ -735,13 +735,15 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
     const std::optional<AccessibleRange> &expected_range, AccessibleScope scope,
     bool preparation, TerminalPeer *terminal_peer) {
   const auto started = Clock::now();
-  const bool selection = scope == AccessibleScope::Selection;
-  const bool selection_position = selection;
+  const bool selection_position = scope == AccessibleScope::Selection;
+  const bool plain_selection = scope == AccessibleScope::PlainSelection;
+  const bool selection = selection_position || plain_selection;
   const bool word = scope == AccessibleScope::Word;
   const bool terminal = scope == AccessibleScope::Terminal;
   const bool inserted_body = scope == AccessibleScope::InsertedBody;
   const bool typing_position = scope == AccessibleScope::TypingPosition;
   if (provider_pid == 0 || started >= hard_deadline ||
+      (plain_selection && (expected_token.empty() || expected_range)) ||
       (scope == AccessibleScope::Child && expected_range) ||
       (preparation &&
        (scope != AccessibleScope::Child || !expected_token.empty())) ||
@@ -850,7 +852,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   if (terminal_peer != nullptr && Clock::now() >= deadline)
     return fail();
   PendingCall<EditorReply> call;
-  call.scope = scope;
+  call.scope = selection ? AccessibleScope::Selection : scope;
   call.selection_position = selection_position;
   sd_bus_slot *raw_slot = nullptr;
   if (sd_bus_call_async(bus, &raw_slot, message.get(), editor_callback, &call,

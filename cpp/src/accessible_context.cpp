@@ -1290,7 +1290,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
               self->observation.selection_start_offset = before.start;
             }
           }
-          self->metadata(
+          const auto verify_metadata = [self, before] {
+            self->metadata(
               [self, before](Meta after) {
                 if (!(before == after)) {
                   if (self->pinned_meta &&
@@ -1327,7 +1328,51 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                         self->finish(AccessibleStatus::Stale);
                     });
               },
-              self->word_block);
+                self->word_block);
+          };
+          // A token-bound selection read without a position asks about the
+          // flat selection itself. Range observation must work even when the
+          // paste is unsafe: it also proves which selection we may collapse.
+          if (self->request.scope == AccessibleScope::Selection &&
+              !self->request.include_selection_position &&
+              !self->request.expected_token.empty() &&
+              !self->request.expected_range && self->word_block.empty() &&
+              bytes > 0 && g_utf8_validate(text, -1, nullptr)) {
+            const auto *last = g_utf8_find_prev_char(text, text + bytes);
+            const auto *previous =
+                last ? g_utf8_find_prev_char(text, last) : nullptr;
+            const bool unproved_tail =
+                last && g_unichar_isspace(g_utf8_get_char(last)) &&
+                (*last != ' ' ||
+                 (previous && g_unichar_isspace(g_utf8_get_char(previous))));
+            if (unproved_tail) {
+              // A flat Text object can be an inline contenteditable.
+              self->call(
+                  self->state->bus, self->observation.provider,
+                  self->observation.object.c_str(), kAccessible,
+                  "GetAttributes", nullptr, "(a{ss})",
+                  [self, verify_metadata](GVariant *value) {
+                    auto *attributes = g_variant_get_child_value(value, 0);
+                    const gchar *tag = nullptr;
+                    const gchar *toolkit = nullptr;
+                    const bool plain =
+                        g_variant_lookup(attributes, "tag", "&s", &tag)
+                            ? (std::string_view{tag} == "input" ||
+                               std::string_view{tag} == "textarea")
+                            : g_variant_lookup(attributes, "toolkit", "&s",
+                                               &toolkit) &&
+                                  (std::string_view{toolkit} == "gtk" ||
+                                   std::string_view{toolkit} == "Qt");
+                    g_variant_unref(attributes);
+                    if (plain)
+                      verify_metadata();
+                    else
+                      self->finish(AccessibleStatus::Stale);
+                  });
+              return;
+            }
+          }
+          verify_metadata();
         });
   }
 

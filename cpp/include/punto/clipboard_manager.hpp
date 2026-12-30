@@ -456,6 +456,8 @@ private:
       RequestScan requests = RequestScan::Yield);
   [[nodiscard]] std::size_t
   pump_events_until(std::chrono::steady_clock::time_point operation_deadline);
+  [[nodiscard]] bool
+  finish_deferred_peer_events(std::chrono::steady_clock::time_point deadline);
   void service_deferred_peer_event(
       std::chrono::steady_clock::time_point operation_deadline);
   [[nodiscard]] bool

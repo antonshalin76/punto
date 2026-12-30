@@ -904,6 +904,14 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
       resource_client_id(primary_context->owner) != *expected_client) {
     return std::nullopt;
   }
+  const bool owns_event_budget = primary_context && !event_budget_;
+  if (owns_event_budget)
+    event_budget_ = kPumpEventBudget;
+  const auto reset_budget = [&](std::optional<std::size_t> *) {
+    event_budget_.reset();
+  };
+  const std::unique_ptr<std::optional<std::size_t>, decltype(reset_budget)>
+      budget_scope{owns_event_budget ? &event_budget_ : nullptr, reset_budget};
   const auto active = active_window(deadline);
   if (!active) {
     return std::nullopt;
@@ -918,8 +926,12 @@ std::optional<PasteReceiptToken> ClipboardManager::arm_paste_receipt_impl(
         resource_client_id(primary_context->owner) != active_client) {
       return std::nullopt;
     }
+    // The source fence can defer conversions behind its first reader. Finish
+    // them under their captured receipt before arming changes that authority.
     if (!selection_identity_matches(Selection::Primary, *primary_context,
-                                    deadline)) {
+                                    deadline) ||
+        !finish_deferred_peer_events(deadline) || !event_budget_available() ||
+        !observed_identity_matches(Selection::Primary, *primary_context)) {
       return std::nullopt;
     }
   } else if (expected_generation) {
@@ -1862,6 +1874,16 @@ std::size_t ClipboardManager::pump_events_until(
     }
   }
   return processed;
+}
+
+bool ClipboardManager::finish_deferred_peer_events(
+    std::chrono::steady_clock::time_point deadline) {
+  while (!deferred_peer_events_.empty() && !handling_selection_request_ &&
+         connection_healthy() && event_budget_available() &&
+         std::chrono::steady_clock::now() < deadline) {
+    service_deferred_peer_event(deadline);
+  }
+  return deferred_peer_events_.empty();
 }
 
 void ClipboardManager::service_deferred_peer_event(
@@ -2957,12 +2979,7 @@ bool ClipboardManager::publish_payload(
     for (;;) {
       // A peer's identity fence may defer another old-generation read. Finish
       // those admitted requests before reacquiring the publication guard.
-      while (!deferred_peer_events_.empty() && !handling_selection_request_ &&
-             connection_healthy() && event_budget_available() &&
-             std::chrono::steady_clock::now() < deadline) {
-        service_deferred_peer_event(deadline);
-      }
-      if (!deferred_peer_events_.empty() || !connection_healthy() ||
+      if (!finish_deferred_peer_events(deadline) || !connection_healthy() ||
           !current_connection(*expected) ||
           (pinned_primary &&
            !observed_identity_matches(Selection::Primary,

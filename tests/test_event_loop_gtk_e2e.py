@@ -8079,6 +8079,22 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_paused_driver_during_pending_paste_restores_clipboard_and_recovers(
         self,
     ) -> None:
+        self.check_paused_clipboard_restore(drop_timestamp=False)
+
+    def test_paused_restore_lost_timestamp_allows_next_selection(self) -> None:
+        self.check_paused_clipboard_restore(drop_timestamp=True)
+
+    def test_paused_restore_lost_timestamp_preserves_new_copy(self) -> None:
+        self.check_paused_clipboard_restore(drop_timestamp=True, new_copy=True)
+
+    def check_paused_clipboard_restore(
+        self, *, drop_timestamp: bool, new_copy: bool = False
+    ) -> None:
+        drop = pathlib.Path("/run/punto-e2e-drop-rollback-timestamp")
+        dropped = pathlib.Path("/run/punto-e2e-rollback-timestamp-dropped")
+        for marker in (drop, dropped):
+            self.addCleanup(marker.unlink, missing_ok=True)
+
         def hold_driver() -> None:
             pid = self.harness.process.pid
             os.kill(pid, signal.SIGSTOP)
@@ -8086,14 +8102,28 @@ class EventLoopGtkE2E(unittest.TestCase):
                 self.assertNotIn("Word edit dispatch status=", self.harness.diagnostic())
                 self.pump_for(3.25)
                 self.assertNotIn("Word edit dispatch status=", self.harness.diagnostic())
+                if drop_timestamp:
+                    drop.touch(mode=0o600, exist_ok=False)
             finally:
                 os.kill(pid, signal.SIGCONT)
 
         self.delay_selection_paste(after_intercept=hold_driver)
+        expected = "startup clipboard baseline"
+        if drop_timestamp:
+            self.pump_until(dropped.exists, "restore missed the server timestamp")
+            if new_copy:
+                expected = "new user copy"
+                self.set_selection(Gdk.SELECTION_CLIPBOARD, expected)
+            self.entry.select_region(0, 0)
+            self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) != PASTE_CASE_SOURCE,
+                            "old selection released")
+            self.entry.select_region(*PASTE_CASE_BOUNDS)
+            self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == PASTE_CASE_SOURCE,
+                            "new selection owns PRIMARY")
+            self.assertEqual(self.entry.get_text(), PASTE_CASE_ORIGINAL)
         self.pump_until(
-            lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
-            == "startup clipboard baseline",
-            "original clipboard restored after paused driver resumes past retirement",
+            lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD) == expected,
+            "correct clipboard after paused driver resumes past retirement",
         )
         self.send_chord((KEY_LEFTALT,))
         self.pump_until(
@@ -8105,9 +8135,8 @@ class EventLoopGtkE2E(unittest.TestCase):
             "next selection edit dispatch counted",
         )
         self.pump_until(
-            lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
-            == "startup clipboard baseline",
-            "original clipboard preserved after recovered edit",
+            lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD) == expected,
+            "correct clipboard preserved after recovered edit",
         )
         self.assertIsNone(self.harness.process.poll())
 

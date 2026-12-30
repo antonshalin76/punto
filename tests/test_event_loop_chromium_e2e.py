@@ -69,6 +69,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "test_current_word_held_pause_keeps_field": "ghbdtn",
             "test_current_word_long_plain_layout_immediate_undo": "before " + "ghbdtn" * 12,
             "test_current_word_long_plain_layout_same_group_undo": "before " + "ghbdtn" * 12,
+            "test_current_word_long_plain_layout_space_undo": "before " + "ghbdtn" * 12 + " ",
             "test_extensionless_selection_case_reselects_after_first_stroke": "before AB after",
             "test_extensionless_current_word_case_reselects_after_first_stroke": "before AB after",
             "test_extensionless_inverse_case_reselects_after_first_stroke": "before AB after",
@@ -385,6 +386,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         if rollback_mode or self._testMethodName in {
             "test_current_word_long_plain_layout_immediate_undo",
             "test_current_word_long_plain_layout_same_group_undo",
+            "test_current_word_long_plain_layout_space_undo",
         }:
             rollback_script = (
                 'let pasteEvents=0,pasteChords=0;'
@@ -3516,9 +3518,18 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "before ghbdtn-ghbdtn", 0, "before привет-привет", 1, roundtrip=True)
 
     def test_current_word_held_pause_keeps_field(self):
-        self.xdo("key", "End")
+        self.check_held_pause_field(typed=False)
+
+    def test_current_word_held_pause_retires_typed_origin(self):
+        self.check_held_pause_field(typed=True)
+
+    def check_held_pause_field(self, typed):
+        if typed:
+            self.harness.type_word("ghbdtn")
+        else:
+            self.xdo("key", "End")
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
-                        "first prefilled field")
+                        "word in first field")
         self.harness.send_events([
             (gtk.EV_KEY, gtk.KEY_PAUSE, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
         ])
@@ -3538,15 +3549,51 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                         "fresh shortcut corrects only the second field")
         self.wait_word_dispatches(1, "fresh word command")
 
+    def test_current_word_delayed_origin_releases_control(self):
+        self.xdo("key", "End")
+        self.pump_for(0.18)
+        bridge = self.session_bridge_process
+        namespace = os.readlink("/proc/self/ns/pid")
+        self.assertNotEqual(namespace, os.environ["PUNTO_E2E_OUTER_PID_NAMESPACE"])
+        self.assertEqual(os.readlink(f"/proc/{bridge.pid}/ns/pid"), namespace)
+        self.assertIsNone(bridge.poll())
+        peer = os.pidfd_open(bridge.pid)
+        try:
+            signal.pidfd_send_signal(peer, signal.SIGSTOP)
+            self.harness.send_events([
+                (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+            ])
+            self.pump_until(lambda: self.output_count(gtk.KEY_LEFTCTRL) > 0, "Ctrl down")
+            start = time.monotonic()
+            self.harness.send_events([
+                (gtk.EV_KEY, gtk.KEY_PAUSE, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+            ])
+            self.pump_for(0.012)
+            self.harness.send_events([
+                (gtk.EV_KEY, gtk.KEY_PAUSE, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+                (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+            ])
+            self.pump_until(lambda: self.output_count(gtk.KEY_LEFTCTRL, 0) > 0, "Ctrl up")
+            self.assertLess(time.monotonic() - start, 0.075)
+            self.assertFalse(self.key_is_down(gtk.KEY_LEFTCTRL))
+        finally:
+            try:
+                signal.pidfd_send_signal(peer, signal.SIGCONT)
+            finally:
+                os.close(peer)
+
     def test_current_word_long_plain_layout_immediate_undo(self):
         self.check_long_plain_layout_undo(0)
 
     def test_current_word_long_plain_layout_same_group_undo(self):
         self.check_long_plain_layout_undo(1)
 
-    def check_long_plain_layout_undo(self, group):
-        source = "before " + "ghbdtn" * 12
-        expected = "before " + "привет" * 12
+    def test_current_word_long_plain_layout_space_undo(self):
+        self.check_long_plain_layout_undo(1, " ")
+
+    def check_long_plain_layout_undo(self, group, trailing=""):
+        source = "before " + "ghbdtn" * 12 + trailing
+        expected = "before " + "привет" * 12 + trailing
         caret = len(source)
         self.xdo("key", "End")
         self.pump_until(lambda: self.browser_state()[:3] == [source, caret, caret],

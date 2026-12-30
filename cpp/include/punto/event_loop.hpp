@@ -17,6 +17,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -288,6 +289,7 @@ private:
         std::nullopt;
     std::string editor_token = {};
     std::optional<SelectionIdentity> selection_origin = {};
+    std::optional<std::uint64_t> selection_watch = {};
   };
   std::optional<RawWordCandidate> raw_word_candidate_;
   std::deque<RawWordCandidate> queued_word_candidates_;
@@ -423,6 +425,9 @@ private:
   } lifetime_telemetry_;
 
   std::unique_ptr<X11Session> x11_session_;
+  // Outlives cancelled candidates, but joins before the session is destroyed.
+  std::future<std::optional<std::string>> press_observation_;
+  std::uint64_t press_request_id_ = 0;
   ExplicitHealthPolicy x11_health_{ComponentHealth::Degraded};
   bool x11_refresh_pending_{false}; // Флаг фонового refresh
   bool x11_dependencies_ready_{false};

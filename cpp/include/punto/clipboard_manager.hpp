@@ -177,8 +177,11 @@ public:
   /** Snapshot observable PRIMARY history without waiting or serving peers. */
   [[nodiscard]] std::optional<SelectionIdentity>
   capture_primary_identity(std::chrono::steady_clock::time_point deadline);
+  [[nodiscard]] std::optional<std::uint64_t>
+  watch_primary_selection(std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] std::optional<SelectionIdentity>
-  begin_primary_selection(std::chrono::steady_clock::time_point deadline);
+  confirm_primary_selection(std::uint64_t watch,
+                            std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool
   primary_owner_continuous(const SelectionRead &before,
                            const SelectionRead &after) const noexcept;
@@ -425,7 +428,7 @@ private:
   ClipboardManager(xcb_connection_t *connection, int screen_number,
                    std::chrono::milliseconds timeout);
 
-  [[nodiscard]] bool open_for(Selection sel,
+  [[nodiscard]] bool open_for(std::optional<Selection> through,
                               std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool
   initialize_connection(BoundedXcbConnection connection,

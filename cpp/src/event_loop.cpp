@@ -30,6 +30,7 @@
 #include <mutex>
 #include <poll.h>
 #include <sys/random.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
@@ -2711,23 +2712,29 @@ void EventLoop::queue_manual_word_edit(
     if (selection_action)
       candidate.selection_origin = protected_pause_origin->selection;
   } else if (candidate.editor_token.empty()) {
-    if (!word_editor_)
+    using namespace std::chrono_literals;
+    if (!word_editor_ ||
+        (press_observation_.valid() &&
+         press_observation_.wait_for(0ms) != std::future_status::ready))
       return;
+    const auto deadline = std::chrono::steady_clock::now() + 100ms;
     if (selection_action) {
-      candidate.selection_origin = word_editor_->begin_selection();
-      if (!candidate.selection_origin)
+      candidate.selection_watch = word_editor_->watch_selection();
+      if (!candidate.selection_watch)
         return;
     }
-    // A press can outlive focus in a field even when the X11 window stays put.
-    const auto child = word_editor_->editor_context(
-        std::chrono::steady_clock::now() + std::chrono::milliseconds{100},
-        {}, [this](auto until) {
-          std::this_thread::sleep_until(until);
-          return !stop_requested_.load(std::memory_order_relaxed);
-        });
-    if (!child || child->empty())
+    // Read only the child for this press. Keep serving physical releases
+    // while the session bridge answers, even when this candidate is cancelled.
+    try {
+      press_observation_ = std::async(
+          std::launch::async, [session = x11_session_.get(), deadline] {
+            WordEditor reader{*session};
+            return reader.editor_context(deadline);
+          });
+      press_request_id_ = candidate.request_id;
+    } catch (const std::system_error &) {
       return;
-    candidate.editor_token = *child;
+    }
   }
   raw_word_candidate_ = std::move(candidate);
 }
@@ -3140,6 +3147,27 @@ void EventLoop::process_word_observation(bool input_idle) {
   }
   if (input_idle && input_frame_size_ == 0 &&
       (input_frame_accepts_.empty() || held_tab_)) {
+    auto &candidate = *raw_word_candidate_;
+    if (press_observation_.valid() &&
+        candidate.request_id == press_request_id_) {
+      if (press_observation_.wait_for(std::chrono::milliseconds{0}) !=
+          std::future_status::ready)
+        return;
+      auto child = press_observation_.get();
+      if (!child || child->empty() || !word_editor_) {
+        raw_word_candidate_.reset();
+        return;
+      }
+      candidate.editor_token = std::move(*child);
+      if (candidate.selection_watch) {
+        candidate.selection_origin =
+            word_editor_->confirm_selection(*candidate.selection_watch);
+        if (!candidate.selection_origin) {
+          raw_word_candidate_.reset();
+          return;
+        }
+      }
+    }
     raw_word_candidate_->observing =
         x11_session_->start_background_keyboard_observation(
             raw_word_candidate_->request_id);
@@ -3680,7 +3708,8 @@ void EventLoop::process_pending_word_edit() {
           request.operation == WordEditOperation::CurrentWordCase;
     }
   } else {
-    if (corrected_word && outcome.status == WordEditStatus::Rejected &&
+    if ((corrected_word || outcome.stale_word_origin) &&
+        outcome.status == WordEditStatus::Rejected &&
         outcome.retry_policy == WordEditRetryPolicy::Never &&
         !outcome.terminal_history) {
       // Late analysis results require a matching history entry. Drop the

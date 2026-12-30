@@ -1927,8 +1927,7 @@ bool WordEditor::ensure_clipboard(std::uint64_t generation) {
   return clipboard_session_ == generation;
 }
 
-std::optional<SelectionIdentity> WordEditor::begin_selection() {
-  // Pin PRIMARY at key-down, before waiting for the modifier to be released.
+std::optional<std::uint64_t> WordEditor::watch_selection() {
   // Never reconnect a publisher whose submitted write is awaiting proof.
   const auto deadline = Clock::now() + kClipboardBudget;
   const auto lease = session_.acquire_write_lease();
@@ -1936,7 +1935,17 @@ std::optional<SelectionIdentity> WordEditor::begin_selection() {
       (pending_ && (!clipboard_ || !clipboard_->is_open())) ||
       !ensure_clipboard(lease->generation()))
     return std::nullopt;
-  const auto source = clipboard_->begin_primary_selection(deadline);
+  const auto watch = clipboard_->watch_primary_selection(deadline);
+  return lease->valid() ? watch : std::nullopt;
+}
+
+std::optional<SelectionIdentity>
+WordEditor::confirm_selection(std::uint64_t watch) {
+  const auto lease = session_.acquire_write_lease();
+  if (!lease || !clipboard_ || lease->generation() != clipboard_session_)
+    return std::nullopt;
+  const auto source = clipboard_->confirm_primary_selection(
+      watch, Clock::now() + kClipboardBudget);
   return lease->valid() ? source : std::nullopt;
 }
 
@@ -1961,7 +1970,7 @@ WordEditor::editor_context(Deadline deadline, std::string_view expected_token,
         stage, static_cast<unsigned>(status), static_cast<long long>(elapsed));
   };
 #endif
-  const auto lease = session_.acquire_write_lease();
+  auto lease = session_.acquire_write_lease();
   if (!lease || !lease->valid() || !lease->info().wayland_display.empty()) {
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     diagnose("lease", AccessibleStatus::Unavailable);
@@ -1986,10 +1995,16 @@ WordEditor::editor_context(Deadline deadline, std::string_view expected_token,
 #endif
     return std::nullopt;
   }
+  // A slow accessibility provider must not hold the session's write lock.
+  const auto info = lease->info();
+  const auto generation = lease->generation();
+  lease.reset();
   auto observed = desktop_layout_->observe_editor(
-      lease->info(), *pid, deadline, wait ? wait : wait_, expected_token,
+      info, *pid, deadline, wait ? wait : wait_, expected_token,
       std::nullopt, AccessibleScope::Child, preparation);
-  if (!lease->valid() || observed.status != AccessibleStatus::Observed) {
+  const auto current = session_.acquire_write_lease();
+  if (!current || current->generation() != generation ||
+      observed.status != AccessibleStatus::Observed) {
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
     diagnose("child", observed.status);
 #endif
@@ -2501,6 +2516,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   std::optional<Stroke> validated_paste_space;
   std::optional<std::array<PrintableKeys, 2>> printable_keys_by_group;
   if (expected && replacement) {
+    // The last letter can belong to a different group from the desktop
+    // restored by undo. Validate the repair space in that desktop group.
+    if (inverse && request.layout_word_pasted && !replacement->empty() &&
+        single_trailing_space_pair(request.expected, request.replacement)) {
+      const auto space = prepare_space_stroke(replacement_group);
+      if (!space)
+        return outcome;
+      replacement->back() = *space;
+    }
     std::array<PrintableKeys, 2> resolved_printable{};
     if (!resolve_locked_levels(
             connection, initial_state->locked_mods, keyboard->num_lock_mask,
@@ -2779,6 +2803,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
             : AccessibleScope::Range);
     if (observed.status != AccessibleStatus::Observed || !lease->valid() ||
         (!expected_gui_token.empty() && observed.token != expected_gui_token)) {
+      outcome.stale_word_origin =
+          tracked_manual &&
+          (observed.status == AccessibleStatus::Stale ||
+           (observed.status == AccessibleStatus::Observed &&
+            observed.token != expected_gui_token));
       const auto now = Clock::now();
       std::fprintf(
           stderr,

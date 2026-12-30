@@ -252,10 +252,14 @@ bool ClipboardManager::open(std::chrono::steady_clock::time_point deadline) {
 }
 
 bool ClipboardManager::open_for(
-    Selection sel, std::chrono::steady_clock::time_point deadline) {
+    std::optional<Selection> through,
+    std::chrono::steady_clock::time_point deadline) {
   if (is_open()) {
-    if (sel == Selection::Primary || clipboard_.baseline_initialized ||
-        initialize_selection_baseline(Selection::Clipboard, deadline))
+    if (!through ||
+        ((primary_.baseline_initialized ||
+          initialize_selection_baseline(Selection::Primary, deadline)) &&
+         (clipboard_.baseline_initialized ||
+          initialize_selection_baseline(Selection::Clipboard, deadline))))
       return true;
     fail_closed();
     return false;
@@ -272,7 +276,7 @@ bool ClipboardManager::open_for(
     return false;
   }
   const bool initialized = initialize_connection(
-      lease->open_bounded_connection(deadline), deadline, sel);
+      lease->open_bounded_connection(deadline), deadline, through);
   if (initialized)
     connection_session_generation_ = lease->generation();
   return initialized;
@@ -702,6 +706,8 @@ bool ClipboardManager::initialize_selection_baseline(
       if (state.observed_owner == XCB_WINDOW_NONE) {
         return true;
       }
+      // The pump already saw the first owner. Confirm it without polling.
+      continue;
     } else if (state.baseline_initialized &&
                state.observed_owner == owner->owner &&
                state.observed_selection_timestamp != XCB_CURRENT_TIME) {
@@ -2685,17 +2691,32 @@ ClipboardManager::get_selection_identity(Selection sel) {
                                 std::chrono::steady_clock::now() + timeout_);
 }
 
-std::optional<SelectionIdentity> ClipboardManager::begin_primary_selection(
+std::optional<std::uint64_t> ClipboardManager::watch_primary_selection(
     std::chrono::steady_clock::time_point deadline) {
-  // A baseline read can replace owner history while the connection opens.
-  // Include the first XFixes subscription in this gesture's admission fence.
+  // Arm XFixes at the press. Do not ask either owner for data until the
+  // focused child has been identified.
   const bool cold = !is_open();
-  primary_changed_during_open_ = false;
-  // Defer unrelated CLIPBOARD conversions until the focused child is pinned.
-  if (cold && !open_for(Selection::Primary, deadline))
+  if (!cold &&
+      !drain_queued_events_to_fence(deadline, RequestScan::CapturePrimary))
     return std::nullopt;
+  primary_changed_during_open_ = false;
+  if (cold && !open_for(std::nullopt, deadline))
+    return std::nullopt;
+  return connection_generation_;
+}
+
+std::optional<SelectionIdentity> ClipboardManager::confirm_primary_selection(
+    std::uint64_t watch, std::chrono::steady_clock::time_point deadline) {
+  if (!is_open() || watch != connection_generation_ ||
+      primary_changed_during_open_)
+    return std::nullopt;
+  if (!primary_.baseline_initialized &&
+      !initialize_selection_baseline(Selection::Primary, deadline)) {
+    fail_closed();
+    return std::nullopt;
+  }
   const auto source = capture_primary_identity(deadline);
-  if (!source || (cold && primary_changed_during_open_) ||
+  if (!source || primary_changed_during_open_ ||
       !selection_identity_matches(Selection::Primary, *source, deadline))
     return std::nullopt;
   return source;

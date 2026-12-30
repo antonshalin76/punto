@@ -113,6 +113,7 @@ struct WordEditOutcome {
   std::uint32_t focused_window = 0;
   bool terminal_insert = false;
   bool terminal_history = false;
+  bool stale_word_origin = false;
   std::string editor_token;
   WordEditRetryPolicy retry_policy = WordEditRetryPolicy::Never;
   DesktopLayoutTransitionState layout_transition =
@@ -168,7 +169,9 @@ public:
   }
   [[nodiscard]] std::optional<SelectionIdentity>
   selection_origin(std::chrono::steady_clock::time_point deadline) const;
-  [[nodiscard]] std::optional<SelectionIdentity> begin_selection();
+  [[nodiscard]] std::optional<std::uint64_t> watch_selection();
+  [[nodiscard]] std::optional<SelectionIdentity>
+  confirm_selection(std::uint64_t watch);
   [[nodiscard]] std::optional<std::string>
   editor_context(std::chrono::steady_clock::time_point deadline,
                  std::string_view expected_token = {}, WaitFunction wait = {},

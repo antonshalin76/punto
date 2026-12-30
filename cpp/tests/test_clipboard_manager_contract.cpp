@@ -7851,7 +7851,11 @@ void test_prewrite_timeout_retry_contract() {
     }};
     expect(session.initialize(), "initialize private X11Session for retry");
     punto::ClipboardManager manager{session, 10ms};
-    expect(!manager.begin_primary_selection(Clock::now() + 200ms) &&
+    const auto watch = manager.watch_primary_selection(Clock::now() + 200ms);
+    expect(watch && manager.is_open() && !Access::clipboard_ready(manager),
+           "arm selection without waiting for an owner");
+    expect(watch &&
+               !manager.confirm_primary_selection(*watch, Clock::now() + 200ms) &&
                manager.is_open() && !Access::clipboard_ready(manager),
            "cold PRIMARY admission defers the unrelated CLIPBOARD baseline");
     expect(manager.open(Clock::now() + 200ms), "open session ClipboardManager");

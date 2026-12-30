@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -147,6 +148,12 @@ template <typename T> XcbPtr<T> xcb_ptr(T *pointer) {
     return 1;
   }
   return current + 1;
+}
+
+// A buffered press may outlive the manager that observed it.
+[[nodiscard]] std::uint64_t next_primary_watch() noexcept {
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
 }
 
 [[nodiscard]] bool is_safe_gui_wm_class(std::string_view instance,
@@ -397,6 +404,7 @@ bool ClipboardManager::initialize_connection(
       !connection_healthy()) {
     return fail("xfixes_watch");
   }
+  primary_watch_generation_ = next_primary_watch();
   if (!through)
     return true;
   if (!initialize_selection_baseline(Selection::Primary, deadline)) {
@@ -661,7 +669,8 @@ std::optional<xcb_timestamp_t> ClipboardManager::server_timestamp(
 }
 
 bool ClipboardManager::initialize_selection_baseline(
-    Selection sel, std::chrono::steady_clock::time_point deadline) {
+    Selection sel, std::chrono::steady_clock::time_point deadline,
+    bool empty_only) {
   const auto fail = [&](std::string_view stage) {
     log_init_failure(stage, deadline, sel);
     return false;
@@ -689,6 +698,9 @@ bool ClipboardManager::initialize_selection_baseline(
       return fail("selection_owner");
     }
 
+    // Idle preparation never asks an application for TIMESTAMP or content.
+    if (empty_only && owner->owner != XCB_WINDOW_NONE)
+      return true;
     // XFixes may already have queued the first owner after the empty reply.
     if (sel == Selection::Primary && owner->owner == XCB_WINDOW_NONE)
       empty_primary_sequence_ = owner_cookie.sequence;
@@ -1787,7 +1799,7 @@ void ClipboardManager::handle_owner_change(
   if (change.selection == atom_clipboard_) {
     state = &clipboard_;
   } else if (change.selection == atom_primary_) {
-    // Ctrl+A can first publish PRIMARY while the cold connection opens.
+    // Ctrl+A can first populate a known-empty PRIMARY just after the press.
     // A prior owner, a second publication or an unknown baseline is ambiguous.
     const bool after_empty =
         empty_primary_sequence_ &&
@@ -1797,7 +1809,7 @@ void ClipboardManager::handle_owner_change(
         primary_.last_nonempty_owner != XCB_WINDOW_NONE ||
         change.owner == XCB_WINDOW_NONE ||
         change.subtype != XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER)
-      primary_changed_during_open_ = true;
+      primary_watch_generation_ = next_primary_watch();
     state = &primary_;
   }
   if (state == nullptr) {
@@ -2691,24 +2703,22 @@ ClipboardManager::get_selection_identity(Selection sel) {
                                 std::chrono::steady_clock::now() + timeout_);
 }
 
-std::optional<std::uint64_t> ClipboardManager::watch_primary_selection(
+void ClipboardManager::prepare_primary_watch(
     std::chrono::steady_clock::time_point deadline) {
-  // Arm XFixes at the press. Do not ask either owner for data until the
-  // focused child has been identified.
-  const bool cold = !is_open();
-  if (!cold &&
-      !drain_queued_events_to_fence(deadline, RequestScan::CapturePrimary))
+  if (!is_open() && open_for(std::nullopt, deadline) &&
+      !initialize_selection_baseline(Selection::Primary, deadline, true))
+    fail_closed();
+}
+
+std::optional<std::uint64_t> ClipboardManager::primary_watch() const noexcept {
+  if (!is_open())
     return std::nullopt;
-  primary_changed_during_open_ = false;
-  if (cold && !open_for(std::nullopt, deadline))
-    return std::nullopt;
-  return connection_generation_;
+  return primary_watch_generation_;
 }
 
 std::optional<SelectionIdentity> ClipboardManager::confirm_primary_selection(
     std::uint64_t watch, std::chrono::steady_clock::time_point deadline) {
-  if (!is_open() || watch != connection_generation_ ||
-      primary_changed_during_open_)
+  if (primary_watch() != watch)
     return std::nullopt;
   if (!primary_.baseline_initialized &&
       !initialize_selection_baseline(Selection::Primary, deadline)) {
@@ -2716,8 +2726,9 @@ std::optional<SelectionIdentity> ClipboardManager::confirm_primary_selection(
     return std::nullopt;
   }
   const auto source = capture_primary_identity(deadline);
-  if (!source || primary_changed_during_open_ ||
-      !selection_identity_matches(Selection::Primary, *source, deadline))
+  if (!source ||
+      !selection_identity_matches(Selection::Primary, *source, deadline) ||
+      primary_watch() != watch)
     return std::nullopt;
   return source;
 }

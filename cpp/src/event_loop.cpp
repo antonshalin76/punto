@@ -550,15 +550,8 @@ EventLoop::CapturedEvent EventLoop::capture_event(
         if (!origin.editor_token.empty())
           origin.selection = word_editor_->selection_origin(deadline);
       }
-    } else if (word_editor_ && !ingress_transport_ &&
-               (modifiers_.any_alt() || modifiers_.any_shift() ||
-                !pending_events_.empty() ||
-                std::any_of(
-                    read_frame_events_.begin(), read_frame_events_.end(),
-                    [](const input_event &prior) {
-                      return prior.type == EV_KEY && is_modifier(prior.code);
-                    }))) {
-      // A modifier in this same frame might not have reached handle_event yet.
+    } else if (word_editor_ && !ingress_transport_) {
+      // No X11 work here. Dispatch resolves modifiers in frame order.
       captured.selection_watch = word_editor_->watch_selection();
     }
   }
@@ -920,6 +913,7 @@ int EventLoop::run() {
         [this](auto deadline, int peer_fd, short peer_events) {
           return wait_and_buffer(deadline, peer_fd, peer_events);
         });
+    word_editor_->pump(true);
     sound_manager_ =
         std::make_unique<SoundManager>(*x11_session_, config_->sound);
     // A GUI-session change may alter the authorized ~/.config source. Keep a

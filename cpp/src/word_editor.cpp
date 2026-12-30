@@ -1932,16 +1932,8 @@ bool WordEditor::ensure_clipboard(std::uint64_t generation) {
   return clipboard_session_ == generation;
 }
 
-std::optional<std::uint64_t> WordEditor::watch_selection() {
-  // Never reconnect a publisher whose submitted write is awaiting proof.
-  const auto deadline = Clock::now() + kClipboardBudget;
-  const auto lease = session_.acquire_write_lease();
-  if (!lease || !lease->valid() || !lease->info().wayland_display.empty() ||
-      (pending_ && (!clipboard_ || !clipboard_->is_open())) ||
-      !ensure_clipboard(lease->generation()))
-    return std::nullopt;
-  const auto watch = clipboard_->watch_primary_selection(deadline);
-  return lease->valid() ? watch : std::nullopt;
+std::optional<std::uint64_t> WordEditor::watch_selection() const noexcept {
+  return clipboard_ ? clipboard_->primary_watch() : std::nullopt;
 }
 
 std::optional<SelectionIdentity>
@@ -2019,6 +2011,17 @@ WordEditor::editor_context(Deadline deadline, std::string_view expected_token,
 }
 
 void WordEditor::pump(bool input_idle) {
+  // Subscribe before capture. Never reconnect a pending publisher or open
+  // a new connection from a nested input wait.
+  if (input_idle && !pending_ && (!clipboard_ || !clipboard_->is_open()) &&
+      Clock::now() >= next_watch_attempt_) {
+    const auto now = Clock::now();
+    next_watch_attempt_ = now + std::chrono::milliseconds{100};
+    const auto lease = session_.acquire_write_lease();
+    if (lease && lease->valid() && lease->info().wayland_display.empty() &&
+        ensure_clipboard(lease->generation()))
+      clipboard_->prepare_primary_watch(now + kClipboardBudget);
+  }
   if (!clipboard_) {
     return;
   }

@@ -169,7 +169,7 @@ public:
   }
   [[nodiscard]] std::optional<SelectionIdentity>
   selection_origin(std::chrono::steady_clock::time_point deadline) const;
-  [[nodiscard]] std::optional<std::uint64_t> watch_selection();
+  [[nodiscard]] std::optional<std::uint64_t> watch_selection() const noexcept;
   [[nodiscard]] std::optional<SelectionIdentity>
   confirm_selection(std::uint64_t watch);
   [[nodiscard]] std::optional<std::string>
@@ -198,6 +198,7 @@ private:
   std::unique_ptr<RevokedWordContext> revoked_word_context_;
   std::string active_editor_token_;
   std::uint64_t clipboard_session_ = 0;
+  std::chrono::steady_clock::time_point next_watch_attempt_{};
 };
 
 } // namespace punto

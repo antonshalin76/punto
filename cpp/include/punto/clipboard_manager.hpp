@@ -177,8 +177,8 @@ public:
   /** Snapshot observable PRIMARY history without waiting or serving peers. */
   [[nodiscard]] std::optional<SelectionIdentity>
   capture_primary_identity(std::chrono::steady_clock::time_point deadline);
-  [[nodiscard]] std::optional<std::uint64_t>
-  watch_primary_selection(std::chrono::steady_clock::time_point deadline);
+  void prepare_primary_watch(std::chrono::steady_clock::time_point deadline);
+  [[nodiscard]] std::optional<std::uint64_t> primary_watch() const noexcept;
   [[nodiscard]] std::optional<SelectionIdentity>
   confirm_primary_selection(std::uint64_t watch,
                             std::chrono::steady_clock::time_point deadline);
@@ -494,7 +494,8 @@ private:
                            std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool
   initialize_selection_baseline(Selection sel,
-                                std::chrono::steady_clock::time_point deadline);
+                                std::chrono::steady_clock::time_point deadline,
+                                bool empty_only = false);
   [[nodiscard]] std::optional<xcb_timestamp_t>
   server_timestamp(std::chrono::steady_clock::time_point deadline,
                    xcb_timestamp_t previous = XCB_CURRENT_TIME,
@@ -652,7 +653,7 @@ private:
 
   SelectionState clipboard_;
   SelectionState primary_;
-  bool primary_changed_during_open_ = false;
+  std::uint64_t primary_watch_generation_ = 0;
   std::optional<std::uint32_t> empty_primary_sequence_;
 };
 

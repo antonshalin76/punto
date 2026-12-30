@@ -6499,6 +6499,32 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.entry.get_text() == "before привета after",
                         "next typed symbol uses the selected target layout")
 
+    def test_shift_release_and_pause_in_one_frame_change_word(self) -> None:
+        self.prepare_word_editor()
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "word ready")
+        self.harness.send_events([
+            (EV_KEY, KEY_LEFTSHIFT, 1), (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_LEFTSHIFT, 0), (EV_KEY, KEY_PAUSE, 1),
+            (EV_SYN, SYN_REPORT, 0), (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
+        ])
+        self.pump_until(lambda: self.entry.get_text() == "привет", "whole word")
+        self.assertFalse(self.key_is_down(KEY_LEFTSHIFT))
+
+    def test_shift_press_and_pause_in_one_frame_change_selection(self) -> None:
+        self.prepare_word_editor()
+        self.entry.set_text("first ghbdtn")
+        self.entry.select_region(6, 12)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "selected range ready")
+        self.harness.send_events([
+            (EV_KEY, KEY_LEFTSHIFT, 1), (EV_KEY, KEY_PAUSE, 1),
+            (EV_SYN, SYN_REPORT, 0), (EV_KEY, KEY_PAUSE, 0),
+            (EV_KEY, KEY_LEFTSHIFT, 0), (EV_SYN, SYN_REPORT, 0),
+        ])
+        self.pump_until(lambda: self.entry.get_text() == "first привет", "selection only")
+        self.assertFalse(self.key_is_down(KEY_LEFTSHIFT))
+
     def test_selection_change_while_pause_held_requires_fresh_press(self) -> None:
         self.check_selection_at_press(buffered=False)
 

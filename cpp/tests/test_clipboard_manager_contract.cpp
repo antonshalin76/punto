@@ -832,7 +832,7 @@ struct ClipboardManagerTestAccess {
                                         std::uint32_t reply,
                                         std::uint32_t event, bool twice) {
     manager.primary_ = {};
-    manager.primary_changed_during_open_ = false;
+    const auto watch = manager.primary_watch();
     manager.empty_primary_sequence_ = reply;
     xcb_xfixes_selection_notify_event_t change{};
     change.selection = manager.atom_primary_;
@@ -845,7 +845,7 @@ struct ClipboardManagerTestAccess {
     if (twice)
       manager.handle_owner_change(notification);
     manager.empty_primary_sequence_.reset();
-    return !manager.primary_changed_during_open_;
+    return watch && manager.primary_watch() == watch;
   }
 
   static bool clipboard_ready(const ClipboardManager &manager) {
@@ -2648,6 +2648,8 @@ void test_identity_check_rejects_incomplete_event_backlog() {
 }
 
 void test_selection_identity_does_not_survive_reconnect() {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
   Connection manager_connection = connect_to();
   auto manager = punto::ClipboardManagerTestAccess::make(
       manager_connection.value, manager_connection.screen);
@@ -2675,6 +2677,19 @@ void test_selection_identity_does_not_survive_reconnect() {
   expect(!manager->selection_identity_matches(punto::Selection::Primary,
                                               stale_generation),
          "generation alone rejects an otherwise unchanged identity");
+  const auto first = manager->primary_watch();
+  error = xcb_ptr(xcb_request_check(
+      source.value,
+      xcb_set_selection_owner_checked(source.value, source_window,
+                                      XCB_ATOM_PRIMARY, XCB_CURRENT_TIME)));
+  expect(!error && first &&
+             !manager->confirm_primary_selection(*first, Clock::now() + 200ms),
+         "a queued renewal from the same window invalidates the press");
+  const auto fresh = manager->primary_watch();
+  expect(fresh && fresh != first &&
+             manager->confirm_primary_selection(*fresh, Clock::now() + 200ms) &&
+             !manager->confirm_primary_selection(*first, Clock::now() + 200ms),
+         "a fresh watch admits the new selection without reviving an old press");
   error = xcb_ptr(xcb_request_check(
       source.value,
       xcb_set_selection_owner_checked(source.value, XCB_WINDOW_NONE,
@@ -2701,6 +2716,8 @@ void test_selection_identity_does_not_survive_reconnect() {
       manager->get_text_with_owner(punto::Selection::Primary);
   second_server.join();
   expect(refreshed.has_value(), "capture identity after reconnect");
+  expect(fresh && !manager->confirm_primary_selection(*fresh, Clock::now() + 200ms),
+         "a press cannot cross a reconnect");
   expect(manager->selection_identity_matches(punto::Selection::Primary,
                                              *refreshed),
          "identity captured in the new connection epoch remains valid");
@@ -7851,7 +7868,10 @@ void test_prewrite_timeout_retry_contract() {
     }};
     expect(session.initialize(), "initialize private X11Session for retry");
     punto::ClipboardManager manager{session, 10ms};
-    const auto watch = manager.watch_primary_selection(Clock::now() + 200ms);
+    expect(!manager.primary_watch() && !manager.is_open(),
+           "a cold press cannot start observation or target a later selection");
+    manager.prepare_primary_watch(Clock::now() + 200ms);
+    const auto watch = manager.primary_watch();
     expect(watch && manager.is_open() && !Access::clipboard_ready(manager),
            "arm selection without waiting for an owner");
     expect(watch &&

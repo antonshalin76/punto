@@ -2756,7 +2756,8 @@ bool ClipboardManager::publish_payload(
     std::chrono::steady_clock::time_point deadline, PublishPhase phase,
     const SelectionRead *expected, PayloadPublication *publication,
     bool allow_prewrite_timeout_retry, const SelectionRead *pinned_primary,
-    const std::function<bool()> *admit_before_write,
+    const std::function<bool(std::chrono::steady_clock::time_point)>
+        *admit_before_write,
     bool allow_post_release_caller_deadline) {
   const auto caller_deadline = deadline;
   const bool capped_guard_phase =
@@ -2994,7 +2995,7 @@ bool ClipboardManager::publish_payload(
         return release_guard("noop_release", post_release_deadline());
       }
       if (admit_before_write && *admit_before_write &&
-          (!(*admit_before_write)() ||
+          (!(*admit_before_write)(deadline) ||
            std::chrono::steady_clock::now() >= deadline)) {
         return false;
       }
@@ -3203,7 +3204,8 @@ PayloadPublication ClipboardManager::set_payload_if_owner(
     Selection sel, const SelectionRead &expected, SelectionPayload payload,
     std::chrono::steady_clock::time_point deadline,
     bool allow_prewrite_timeout_retry, const SelectionRead *pinned_primary,
-    const std::function<bool()> *admit_before_write,
+    const std::function<bool(std::chrono::steady_clock::time_point)>
+        *admit_before_write,
     bool allow_post_release_caller_deadline) {
   PayloadPublication publication;
   if (!is_open() || std::chrono::steady_clock::now() >= deadline ||

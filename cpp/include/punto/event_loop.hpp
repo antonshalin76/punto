@@ -112,15 +112,19 @@ private:
   // Обработчики событий
   // =========================================================================
 
+  struct PauseOrigin {
+    std::string editor_token;
+    std::optional<SelectionIdentity> selection;
+  };
   struct CapturedEvent : input_event {
     std::uint32_t source_index = 0;
     bool captured_during_protected_undo = false;
-    // A Pause captured during an edit carries that edit's proven origin.
-    std::optional<std::string> buffered_pause_origin;
+    // Presence marks a protected press even when its proof is incomplete.
+    std::optional<PauseOrigin> protected_pause_origin;
   };
   /// Обрабатывает входящее событие
   void handle_event(const CapturedEvent &ev);
-  [[nodiscard]] CapturedEvent capture_event(const input_event &ev) noexcept;
+  [[nodiscard]] CapturedEvent capture_event(const input_event &ev);
   void handle_captured_event(const CapturedEvent &ev);
   void emit_captured_event(const CapturedEvent &ev);
   void emit_private_pause(int value);
@@ -142,7 +146,7 @@ private:
   void process_ready_results();
   void queue_manual_word_edit(
       HotkeyAction action,
-      const std::optional<std::string> &buffered_pause_origin = std::nullopt);
+      const std::optional<PauseOrigin> &protected_pause_origin);
   void queue_auto_word_edit(const WordResult &result);
   void finish_word_candidate(
       const X11Session::KeyboardObservation *observation = nullptr);
@@ -154,7 +158,7 @@ private:
   void dispatch_read_frame();
   void flush_unfinished_read_frame();
   [[nodiscard]] bool macro_queue_admissible() const noexcept;
-  bool macro_input_idle();
+  bool macro_input_idle(std::chrono::steady_clock::time_point deadline);
   bool macro_can_complete_space(const std::bitset<KEY_CNT> &printable);
   enum class MacroReadStatus { Ready, Ignored, Closed };
   MacroReadStatus read_and_buffer_input_event();
@@ -279,6 +283,7 @@ private:
         std::nullopt;
     std::string editor_token = {};
     bool retained_editor_origin = false;
+    std::optional<SelectionIdentity> selection_origin = {};
   };
   std::optional<RawWordCandidate> raw_word_candidate_;
   std::deque<RawWordCandidate> queued_word_candidates_;
@@ -367,7 +372,7 @@ private:
   bool macro_active_ = false;
   bool protected_undo_active_ = false;
   // Ownership of a physical Ctrl press can outlast the inverse itself.
-  bool protected_undo_ctrl_guard_ = false;
+  std::bitset<2> protected_undo_ctrl_;
   bool protected_undo_buffered_guard_ = false;
   bool macro_input_eof_ = false;
   std::string pending_paste_editor_token_;

@@ -1468,19 +1468,26 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         )
 
     def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_split_after_redirect(self):
+        sibling_before = None
+
         def hold_ctrl_and_redirect():
+            nonlocal sibling_before
             self.harness.send_events([
                 (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
             ])
             self.xdo("key", "Tab")
             self.pump_until(lambda: self.browser_state()[6] == "b",
                             "external Tab redirects focus while protected undo is held")
+            sibling_before = self.browser_state()[3:7]
 
         def finish_after_refusal(attempts, _expected, _end):
             self.pump_until(lambda: self.word_edit_attempts() > attempts,
                             "protected undo refuses before the split Ctrl+Z reaches Z")
             self.harness.send_events([
                 (gtk.EV_KEY, gtk.KEY_Z, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+                (gtk.EV_KEY, gtk.KEY_Z, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+                (gtk.EV_KEY, gtk.KEY_Z, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+                (gtk.EV_KEY, gtk.KEY_Z, 2), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
                 (gtk.EV_KEY, gtk.KEY_Z, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
                 (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
             ])
@@ -1491,6 +1498,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         )
         state = self.browser_state()
         self.assertEqual((state[3], state[6]), ("ghbdtn", "b"))
+        self.assertEqual(state[3:7], sibling_before)
+        self.assertEqual(self.output_count(gtk.KEY_Z, 2), 0)
 
     def check_paragraph_em_dash_trimmed_space_interior(self, *, selected):
         original, start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(

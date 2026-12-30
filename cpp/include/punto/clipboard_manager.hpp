@@ -48,12 +48,26 @@ enum class ActiveWindowKind {
   Unknown,
 };
 
+struct SelectionIdentity {
+  std::uint32_t owner;
+  std::uint32_t selection_timestamp;
+  std::uint64_t owner_generation;
+  std::uint64_t connection_generation;
+
+  bool operator==(const SelectionIdentity &) const noexcept = default;
+};
+
 struct SelectionRead {
   std::string text;
   std::uint32_t owner = XCB_WINDOW_NONE;
   std::uint32_t selection_timestamp = XCB_CURRENT_TIME;
   std::uint64_t owner_generation = 0;
   std::uint64_t connection_generation = 0;
+
+  [[nodiscard]] SelectionIdentity identity() const noexcept {
+    return {owner, selection_timestamp, owner_generation,
+            connection_generation};
+  }
 };
 
 struct SelectionData {
@@ -180,8 +194,9 @@ public:
                        std::chrono::steady_clock::time_point deadline,
                        bool allow_prewrite_timeout_retry = false,
                        const SelectionRead *pinned_primary = nullptr,
-                       const std::function<bool()> *admit_before_write =
-                           nullptr,
+                       const std::function<bool(
+                           std::chrono::steady_clock::time_point)>
+                           *admit_before_write = nullptr,
                        bool allow_post_release_caller_deadline = false);
   [[nodiscard]] bool
   restore_payload_if_generation(Selection sel, std::uint64_t generation,
@@ -545,7 +560,9 @@ private:
                   PayloadPublication *publication = nullptr,
                   bool allow_prewrite_timeout_retry = false,
                   const SelectionRead *pinned_primary = nullptr,
-                  const std::function<bool()> *admit_before_write = nullptr,
+                  const std::function<bool(
+                      std::chrono::steady_clock::time_point)>
+                      *admit_before_write = nullptr,
                   bool allow_post_release_caller_deadline = false);
   [[nodiscard]] PayloadRestoreStatus
   restore_payload(Selection sel, std::uint64_t generation,

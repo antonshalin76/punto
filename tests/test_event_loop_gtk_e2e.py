@@ -11150,8 +11150,10 @@ class EventLoopGtkE2E(unittest.TestCase):
         Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY).clear()
         return terminal, received
 
-    def select_vte_source_word(self, terminal, source: str, recent_clicks: int = 0) -> None:
+    def select_vte_source_word(self, terminal, source: str, recent_clicks: int = 0,
+                               *, row_text: str | None = None) -> None:
         pointer_events = []
+        row = source if row_text is None else row_text
 
         def record_pointer(_widget, event):
             pointer_events.append((event.type, event.time, event.x, event.y,
@@ -11165,7 +11167,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             and terminal.get_char_width() > 0 and terminal.get_char_height() > 0
             and terminal.get_allocated_width() > (len(source) + 1) * terminal.get_char_width()
             and terminal.get_allocated_height() > terminal.get_char_height()
-            and terminal.get_text_format(Vte.Format.TEXT).startswith(source + "\n"),
+            and terminal.get_text_format(Vte.Format.TEXT).startswith(row + "\n"),
             "visible first-row VTE source and allocated character cells")
         origin = terminal.translate_coordinates(self.window, 0, 0)
         self.assertIsNotNone(origin)
@@ -12362,7 +12364,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def check_vte_selection_late_receipt(
         self, *, switch_pane: bool, during_paste: bool = False,
-        past_busy_budget: bool = False,
+        past_busy_budget: bool = False, change_primary: bool = False,
     ) -> None:
         other = Vte.Terminal()
         terminal, received = self.prepare_vte_line_editor("AbC", sibling=other)
@@ -12371,6 +12373,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.select_vte_source_word(terminal, "AbC")
         self.layout_shortcut.enabled = False
         other_before = other.get_text_format(Vte.Format.TEXT)
+        terminal_before = terminal.get_text_format(Vte.Format.TEXT)
         held = []
         sibling_keys = []
 
@@ -12427,40 +12430,58 @@ class EventLoopGtkE2E(unittest.TestCase):
             if switch_pane:
                 other.grab_focus()
                 self.pump_until(other.has_focus, "sibling pane")
+        if change_primary:
+            def selection_queued():
+                _, fields = self.stats_fields()
+                return fields["pending_words"] == "1" and fields["raw_candidates"] == "0"
+
+            self.pump_until(selection_queued, "second selection deferred behind pending receipt")
+            self.select_vte_source_word(terminal, "Ab", row_text="AbC")
+            self.assertTrue(terminal.has_focus())
         if past_busy_budget:
             # Keep the original clipboard receipt open beyond the old 500 ms edit block.
             self.pump_for(.7)
             self.assertNotIn("aBc", terminal.get_text_format(Vte.Format.TEXT))
         terminal.paste_clipboard()
-        self.pump_until(
-            lambda: "aBc" in terminal.get_text_format(Vte.Format.TEXT),
-            "first terminal received delayed paste content",
-        )
-        if switch_pane:
+        if not change_primary:
+            self.pump_until(
+                lambda: "aBc" in terminal.get_text_format(Vte.Format.TEXT),
+                "first terminal received delayed paste content",
+            )
+        if switch_pane or change_primary:
             self.pump_until(
                 lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
                 == "startup clipboard baseline",
                 "late receipt retired and restored clipboard",
             )
-            self.pump_for(0.35)
-            self.assertTrue(other.has_focus())
-            self.assertEqual(terminal.get_text_format(Vte.Format.TEXT).count("aBc"), 1)
+            if change_primary:
+                self.pump_until(lambda: self.stats_fields()[1]["pending_words"] == "0",
+                                "selection with changed PRIMARY settled")
+                self.assertEqual(terminal.get_text_format(Vte.Format.TEXT), terminal_before)
+            else:
+                self.pump_for(0.35)
+                self.assertEqual(terminal.get_text_format(Vte.Format.TEXT).count("aBc"), 1)
+            self.assertTrue((other if switch_pane else terminal).has_focus())
             self.assertEqual(other.get_text_format(Vte.Format.TEXT), other_before)
             self.assertEqual(
                 [key for key in sibling_keys if key not in {Gdk.KEY_Alt_L, Gdk.KEY_Alt_R}],
                 [],
             )
-            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY),
+                             "Ab" if change_primary else "AbC")
             self.assertEqual(
                 self.selection_text(Gdk.SELECTION_CLIPBOARD),
                 "startup clipboard baseline",
             )
             self.assertFalse(received.exists())
             self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
-        else:
+        if not switch_pane:
+            if change_primary:
+                self.send_chord((KEY_LEFTALT,))
+            expected = "aB" if change_primary else "aBcaBc"
             self.pump_until(
-                lambda: "aBcaBc" in terminal.get_text_format(Vte.Format.TEXT),
-                "queued second selection reached original terminal pane",
+                lambda: expected in terminal.get_text_format(Vte.Format.TEXT),
+                "second permitted selection reached original terminal pane",
             )
             self.pump_until(
                 lambda: self.stats_fields()[1]["word_dispatches"] == "1",
@@ -12480,15 +12501,16 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.assertFalse(received.exists())
             self.harness.type_word("f")
             self.pump_until(
-                lambda: "aBcaBcа" in terminal.get_text_format(Vte.Format.TEXT),
-                "normal terminal typing continues after queued selection",
+                lambda: expected + "а" in terminal.get_text_format(Vte.Format.TEXT),
+                "normal terminal typing continues after second selection",
             )
             self.harness.send_key(KEY_ENTER)
             self.pump_until(
-                lambda: received.exists() and received.read_bytes() == "aBcaBcа\n".encode(),
-                "exact canonical PTY input after late receipt and queued selection",
+                lambda: received.exists() and received.read_bytes() == (expected + "а\n").encode(),
+                "exact canonical PTY input after late receipt and second selection",
             )
-            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY),
+                             "Ab" if change_primary else "AbC")
             self.assertEqual(
                 self.selection_text(Gdk.SELECTION_CLIPBOARD),
                 "startup clipboard baseline",
@@ -12508,6 +12530,9 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_selection_late_receipt_same_pane_completes(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=False)
+
+    def test_vte_selection_late_receipt_refuses_changed_primary(self) -> None:
+        self.check_vte_selection_late_receipt(switch_pane=False, change_primary=True)
 
     def test_vte_selection_receipt_after_busy_keeps_queued_pane(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=True, past_busy_budget=True)

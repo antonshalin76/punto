@@ -8114,15 +8114,20 @@ void test_prewrite_timeout_retry_contract() {
     guard::payload_property = property;
     unsigned int calls = 0;
     bool called_held = false;
-    const std::function<bool()> check = [&] {
+    const auto caller_deadline = Clock::now() + 200ms;
+    bool bounded_admission = false;
+    const std::function<bool(Clock::time_point)> check = [&](auto deadline) {
       ++calls;
       called_held = guard::held;
+      const auto now = Clock::now();
+      bounded_admission = now < deadline && deadline <= now + 10ms &&
+                          deadline < caller_deadline;
       return admit;
     };
     const auto pub = manager->set_payload_if_owner(
-        sel, *origin, manager->text_payload("admit-new"), Clock::now() + 200ms,
+        sel, *origin, manager->text_payload("admit-new"), caller_deadline,
         false, nullptr, &check);
-    expect(calls == 1 && called_held && guard::grabs == 2 &&
+    expect(calls == 1 && called_held && bounded_admission && guard::grabs == 2 &&
                guard::releases == 2 && !guard::held && guard::responses == 1 &&
                guard::responses_while_held == 0 && manager->is_open() &&
                pub.submitted == admit && pub.completed == admit &&

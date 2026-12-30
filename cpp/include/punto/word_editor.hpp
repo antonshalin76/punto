@@ -12,14 +12,13 @@
 #include <string_view>
 #include <vector>
 
+#include "punto/clipboard_manager.hpp"
 #include "punto/types.hpp"
 
 namespace punto {
 
 class X11Session;
-class ClipboardManager;
 class DesktopLayoutClient;
-struct SelectionData;
 
 enum class WordEditOperation {
   // Automatic corrections must also start at a native word boundary.
@@ -71,6 +70,7 @@ struct WordEditRequest {
   std::chrono::steady_clock::time_point last_text_input_at{};
   // True only when a confirmed trimEnd paste skipped separate trailing Space.
   bool trimmed_space_unrepaired = false;
+  std::optional<SelectionIdentity> expected_selection_origin = {};
 
   [[nodiscard]] bool protected_space_inverse() const noexcept {
     return repaired_trimmed_space || trimmed_space_unrepaired;
@@ -134,7 +134,8 @@ class WordEditor {
 public:
   using WaitFunction =
       std::function<bool(std::chrono::steady_clock::time_point)>;
-  using InputIdleFunction = std::function<bool()>;
+  using InputIdleFunction =
+      std::function<bool(std::chrono::steady_clock::time_point)>;
   explicit WordEditor(
       X11Session &session, WaitFunction wait = {},
       InputIdleFunction input_idle = {},
@@ -153,6 +154,8 @@ public:
   [[nodiscard]] std::string_view active_editor_token() const noexcept {
     return active_editor_token_;
   }
+  [[nodiscard]] std::optional<SelectionIdentity>
+  selection_origin() const noexcept;
   [[nodiscard]] std::optional<std::string>
   editor_context(std::chrono::steady_clock::time_point deadline,
                  std::string_view expected_token = {}, WaitFunction wait = {},
@@ -177,6 +180,8 @@ private:
   // Negative provenance only: it cannot authorize an old selection or replay.
   std::unique_ptr<RevokedWordContext> revoked_word_context_;
   std::string active_editor_token_;
+  std::optional<SelectionIdentity> active_selection_origin_;
+  bool executing_ = false;
   std::uint64_t clipboard_session_ = 0;
 };
 

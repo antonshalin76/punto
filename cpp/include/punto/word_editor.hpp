@@ -2,6 +2,7 @@
 
 #include <linux/input.h>
 
+#include <array>
 #include <bitset>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +20,11 @@ namespace punto {
 
 class X11Session;
 class DesktopLayoutClient;
+
+struct PrintableKeys {
+  std::array<std::bitset<KEY_CNT>, 2> levels;
+  std::bitset<KEY_CNT> shifts;
+};
 
 enum class WordEditOperation {
   // Automatic corrections must also start at a native word boundary.
@@ -140,7 +146,7 @@ public:
   explicit WordEditor(
       X11Session &session, WaitFunction wait = {},
       InputIdleFunction input_idle = {},
-      std::function<bool(const std::bitset<KEY_CNT> &)> can_complete_space = {},
+      std::function<bool(const PrintableKeys &)> can_complete_space = {},
       std::function<bool(std::chrono::steady_clock::time_point, int, short)>
           wait_peer = {});
   ~WordEditor();
@@ -166,15 +172,14 @@ public:
                  bool preparation = false);
 
 private:
-  [[nodiscard]] bool open_clipboard(std::uint64_t generation,
-                                    std::chrono::steady_clock::time_point deadline);
+  [[nodiscard]] bool ensure_clipboard(std::uint64_t generation);
   struct PendingPaste;
   struct RetainedWordSelection;
   struct RevokedWordContext;
   X11Session &session_;
   WaitFunction wait_;
   InputIdleFunction input_idle_;
-  std::function<bool(const std::bitset<KEY_CNT> &)> can_complete_space_;
+  std::function<bool(const PrintableKeys &)> can_complete_space_;
   std::function<bool(std::chrono::steady_clock::time_point, int, short)>
       wait_peer_;
   std::unique_ptr<ClipboardManager> clipboard_;

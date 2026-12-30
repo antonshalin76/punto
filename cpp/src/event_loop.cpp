@@ -899,7 +899,7 @@ int EventLoop::run() {
         *x11_session_,
         [this](auto deadline) { return wait_and_buffer(deadline); },
         [this](auto deadline) { return macro_input_idle(deadline); },
-        [this](const std::bitset<KEY_CNT> &printable) {
+        [this](const PrintableKeys &printable) {
           return macro_can_complete_space(printable);
         },
         [this](auto deadline, int peer_fd, short peer_events) {
@@ -2719,6 +2719,17 @@ void EventLoop::queue_manual_word_edit(
     candidate.selection_origin = word_editor_->begin_selection();
     if (!candidate.selection_origin)
       return;
+    // PRIMARY can survive a focus move to another pane in the same window.
+    const auto child = word_editor_->editor_context(
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{100},
+        {}, [this](auto until) {
+          std::this_thread::sleep_until(until);
+          return !stop_requested_.load(std::memory_order_relaxed);
+        });
+    if (!child || child->empty())
+      return;
+    candidate.editor_token = *child;
+    candidate.bind_editor_token = true;
   }
   raw_word_candidate_ = std::move(candidate);
 }
@@ -3950,8 +3961,7 @@ bool EventLoop::macro_input_idle(
   return false;
 }
 
-bool EventLoop::macro_can_complete_space(
-    const std::bitset<KEY_CNT> &printable) {
+bool EventLoop::macro_can_complete_space(const PrintableKeys &printable) {
   if (!macro_active_ || ingress_transport_ || held_tab_ || !x11_session_ ||
       !x11_session_->is_valid())
     return false;
@@ -3964,15 +3974,16 @@ bool EventLoop::macro_can_complete_space(
       keyboard_observation_ && keyboard_observation_->num_lock_mask != 0 &&
       (keyboard_observation_->locked_mods &
        keyboard_observation_->num_lock_mask) != 0;
-  const auto plain_printable_key = [num_lock_on,
-                                    &printable](ScanCode code) noexcept {
-    if (code >= printable.size() || !printable.test(code))
+  std::optional<ScanCode> shift;
+  bool shifted_text = false;
+  const auto printable_key = [&](ScanCode code) noexcept {
+    if (code >= KEY_CNT || !printable.levels[shift.has_value()].test(code))
       return false;
     if (code == KEY_SPACE)
-      return true;
+      return !shift;
     if (!is_letter_key(code))
       return false;
-    return !is_keypad_numeric(code) || num_lock_on;
+    return !is_keypad_numeric(code) || (num_lock_on && !shift);
   };
 
   std::bitset<KEY_CNT> pending_pressed{};
@@ -3989,7 +4000,7 @@ bool EventLoop::macro_can_complete_space(
           (ipc_mailbox_ && ipc_mailbox_->has_pending_mutation()))
         return false;
       if (ready == 0)
-        return !frame_has_key && !pending_msc && input_frame_size_ == 0;
+        return !shift && !frame_has_key && !pending_msc && input_frame_size_ == 0;
       if (ready < 0 || descriptors[0].revents != POLLIN ||
           pending_events_.size() >= kMacroEventCapacity ||
           read_and_buffer_input_event() != MacroReadStatus::Ready ||
@@ -4003,11 +4014,23 @@ bool EventLoop::macro_can_complete_space(
       if (pending_msc)
         return false;
       pending_msc = true;
-    } else if (event.type == EV_KEY && plain_printable_key(event.code)) {
-      if (event.value == 1) {
+    } else if (event.type == EV_KEY && event.code < KEY_CNT) {
+      // Only a complete mapped Shift chord containing printable input can
+      // follow a repaired separator. A lone modifier is still a cancellation.
+      if (printable.shifts.test(event.code)) {
+        if (event.value == 1 && !shift) {
+          shift = event.code;
+          shifted_text = false;
+        } else if (event.value == 0 && shift == event.code && shifted_text) {
+          shift.reset();
+        } else {
+          return false;
+        }
+      } else if (event.value == 1 && printable_key(event.code)) {
+        shifted_text |= shift.has_value();
         pending_pressed.set(event.code);
       } else if (event.value == 2) {
-        if (!pending_pressed.test(event.code))
+        if (!pending_pressed.test(event.code) || !printable_key(event.code))
           return false;
       } else if (event.value == 0) {
         if (!pending_pressed.test(event.code))

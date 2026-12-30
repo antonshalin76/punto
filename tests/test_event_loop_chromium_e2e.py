@@ -380,7 +380,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 'a.addEventListener("keydown",e=>{if(e.key==="ArrowRight")rightDown++});'
                 'a.addEventListener("keyup",e=>{if(e.key==="ArrowRight")rightUp++});')
             cleanup_state = "[rightDown,rightUp],"
-        if rollback_mode:
+        if (rollback_mode or
+                self._testMethodName == "test_current_word_long_plain_layout_immediate_undo"):
             rollback_script = (
                 'let pasteEvents=0,pasteChords=0;'
                 'a.addEventListener("paste",()=>pasteEvents++);'
@@ -2682,7 +2683,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                          self.full_diagnostic()[diag:])
         self.assertEqual(self.keyboard_group(), 1)
 
-        # Mode 3: buffered ordinary letter during post-paste settle preserves Space repair.
+        # A buffered Shift chord and ordinary letter both follow the repaired space.
         self.harness.send_key(gtk.KEY_F8)
         self.pump_until(lambda: self.browser_state()[:3] == ["before ", 7, 7],
                         "mode 3 reset")
@@ -2706,13 +2707,13 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                         "mode 3 post-paste barrier reached")
         self.pump_until(lambda: self.browser_state()[:3] == ["before hello", 12, 12],
                         "mode 3 trimmed paste delivered")
-        self.harness.type_word("x")
+        self.harness.type_word("Xx")
         markers["release-after-paste-delivered"].touch(mode=0o600)
         self.wait_word_dispatches(4, "mode 3 paste dispatched")
-        self.pump_until(lambda: self.browser_state()[:3] == ["before hello x", 14, 14],
+        self.pump_until(lambda: self.browser_state()[:3] == ["before hello Xx", 15, 15],
                         "buffered letter follows the restored separator")
         self.wait_for_fresh_dom(self.browser_state()[-1], "mode 3 settled")
-        self.assertEqual(self.browser_state()[:3], ["before hello x", 14, 14])
+        self.assertEqual(self.browser_state()[:3], ["before hello Xx", 15, 15])
         mode3_repairs = [
             line for line in self.full_diagnostic()[diag:].splitlines()
             if line.startswith("[punto-e2e] trimmed_space_repair ")
@@ -3525,6 +3526,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(lambda: self.browser_state()[:3] == [expected, caret, caret],
                         "72-char plain word converted to Russian")
         self.wait_word_dispatches(1, "72-char plain layout dispatch")
+        self.assertEqual(self.browser_state()[-2], [1, 1])
         self.assertEqual(self.keyboard_group(), 1)
         self.assertEqual(self.desktop_source_role(), 1)
         self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
@@ -3537,6 +3539,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.wait_word_dispatches(2, "72-char plain inverse dispatch")
         self.wait_for_fresh_dom(self.browser_state()[-1],
                                 "fresh DOM after 72-char plain inverse")
+        self.assertEqual(self.browser_state()[-2], [2, 2])
         self.assertEqual(self.browser_state()[:3], [source, caret, caret])
         self.assertEqual(self.keyboard_group(), 0)
         self.assertEqual(self.desktop_source_role(), 0)
@@ -6766,6 +6769,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.assertFalse(self.key_is_down(key))
 
     def test_consecutive_automatic_corrections(self):
+        owner = self.clipboard_owner()
         self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
         self.harness.type_word("ghbdtn")
         self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
@@ -6773,12 +6777,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.send_key(gtk.KEY_SPACE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет ", 7, 7],
                         "first browser automatic correction")
+        self.assertEqual(self.clipboard_owner(), owner)
         self.harness.type_word("hello")
         self.pump_until(lambda: self.browser_state()[:3] == ["привет руддщ", 12, 12],
                         "second browser source word")
         self.harness.send_key(gtk.KEY_SPACE)
         self.pump_until(lambda: self.browser_state()[:3] == ["привет hello ", 13, 13],
                         "second browser automatic correction")
+        self.assertEqual(self.clipboard_owner(), owner)
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] == ["привет hello f", 14, 14],
                         "corrected English layout reaches native browser")

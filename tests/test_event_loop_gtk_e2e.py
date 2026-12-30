@@ -6526,6 +6526,24 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: self.entry.get_text() == "first привет",
                         "fresh command corrects the new selection")
 
+    def test_selection_layout_long_plain_paste_and_immediate_inverse(self) -> None:
+        self.prepare_word_editor()
+        source = "a" * 147
+        self.entry.set_text("before " + source + " after")
+        self.entry.select_region(7, 7 + len(source))
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == source,
+                        "complete long selection published")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "before " + "ф" * 147 + " after",
+                        "complete selected range converted")
+        self.send_chord((KEY_LEFTCTRL,), KEY_Z)
+        self.pump_until(lambda: self.entry.get_text() == "before " + source + " after",
+                        "long selection restored with neighbours intact", timeout=4)
+        self.assertEqual(self.entry.get_position(), 7 + len(source))
+        self.harness.type_word("f")
+        self.pump_until(lambda: self.entry.get_text() == "before " + source + "f after",
+                        "typing resumes at the restored caret")
+
     def test_selection_case_keeps_plain_trailing_spaces(self) -> None:
         self.assert_selection_correction("AbC🙂  ", "aBc🙂  ", (KEY_LEFTALT,), paste=True)
         self.assertEqual(self.keyboard_group(), 0)
@@ -12927,6 +12945,39 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_selection_during_paste_same_pane_completes(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=False, during_paste=True)
+
+    def test_vte_selection_held_hotkey_keeps_original_pane(self) -> None:
+        other = Vte.Terminal()
+        terminal, _ = self.prepare_vte_line_editor("AbC", sibling=other)
+        self.set_desktop_layout(1)
+        self.select_vte_source_word(terminal, "AbC")
+        self.layout_shortcut.enabled = False
+        strikes = []
+        other.connect("key-press-event",
+                      lambda _term, event: strikes.append(event.keyval) or False)
+        self.harness.send_events([
+            (EV_KEY, KEY_LEFTALT, 1), (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0),
+        ])
+        self.pump_until(lambda: self.output_count(KEY_LEFTALT) > 0, "Alt delivered")
+        self.pump_for(0.12)
+        other.grab_focus()
+        self.pump_until(other.has_focus, "focused sibling pane")
+        self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+        self.harness.send_events([
+            (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_LEFTALT, 0), (EV_SYN, SYN_REPORT, 0),
+        ])
+        self.pump_until(lambda: self.output_count(KEY_LEFTALT, 0) > 0, "Alt released")
+        self.pump_for(0.25)
+        self.assertNotIn(Gdk.KEY_Insert, strikes)
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        terminal.grab_focus()
+        self.pump_until(terminal.has_focus, "original pane active again")
+        self.select_vte_source_word(terminal, "AbC")
+        self.send_chord((KEY_LEFTALT,))
+        self.pump_until(lambda: "aBc" in terminal.get_text_format(Vte.Format.TEXT),
+                        "fresh shortcut corrects the original pane")
 
     def test_vte_selection_sibling_focus_before_paste_refuses(self) -> None:
         other = Vte.Terminal()

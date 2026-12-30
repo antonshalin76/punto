@@ -3871,7 +3871,10 @@ void test_active_window_kind_is_tristate_and_boundary_safe() {
   Connection manager_connection = connect_to();
   auto manager = punto::ClipboardManagerTestAccess::make(
       manager_connection.value, manager_connection.screen);
-  expect(manager->active_window_kind() == punto::ActiveWindowKind::Unknown,
+  using punto::GuiRenderer;
+  auto renderer = GuiRenderer::Code;
+  expect(manager->active_window_kind(renderer) ==
+             punto::ActiveWindowKind::Unknown && renderer == GuiRenderer::Other,
          "missing active-window property is unknown");
 
   const xcb_window_t window =
@@ -3891,7 +3894,8 @@ void test_active_window_kind_is_tristate_and_boundary_safe() {
           XCB_ATOM_STRING, 8, static_cast<std::uint32_t>(unknown_class.size()),
           unknown_class.data())));
   expect(!property_error, "publish unknown active window");
-  expect(manager->active_window_kind() == punto::ActiveWindowKind::Gui,
+  expect(manager->active_window_kind(renderer) ==
+             punto::ActiveWindowKind::Gui && renderer == GuiRenderer::Other,
          "well-formed nonterminal class uses guarded GUI execution");
 
   for (const auto &malformed :
@@ -3904,20 +3908,27 @@ void test_active_window_kind_is_tristate_and_boundary_safe() {
             XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8,
             static_cast<std::uint32_t>(malformed.size()), malformed.data())));
     expect(!property_error, "publish malformed class fixture");
-    expect(manager->active_window_kind() == punto::ActiveWindowKind::Unknown,
+    expect(manager->active_window_kind(renderer) ==
+               punto::ActiveWindowKind::Unknown && renderer == GuiRenderer::Other,
            "malformed or empty class component stays unknown");
   }
 
-  const std::string gui_class{"gedit\0Gedit\0", 12};
-  property_error = xcb_ptr(xcb_request_check(
-      window_client.value,
-      xcb_change_property_checked(window_client.value, XCB_PROP_MODE_REPLACE,
-                                  window, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8,
-                                  static_cast<std::uint32_t>(gui_class.size()),
-                                  gui_class.data())));
-  expect(!property_error, "publish allowlisted GUI active window");
-  expect(manager->active_window_kind() == punto::ActiveWindowKind::Gui,
-         "allowlisted gedit window is GUI-safe");
+  for (const auto &[gui_class, expected] : {
+           std::pair{std::string{"gedit\0Gedit\0", 12}, GuiRenderer::Other},
+           std::pair{std::string{"code\0Code\0", 10}, GuiRenderer::Code},
+           std::pair{std::string{"web\0Chromium\0", 13},
+                     GuiRenderer::ChromiumBrowser}}) {
+    property_error = xcb_ptr(xcb_request_check(
+        window_client.value,
+        xcb_change_property_checked(
+            window_client.value, XCB_PROP_MODE_REPLACE, window,
+            XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8,
+            static_cast<std::uint32_t>(gui_class.size()), gui_class.data())));
+    expect(!property_error, "publish GUI active window");
+    expect(manager->active_window_kind(renderer) ==
+               punto::ActiveWindowKind::Gui && renderer == expected,
+           "renderer preference changes delivery only for known GUI classes");
+  }
 
   const std::string terminal_class{"st\0St\0", 6};
   property_error = xcb_ptr(xcb_request_check(
@@ -3927,7 +3938,8 @@ void test_active_window_kind_is_tristate_and_boundary_safe() {
           XCB_ATOM_STRING, 8, static_cast<std::uint32_t>(terminal_class.size()),
           terminal_class.data())));
   expect(!property_error, "publish terminal active window");
-  expect(manager->active_window_kind() == punto::ActiveWindowKind::Terminal,
+  expect(manager->active_window_kind(renderer) ==
+             punto::ActiveWindowKind::Terminal && renderer == GuiRenderer::Other,
          "exact st component is a terminal window");
   xcb_disconnect(window_client.value);
 }
@@ -7165,14 +7177,15 @@ void test_baseline_stops_on_post_pump_connection_loss() {
     Connection external = connect_to(server.display.c_str());
     const xcb_window_t external_window =
         create_window(external.value, external.screen);
-    const xcb_atom_t clipboard = intern_atom(external.value, "CLIPBOARD");
+    // Inject the fault on the first baseline, now PRIMARY at gesture admission.
+    const xcb_atom_t primary = intern_atom(external.value, "PRIMARY");
     const xcb_atom_t timestamp_atom = intern_atom(external.value, "TIMESTAMP");
     const xcb_timestamp_t ownership_timestamp =
         server_timestamp(external.value, external_window);
     auto own_error = xcb_ptr(xcb_request_check(
         external.value,
         xcb_set_selection_owner_checked(external.value, external_window,
-                                        clipboard, ownership_timestamp)));
+                                        primary, ownership_timestamp)));
     expect(!own_error && xcb_flush(external.value) > 0,
            "publish external owner for second post-pump fault");
     Connection conn = connect_to(server.display.c_str());
@@ -7608,62 +7621,43 @@ void test_raw_uncertain_publication_preserves_baseline(
   }
   publication_guard_fault::reset();
   publication_guard_fault::count_all_writes = true;
-  const auto restore_status = manager->restore_payload_after_uncertain(
-      punto::Selection::Clipboard, publication, *saved,
+  const auto status = manager->check_submitted_publication(
+      punto::Selection::Clipboard, publication,
       std::chrono::steady_clock::now() + 500ms);
-  const auto restore_writes = publication_guard_fault::writes;
+  expect(status == punto::PayloadRestoreStatus::Terminal &&
+             !manager->restore_payload_if_generation(
+                 punto::Selection::Clipboard, before_generation, *saved) &&
+             publication_guard_fault::writes == 0 && !manager->is_open() &&
+             punto::ClipboardManagerTestAccess::witness(*manager) == nullptr,
+         "publisher loss never authorizes publication, including from NONE");
   publication_guard_fault::reset();
-  expect(restore_status ==
-             (foreign == ForeignDisposition::Absent
-                  ? punto::PayloadRestoreStatus::Restored
-                  : punto::PayloadRestoreStatus::Terminal),
-         "continuous own-release proof required; foreign copy/release returns "
-         "Terminal without rehabilitating NONE");
-  if (foreign != ForeignDisposition::Absent) {
-    auto owner = xcb_ptr(xcb_get_selection_owner_reply(
-        peer.value, xcb_get_selection_owner(peer.value, clipboard), nullptr));
-    expect(restore_writes == 0 && !manager->is_open() &&
-               punto::ClipboardManagerTestAccess::witness(*manager) == nullptr &&
-               owner &&
-               owner->owner == (foreign == ForeignDisposition::Owned
-                                    ? window
-                                    : xcb_window_t{XCB_WINDOW_NONE}),
-           "foreign history denies restoration with ZERO Set calls, cancels "
-           "witness, and preserves actual owner/NONE");
-    if (foreign == ForeignDisposition::Owned) {
-      std::exception_ptr failure;
-      std::jthread provider{[&] {
-        try {
-          serve_one_text_request(peer.value, "foreign");
-        } catch (...) {
-          failure = std::current_exception();
-        }
-      }};
-      const auto actual = probe->get_text(punto::Selection::Clipboard);
-      provider.join();
-      if (failure)
-        std::rethrow_exception(failure);
-      expect(actual == std::optional<std::string>{"foreign"},
-             "fresh peer bytes survive refusal");
-    } else {
-      const auto actual =
-          probe->get_text_with_owner(punto::Selection::Clipboard);
-      expect(actual && actual->owner == XCB_WINDOW_NONE && actual->text.empty(),
-             "foreign copy then release remains real known-empty, no baseline "
-             "republish");
-    }
+  auto owner = xcb_ptr(xcb_get_selection_owner_reply(
+      peer.value, xcb_get_selection_owner(peer.value, clipboard), nullptr));
+  expect(owner && owner->owner == (foreign == ForeignDisposition::Owned
+                                       ? window
+                                       : xcb_window_t{XCB_WINDOW_NONE}),
+         "current owner or empty clipboard survives proof completion");
+  if (foreign == ForeignDisposition::Owned) {
+    std::exception_ptr failure;
+    std::jthread provider{[&] {
+      try {
+        serve_one_text_request(peer.value, "foreign");
+      } catch (...) {
+        failure = std::current_exception();
+      }
+    }};
+    const auto actual = probe->get_text(punto::Selection::Clipboard);
+    provider.join();
+    if (failure)
+      std::rethrow_exception(failure);
+    expect(actual == std::optional<std::string>{"foreign"},
+           "fresh peer bytes survive refusal");
   } else {
-    expect(restore_writes == 1 && manager->is_open() &&
-               manager->get_text(punto::Selection::Clipboard) ==
-                   std::optional<std::string>{"baseline"},
-           "same manager restores baseline exactly once, never retries paste");
-    publication_guard_fault::count_all_writes = true;
-    expect(!manager->restore_payload_if_generation(punto::Selection::Clipboard,
-                                                   before_generation, *saved) &&
-               publication_guard_fault::writes == 0,
-           "pre-adoption generation never gains restore authority over the new "
-           "publisher");
-    publication_guard_fault::reset();
+    const auto actual =
+        probe->get_text_with_owner(punto::Selection::Clipboard);
+    expect(actual && actual->owner == XCB_WINDOW_NONE && actual->text.empty(),
+           "clipboard remains known-empty after release, no baseline "
+           "republish");
   }
   expect(
       saved->payload->at(0).bytes ==
@@ -8566,14 +8560,9 @@ void test_prewrite_timeout_retry_contract() {
     xcb_disconnect(peer.value);
   }
 
-  // 9. Uncertain restore typed status: AwaitingProof while waiting on witness,
-  // wrong/dead witness -> Terminal, holder loss during RestoreUncertain keeps
-  // witness_id ownership and recovers on observer #2, and post-adoption
-  // Retryable + foreign copy safety -> Terminal without overwriting peer.
+  // 9a. The submitted Set stays pending only through the publisher's release.
   {
-    // 9a. AwaitingProof while server paused, wrong witness_id, dead witness,
-    // and holder loss during RestoreUncertain (depth-3 witness chain).
-    auto manager = raw_manager(server.display.c_str(), 3);
+    auto manager = raw_manager(server.display.c_str(), 1);
     expect(manager->set_text(sel, "uncertain-base") ==
                punto::ClipboardResult::Ok,
            "baseline for uncertain typed status");
@@ -8594,44 +8583,31 @@ void test_prewrite_timeout_retry_contract() {
     // history is still G0 -> AwaitingProof (never Terminal!).
     const auto wrong_id = punto::PayloadPublication{true, false, 0,
                                                     pub.witness_id + 99, false};
-    expect(manager->restore_payload_after_uncertain(
-               sel, wrong_id, *saved, Clock::now() + 10ms) ==
+    expect(manager->check_submitted_publication(
+               sel, wrong_id, Clock::now() + 10ms) ==
                punto::PayloadRestoreStatus::Terminal &&
                Access::witness(*manager) != nullptr,
            "mismatched witness_id returns Terminal without cancelling live "
            "witness");
-    expect(manager->restore_payload_after_uncertain(
-               sel, pub, *saved, Clock::now() + 10ms) ==
+    expect(manager->check_submitted_publication(
+               sel, pub, Clock::now() + 10ms) ==
                punto::PayloadRestoreStatus::AwaitingProof &&
                Access::witness(*manager) != nullptr,
            "delayed witness observation at G returns AwaitingProof");
     (void)::kill(server.pid, SIGCONT);
 
-    // Trigger holder loss DURING RestoreUncertain on observer #1!
-    auto *observer1 = Access::witness(*manager);
-    expect(observer1 != nullptr && observer1->is_open(),
-           "observer #1 ready for adoption");
-    Access::request_timeout(*observer1, 10ms);
-    guard::reset(Access::connection(*observer1));
-    guard::stage = guard::Stage::SetStop;
-    guard::server = server.pid;
-    const auto mid_restore = manager->restore_payload_after_uncertain(
-        sel, pub, *saved, Clock::now() + 40ms);
-    (void)::kill(server.pid, SIGCONT);
-    expect(guard::consumed && guard::writes == 1 && !manager->is_open() &&
-               mid_restore == punto::PayloadRestoreStatus::AwaitingProof &&
-               Access::witness(*manager) != nullptr &&
-               Access::witness(*manager)->is_open(),
-           "holder loss during RestoreUncertain keeps witness_id ownership and "
-           "returns AwaitingProof with observer #2 alive");
+    guard::count_all_writes = true;
+    const auto until = Clock::now() + 300ms;
+    auto status = punto::PayloadRestoreStatus::AwaitingProof;
+    while (status == punto::PayloadRestoreStatus::AwaitingProof &&
+           Clock::now() < until) {
+      status = manager->check_submitted_publication(sel, pub, until);
+    }
+    expect(status == punto::PayloadRestoreStatus::Terminal &&
+               guard::writes == 0 && !manager->is_open() &&
+               Access::witness(*manager) == nullptr,
+           "release ends observation without promoting a new publisher");
     guard::reset();
-    const auto recovered = manager->restore_payload_after_uncertain(
-        sel, pub, *saved, Clock::now() + 300ms);
-    expect(recovered == punto::PayloadRestoreStatus::Restored &&
-               manager->is_open() && Access::witness(*manager) == nullptr &&
-               manager->get_text(sel) ==
-                   std::optional<std::string>{"uncertain-base"},
-           "observer #2 completes RestoreUncertain under the same witness_id");
   }
   // 9b. Dead witness -> Terminal.
   {
@@ -8654,8 +8630,8 @@ void test_prewrite_timeout_retry_contract() {
                Access::witness(*manager) != nullptr,
            "uncertain publication before closing witness");
     Access::witness(*manager)->close();
-    expect(manager->restore_payload_after_uncertain(
-               sel, pub, *saved, Clock::now() + 200ms) ==
+    expect(manager->check_submitted_publication(
+               sel, pub, Clock::now() + 200ms) ==
                punto::PayloadRestoreStatus::Terminal &&
                Access::witness(*manager) == nullptr,
            "dead witness returns Terminal immediately");
@@ -8684,11 +8660,9 @@ void test_prewrite_timeout_retry_contract() {
     SessionFixture(const SessionFixture &) = delete;
     SessionFixture &operator=(const SessionFixture &) = delete;
   };
-  // 9c. Post-adoption transient GrabStop -> Retryable (both raw and
-  // X11Session-backed with closed replacement witness); then either clean
-  // recovery (Restored) or foreign copy after adoption (Terminal, 0 writes).
+  // 9c. Neither idle service nor a later call can publish from NONE.
   for (const bool session_backed : {false, true}) {
-    for (const bool foreign_after_adoption : {false, true}) {
+    for (const bool foreign_after_loss : {false, true}) {
       std::optional<SessionFixture> session_fixture;
       std::unique_ptr<punto::ClipboardManager> manager;
       if (session_backed) {
@@ -8702,81 +8676,54 @@ void test_prewrite_timeout_retry_contract() {
       Connection peer = connect_to(server.display.c_str());
       const auto peer_win = create_window(peer.value, peer.screen);
       const auto clipboard = intern_atom(peer.value, "CLIPBOARD");
-      expect(manager->set_text(sel, "adopted-base") ==
+      expect(manager->set_text(sel, "publisher-base") ==
                  punto::ClipboardResult::Ok,
-             "baseline for post-adoption retry");
+             "baseline for publisher loss");
       const auto saved = manager->capture_payload(sel, Clock::now() + 200ms);
-      expect(saved && saved->payload, "snapshot for post-adoption retry");
+      expect(saved && saved->payload, "snapshot for publisher loss");
       Access::request_timeout(*manager, 10ms);
       guard::reset(Access::connection(*manager));
       guard::stage = guard::Stage::SetStop;
       guard::server = server.pid;
       const auto pub = manager->set_payload_if_owner(
-          sel, saved->origin, manager->text_payload("adopted-temp"),
+          sel, saved->origin, manager->text_payload("publisher-temp"),
           Clock::now() + 30ms, true);
       (void)::kill(server.pid, SIGCONT);
       guard::reset();
       expect(pub.submitted && !pub.completed && !manager->is_open() &&
                  Access::witness(*manager) != nullptr,
-             "uncertain publication before adoption");
-      auto *observer1 = Access::witness(*manager);
-      Access::request_timeout(*observer1, 10ms);
-      guard::reset(Access::connection(*observer1));
-      guard::stage = guard::Stage::GrabStop;
-      guard::server = server.pid;
-      std::jthread resume{[pid = server.pid](std::stop_token stop) {
-        while (!guard::stopped.load() && !stop.stop_requested())
-          std::this_thread::sleep_for(100us);
-        if (guard::stopped.load()) {
-          std::this_thread::sleep_for(18ms);
-          (void)::kill(pid, SIGCONT);
-        }
-      }};
-      const auto first = manager->restore_payload_after_uncertain(
-          sel, pub, *saved, Clock::now() + 200ms);
-      (void)::kill(server.pid, SIGCONT);
-      resume.request_stop();
-      resume.join();
-      expect(guard::consumed && guard::writes == 0 && !guard::held &&
-                 first == punto::PayloadRestoreStatus::Retryable &&
-                 manager->is_open(),
-             "post-adoption 10ms grab stall returns Retryable on adopted "
-             "connection with zero writes");
+             "uncertain publication before observing loss");
+      const auto released =
+          Access::witness(*manager)->get_selection_identity(sel);
+      expect(released && released->owner == XCB_WINDOW_NONE,
+             "observer confirms publisher release");
+      guard::count_all_writes = true;
+      expect(manager->check_submitted_publication(
+                 sel, pub, Clock::now() + 200ms) ==
+                 punto::PayloadRestoreStatus::Terminal &&
+                 !manager->is_open() && Access::witness(*manager) == nullptr &&
+                 guard::writes == 0,
+             "release retires witness without any Set request");
       guard::reset();
-      if (session_backed) {
-        expect(Access::witness(*manager) != nullptr &&
-                   Access::witness(*manager)->is_open(),
-               "post-adoption Retryable keeps replacement session witness open");
-        Access::witness(*manager)->close();
-      }
-      if (foreign_after_adoption) {
+      if (foreign_after_loss) {
         expect(!xcb_ptr(xcb_request_check(
                    peer.value, xcb_set_selection_owner_checked(
                                    peer.value, peer_win, clipboard,
                                    XCB_CURRENT_TIME))),
-               "foreign peer copies after witness adoption");
-        guard::reset(Access::connection(*manager));
-        guard::count_all_writes = true;
-        const auto second = manager->restore_payload_after_uncertain(
-            sel, pub, *saved, Clock::now() + 200ms);
-        expect(second == punto::PayloadRestoreStatus::Terminal &&
-                   guard::writes == 0 && Access::witness(*manager) == nullptr,
-               "foreign copy after witness adoption returns Terminal with zero "
-               "writes");
-        guard::reset();
-      } else {
-        guard::reset(Access::connection(*manager));
-        guard::count_all_writes = true;
-        const auto second = manager->restore_payload_after_uncertain(
-            sel, pub, *saved, Clock::now() + 200ms);
-        expect(second == punto::PayloadRestoreStatus::Restored &&
-                   guard::writes == 1 && manager->is_open() &&
-                   Access::witness(*manager) == nullptr &&
-                   manager->get_text(sel) ==
-                       std::optional<std::string>{"adopted-base"},
-               "retry after post-adoption Retryable restores baseline");
-        guard::reset();
+               "foreign peer copies after publisher loss");
       }
+      guard::count_all_writes = true;
+      const auto second = manager->check_submitted_publication(
+          sel, pub, Clock::now() + 200ms);
+      auto current = xcb_ptr(xcb_get_selection_owner_reply(
+          peer.value, xcb_get_selection_owner(peer.value, clipboard), nullptr));
+      expect(second == punto::PayloadRestoreStatus::Terminal &&
+                 guard::writes == 0 && current &&
+                 current->owner == (foreign_after_loss
+                                        ? peer_win
+                                        : xcb_window_t{XCB_WINDOW_NONE}),
+             "idle check cannot republish or replace a later owner");
+      guard::reset();
       xcb_disconnect(peer.value);
     }
   }
@@ -8819,8 +8766,8 @@ void test_prewrite_timeout_retry_contract() {
     }
     guard::reset(Access::connection(*Access::witness(manager)));
     guard::count_all_writes = true;
-    expect(manager.restore_payload_after_uncertain(
-               sel, pub, *saved, Clock::now() + 200ms) ==
+    expect(manager.check_submitted_publication(
+               sel, pub, Clock::now() + 200ms) ==
                punto::PayloadRestoreStatus::Terminal &&
                Access::witness(manager) == nullptr && guard::writes == 0,
            "invalid/mismatched session returns Terminal immediately with zero "
@@ -9056,7 +9003,7 @@ void test_prewrite_timeout_retry_contract() {
                disconnected == punto::PayloadRestoreStatus::Terminal,
            "pre-submission disconnect ends the live restore");
     guard::reset();
-    expect(manager.restore_payload_after_uncertain(sel, pub, *saved,
+    expect(manager.check_submitted_publication(sel, pub,
                                                    Clock::now() + 200ms) ==
                punto::PayloadRestoreStatus::Terminal,
            "pre-submission loss cannot be adopted as an uncertain restore");
@@ -9089,22 +9036,20 @@ void test_prewrite_timeout_retry_contract() {
            "post-submission disconnect keeps fresh restore proof as "
            "AwaitingProof");
     guard::reset();
+    guard::count_all_writes = true;
     const auto recovery_deadline = Clock::now() + 300ms;
-    auto recovered = punto::PayloadRestoreStatus::AwaitingProof;
-    while (recovered == punto::PayloadRestoreStatus::AwaitingProof &&
+    auto result = punto::PayloadRestoreStatus::AwaitingProof;
+    while (result == punto::PayloadRestoreStatus::AwaitingProof &&
            Clock::now() < recovery_deadline) {
-      recovered = manager.restore_payload_after_uncertain(sel, pub, *saved,
-                                                          recovery_deadline);
-      if (recovered == punto::PayloadRestoreStatus::AwaitingProof) {
+      result = manager.check_submitted_publication(sel, pub, recovery_deadline);
+      if (result == punto::PayloadRestoreStatus::AwaitingProof)
         std::this_thread::sleep_for(2ms);
-      }
     }
-    expect(recovered == punto::PayloadRestoreStatus::Restored &&
-               manager.is_open() &&
-               manager.get_text(sel) ==
-                   std::optional<std::string>{"post-sub-base"},
-           "fresh restore proof completes uncertain recovery after live "
-           "submission");
+    expect(result == punto::PayloadRestoreStatus::Terminal &&
+               !manager.is_open() && !Access::witness(manager) &&
+               guard::writes == 0,
+           "lost restore publisher completes observation without another Set");
+    guard::reset();
   }
 }
 

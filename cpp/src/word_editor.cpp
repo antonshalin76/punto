@@ -483,7 +483,7 @@ bool resolve_locked_levels(
     bool terminal_paste = false, Translation translation = Translation::None,
     std::span<const KeyEntry> physical_keys = {},
     bool match_replacement_text = false,
-    std::array<std::bitset<KEY_CNT>, 2> *printable_by_group = nullptr,
+    std::array<PrintableKeys, 2> *printable_by_group = nullptr,
     const std::array<std::uint8_t, 256> *modifier_masks = nullptr) {
   if (printable_by_group != nullptr) {
     *printable_by_group = {};
@@ -566,6 +566,11 @@ bool resolve_locked_levels(
     if (printable_by_group != nullptr && key >= 8 && key != kTab) {
       const auto code = static_cast<std::size_t>(key - 8);
       const int sym_length = xcb_xkb_key_sym_map_syms_length(keys.data);
+      if ((code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) &&
+          modifier_masks && (*modifier_masks)[key] == XCB_MOD_MASK_SHIFT) {
+        for (auto &printable : *printable_by_group)
+          printable.shifts.set(code);
+      }
       if (code < KEY_CNT && sym_length > 0 &&
           (modifier_masks == nullptr || (*modifier_masks)[key] == 0) &&
           !is_modifier(static_cast<ScanCode>(code)) && groups > 0 &&
@@ -579,30 +584,32 @@ bool resolve_locked_levels(
             continue;
           }
           const auto &type = key_types[type_index];
-          const auto level = level_for(type, 0);
-          const auto offset = effective * keys.data->width + level;
-          if (level >= type.value->numLevels || level >= keys.data->width ||
-              offset >= sym_count) {
-            continue;
+          for (unsigned int shift = 0; shift < 2; ++shift) {
+            const auto level = level_for(type, shift);
+            const auto offset = effective * keys.data->width + level;
+            if (level >= type.value->numLevels || level >= keys.data->width ||
+                offset >= sym_count) {
+              continue;
+            }
+            std::array<char, 8> text{};
+            const int length =
+                xkb_keysym_to_utf8(symbols[offset], text.data(), text.size());
+            if (length <= 1) {
+              continue;
+            }
+            const std::string_view utf8{text.data(),
+                                        static_cast<std::size_t>(length - 1)};
+            if (!g_utf8_validate(utf8.data(), static_cast<gssize>(utf8.size()),
+                                 nullptr) ||
+                utf8_codepoint_count(utf8) != 1) {
+              continue;
+            }
+            const gunichar ch = g_utf8_get_char(utf8.data());
+            if (!g_unichar_isprint(ch) || g_unichar_iscntrl(ch) || ch == '\t') {
+              continue;
+            }
+            (*printable_by_group)[group].levels[shift].set(code);
           }
-          std::array<char, 8> text{};
-          const int length =
-              xkb_keysym_to_utf8(symbols[offset], text.data(), text.size());
-          if (length <= 1) {
-            continue;
-          }
-          const std::string_view utf8{text.data(),
-                                      static_cast<std::size_t>(length - 1)};
-          if (!g_utf8_validate(utf8.data(), static_cast<gssize>(utf8.size()),
-                               nullptr) ||
-              utf8_codepoint_count(utf8) != 1) {
-            continue;
-          }
-          const gunichar ch = g_utf8_get_char(utf8.data());
-          if (!g_unichar_isprint(ch) || g_unichar_iscntrl(ch) || ch == '\t') {
-            continue;
-          }
-          (*printable_by_group)[group].set(code);
         }
       }
     }
@@ -1888,7 +1895,7 @@ struct WordEditor::RevokedWordContext {
 
 WordEditor::WordEditor(
     X11Session &session, WaitFunction wait, InputIdleFunction input_idle,
-    std::function<bool(const std::bitset<KEY_CNT> &)> can_complete_space,
+    std::function<bool(const PrintableKeys &)> can_complete_space,
     std::function<bool(std::chrono::steady_clock::time_point, int, short)>
         wait_peer)
     : session_(session), wait_(std::move(wait)),
@@ -1901,7 +1908,8 @@ WordEditor::~WordEditor() = default;
 
 bool WordEditor::busy() const noexcept {
   return has_pending_paste() &&
-         (pending_->restore_only_at || pending_->waiting_for_delivery());
+         (pending_->uncertain_restore || pending_->restore_only_at ||
+          pending_->waiting_for_delivery());
 }
 
 bool WordEditor::has_pending_paste() const noexcept {
@@ -1911,12 +1919,12 @@ bool WordEditor::has_pending_paste() const noexcept {
                       Clock::now() < pending_->retirement_deadline);
 }
 
-bool WordEditor::open_clipboard(std::uint64_t generation, Deadline deadline) {
+bool WordEditor::ensure_clipboard(std::uint64_t generation) {
   if (!clipboard_) {
     clipboard_ = std::make_unique<ClipboardManager>(session_, kClipboardBudget);
     clipboard_session_ = generation;
   }
-  return clipboard_session_ == generation && clipboard_->open(deadline);
+  return clipboard_session_ == generation;
 }
 
 std::optional<SelectionIdentity> WordEditor::begin_selection() {
@@ -1926,13 +1934,10 @@ std::optional<SelectionIdentity> WordEditor::begin_selection() {
   const auto lease = session_.acquire_write_lease();
   if (!lease || !lease->valid() || !lease->info().wayland_display.empty() ||
       (pending_ && (!clipboard_ || !clipboard_->is_open())) ||
-      !open_clipboard(lease->generation(), deadline))
+      !ensure_clipboard(lease->generation()))
     return std::nullopt;
-  const auto source =
-      clipboard_->get_selection_identity(Selection::Primary, deadline);
-  if (!source || source->owner == XCB_WINDOW_NONE || !lease->valid())
-    return std::nullopt;
-  return source->identity();
+  const auto source = clipboard_->begin_primary_selection(deadline);
+  return lease->valid() ? source : std::nullopt;
 }
 
 std::optional<SelectionIdentity>
@@ -2085,17 +2090,11 @@ void WordEditor::pump(bool input_idle) {
     }
     // ClipboardManager bounds each submitted write by its own witness.
     // The earlier paste deadline never authorizes or retires that write.
-    const auto status = clipboard_->restore_payload_after_uncertain(
-        Selection::Clipboard, pending_->publication, pending_->previous,
+    const auto status = clipboard_->check_submitted_publication(
+        Selection::Clipboard, pending_->publication,
         Clock::now() + kRestoreAttemptBudget);
-    if (status == PayloadRestoreStatus::Restored) {
-      if (receipt) {
-        clipboard_->cancel_paste_receipt(*receipt);
-      }
-      pending_.reset();
-    } else if (status == PayloadRestoreStatus::Terminal) {
+    if (status == PayloadRestoreStatus::Terminal)
       retire_pending();
-    }
     return;
   }
   if (receipt && !pending_->restore_only_at) {
@@ -2211,7 +2210,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
   }
   // A deferral may outlive the pending receipt. Never rebind to the current pane.
-  if (selection && has_pending_paste() &&
+  if (selection &&
       (request.expected_editor_token.empty() ||
        !request.expected_selection_origin)) {
     outcome.rejection_stage = "editor_context";
@@ -2500,9 +2499,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           : std::optional<std::vector<Stroke>>{std::vector<Stroke>{}};
   bool paste_only_inverse = false;
   std::optional<Stroke> validated_paste_space;
-  std::optional<std::array<std::bitset<KEY_CNT>, 2>> printable_keys_by_group;
+  std::optional<std::array<PrintableKeys, 2>> printable_keys_by_group;
   if (expected && replacement) {
-    std::array<std::bitset<KEY_CNT>, 2> resolved_printable{};
+    std::array<PrintableKeys, 2> resolved_printable{};
     if (!resolve_locked_levels(
             connection, initial_state->locked_mods, keyboard->num_lock_mask,
             keyboard->xkb_map_identity, *expected, *replacement, deadline,
@@ -2536,7 +2535,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         space_replacement.push_back(*space_stroke);
       }
     }
-    std::array<std::bitset<KEY_CNT>, 2> resolved_printable{};
+    std::array<PrintableKeys, 2> resolved_printable{};
     if (!resolve_locked_levels(
             connection, initial_state->locked_mods, keyboard->num_lock_mask,
             keyboard->xkb_map_identity, no_expected, space_replacement,
@@ -2575,7 +2574,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return outcome;
   }
   outcome.rejection_stage = "clipboard_open";
-  if (!open_clipboard(lease->generation(), deadline)) {
+  if (!ensure_clipboard(lease->generation()) || !clipboard_->open(deadline)) {
     return outcome;
   }
   outcome.rejection_stage = "clipboard_budget_after_open";
@@ -2583,7 +2582,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return outcome;
   }
   outcome.rejection_stage = "active_window";
-  const auto kind = clipboard_->active_window_kind();
+  GuiRenderer renderer = GuiRenderer::Other;
+  const auto kind = clipboard_->active_window_kind(renderer);
   if (kind == ActiveWindowKind::Unknown ||
       (paste_only_inverse && kind != ActiveWindowKind::Gui) ||
       (word && !current_word && !paste_only_inverse && replacement->empty())) {
@@ -2701,6 +2701,13 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   };
   const bool tracked_manual = current_word && !request.expected.empty() &&
                               !request.expected_editor_token.empty();
+  const bool renderer_layout =
+      renderer != GuiRenderer::Other && !held_tab_paste &&
+      (request.operation == WordEditOperation::CurrentWordLayout ||
+       request.operation == WordEditOperation::Word ||
+       (inverse && !request.single_paste_selection &&
+        !request.protected_space_inverse() &&
+        request.source_layout != request.target_layout));
   const bool track_typing_position =
       kind == ActiveWindowKind::Gui &&
       (request.operation == WordEditOperation::Word || tracked_manual);
@@ -4326,7 +4333,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
 #endif
     std::uint64_t collapse_observed_us = 0;
     if (!initial_editor || range.start < 0 || count <= 0 ||
-        count > static_cast<std::int32_t>(kMaxCharacters) ||
+        count > static_cast<std::int32_t>(max_paste_chars) ||
         client_of(source.owner) != *active_client || !clipboard_time())
       return std::nullopt;
     if (!clipboard_->selection_identity_matches(Selection::Primary, source,
@@ -4519,8 +4526,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         initial_editor->selection_object != initial_editor->object;
     const bool cross_block_rich_selection =
         nested_rich_selection && initial_editor->selection_object == "/";
-    const bool verify_word_space =
-        paragraph_word || (word && !replacement && !paste_word);
+    const bool verify_word_space = word && !paste_word;
     struct TrimmedSpaceSpec {
       std::string_view object;
       std::int32_t anchor;
@@ -5118,7 +5124,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         const auto trimmed_input_idle = [&] {
           if (!can_complete_space_)
             return !input_idle_ || input_idle_(repair_deadline);
-          const std::bitset<KEY_CNT> empty_printable{};
+          const PrintableKeys empty_printable{};
           return can_complete_space_(
               printable_keys_by_group && group >= 0 && group <= 1
                   ? (*printable_keys_by_group)[static_cast<std::size_t>(group)]
@@ -5582,7 +5588,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
               prepare_space_stroke(outcome.target_layout)) {
         space_replacement.push_back(*space_stroke);
       }
-      std::array<std::bitset<KEY_CNT>, 2> resolved_printable{};
+      std::array<PrintableKeys, 2> resolved_printable{};
       if (space_replacement.size() != 1 ||
           !resolve_locked_levels(
               connection, initial_state->locked_mods, keyboard->num_lock_mask,
@@ -5972,7 +5978,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     return outcome;
   }
-  if (paste_only_inverse && !paragraph_word && request.single_paste_selection &&
+  // Long selections need a paste even when every character is a normal
+  // cursor step. Native undo can split the replacement into delete and insert.
+  if (paste_only_inverse && expected_extent <= kMaxCharacters &&
+      !paragraph_word && request.single_paste_selection &&
       !single_trailing_space_pair(request.expected, request.replacement) &&
       !plain_suffix_inverse) {
     outcome.rejection_stage = "text_plan";
@@ -6131,7 +6140,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       const bool observe_count =
           track_typing_position || paste_only_inverse ||
           valid_unrepaired_trimmed_inverse ||
-          ((paragraph_word || current_word) &&
+          ((paragraph_word || current_word || renderer_layout) &&
            collapsed_editor_range(*initial_editor));
       const auto ready = desktop_layout_->observe_editor(
           lease->info(), *editor_pid, deadline, wait_, initial_editor->token,
@@ -6586,7 +6595,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
             space_replacement.push_back(*space_stroke);
           }
         }
-        std::array<std::bitset<KEY_CNT>, 2> resolved_printable{};
+        std::array<PrintableKeys, 2> resolved_printable{};
         if ((!paragraph_word && !paste_word &&
              !protected_forward_inverse_eligible(outcome.original,
                                                  outcome.replacement)) ||
@@ -6610,7 +6619,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           validated_paste_space = space_replacement.front();
         }
       } else {
-        std::array<std::bitset<KEY_CNT>, 2> resolved_printable{};
+        std::array<PrintableKeys, 2> resolved_printable{};
         if (!replacement || replacement->empty() ||
             outcome.replacement == outcome.original ||
             !resolve_locked_levels(connection, initial_state->locked_mods,
@@ -6638,7 +6647,21 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       }
     }
     remember_position(*initial_editor);
-    if (paste_word || !replacement ||
+    // Code can refresh focus even on short words. In a browser preserve the
+    // clipboard owner while one raw-input check per key fits the replay budget.
+    const bool layout_word_paste =
+        renderer_layout && !paragraph_word && !paste_word && replacement &&
+        replacement->size() > 1 &&
+        (renderer == GuiRenderer::Code ||
+         replacement->size() > kMacroBudget / kRawKeyObservationBudget) &&
+        protected_forward_inverse_eligible(outcome.original,
+                                           outcome.replacement) &&
+        ((!ends_with_whitespace(outcome.original) &&
+          !ends_with_whitespace(outcome.replacement)) ||
+         (confirmed_paragraph_extent() && !confirmed_interior_paragraph &&
+          single_trailing_space_pair(outcome.original, outcome.replacement) &&
+          is_plain_space_stroke(replacement->back(), outcome.target_layout)));
+    if (paste_word || layout_word_paste || !replacement ||
         (paragraph_word && !direct_replay_interior_paragraph)) {
       bool paste_clean_refusal_eligible = false;
       paste_replacement(confirmed_selection.get(), false, 0,

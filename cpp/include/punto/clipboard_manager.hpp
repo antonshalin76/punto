@@ -48,6 +48,8 @@ enum class ActiveWindowKind {
   Unknown,
 };
 
+enum class GuiRenderer { Other, ChromiumBrowser, Code };
+
 struct SelectionIdentity {
   std::uint32_t owner;
   std::uint32_t selection_timestamp;
@@ -175,6 +177,8 @@ public:
   /** Snapshot observable PRIMARY history without waiting or serving peers. */
   [[nodiscard]] std::optional<SelectionIdentity>
   capture_primary_identity(std::chrono::steady_clock::time_point deadline);
+  [[nodiscard]] std::optional<SelectionIdentity>
+  begin_primary_selection(std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool
   primary_owner_continuous(const SelectionRead &before,
                            const SelectionRead &after) const noexcept;
@@ -211,16 +215,14 @@ public:
   restore_payload_if_generation(Selection sel, std::uint64_t generation,
                                 const SelectionSnapshot &previous,
                                 std::chrono::steady_clock::time_point deadline);
-  /** The baseline must be retained by the caller BEFORE set_payload_if_owner.
-   * Closed publishing connection or owner NONE alone never authorizes this. */
-  [[nodiscard]] PayloadRestoreStatus restore_payload_after_uncertain(
+  /** Resolve only the already submitted request. Owner loss ends authority. */
+  [[nodiscard]] PayloadRestoreStatus check_submitted_publication(
       Selection sel, const PayloadPublication &publication,
-      const SelectionSnapshot &previous,
       std::chrono::steady_clock::time_point deadline);
   void
   cancel_publication_witness(const PayloadPublication &publication) noexcept;
   ClipboardResult set_text(Selection sel, std::string_view text);
-  [[nodiscard]] ActiveWindowKind active_window_kind();
+  [[nodiscard]] ActiveWindowKind active_window_kind(GuiRenderer &renderer);
   [[nodiscard]] std::optional<std::uint32_t> active_client_id();
   [[nodiscard]] std::optional<std::uint32_t>
   active_client_id(std::chrono::steady_clock::time_point deadline);
@@ -360,7 +362,6 @@ private:
     xcb_timestamp_t observed_selection_timestamp = XCB_CURRENT_TIME;
     bool baseline_initialized = false;
     std::uint8_t observed_subtype = 255;
-    xcb_window_t previous_observed_owner = XCB_WINDOW_NONE;
     std::uint64_t owner_generation = 0;
     xcb_window_t last_nonempty_owner = XCB_WINDOW_NONE;
     std::uint64_t nonempty_owner_since = 0;
@@ -411,8 +412,6 @@ private:
     std::uint64_t witness_connection_generation = 0;
     std::uint64_t session_generation = 0;
     std::chrono::steady_clock::time_point deadline;
-    std::uint64_t adopted_connection_generation = 0;
-    std::uint64_t adopted_release_generation = 0;
   };
 
   struct PropertyBytes {
@@ -567,9 +566,7 @@ private:
   };
   [[nodiscard]] WitnessPreparation
   prepare_publication_witness(Selection sel, const SelectionRead &expected,
-                              std::chrono::steady_clock::time_point deadline,
-                              bool reuse = false);
-  void adopt_publication_witness() noexcept;
+                              std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] static std::optional<std::string>
   decode_text_property(const PropertyBytes &property, xcb_atom_t expected_type,
                        xcb_atom_t incr_atom);
@@ -577,7 +574,6 @@ private:
   enum class PublishPhase {
     SetPayload,
     RestoreGeneration,
-    RestoreUncertain,
     SetText,
     SetTextIfOwner,
     RestoreSelection,
@@ -651,6 +647,7 @@ private:
 
   SelectionState clipboard_;
   SelectionState primary_;
+  bool primary_changed_during_open_ = false;
 };
 
 } // namespace punto

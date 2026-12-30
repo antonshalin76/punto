@@ -99,11 +99,17 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             if self._testMethodName == "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo":
                 self.contenteditable_source = ("before ", "ghbdtn ", "")
                 contents = '<div><b>before </b><span>ghbdtn </span></div>'
+            elif self._testMethodName == "test_contenteditable_paragraph_trimmed_space_prefilled_combining_case_refuses":
+                self.contenteditable_source = ("before ", "cafe\u0301 ", "")
+                contents = '<div><b>before </b><span>cafe\u0301 </span></div>'
             elif self._testMethodName in {
                 "test_contenteditable_paragraph_automatic_layout_interior",
                 "test_contenteditable_paragraph_automatic_layout_interior_manual",
                 "test_contenteditable_paragraph_automatic_layout_interior_stale_first",
                 "test_contenteditable_paragraph_automatic_layout_interior_checked_press",
+                "test_contenteditable_paragraph_automatic_layout_interior_external_tab",
+                "test_contenteditable_paragraph_automatic_layout_interior_external_group",
+                "test_contenteditable_paragraph_automatic_layout_interior_external_click",
             }:
                 self.contenteditable_source = ("before ", "", "after")
                 contents = '<div><b>before </b><span>after</span></div>'
@@ -241,12 +247,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_redirected_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_external_tab",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_append",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_append",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo_xinput_refusal",
                 "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo",
+                "test_contenteditable_paragraph_trimmed_space_prefilled_combining_case_refuses",
                 "test_contenteditable_paragraph_current_word_double_space",
                 "test_contenteditable_paragraph_selection_layout_multiline_phrase_single_space",
                 "test_contenteditable_paragraph_selection_layout_multiline_phrase_double_space",
@@ -283,7 +291,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     'if(jumps++)return;const t=a.firstChild.querySelector("b").firstChild;'
                     'getSelection().collapse(t,t.length)});')
                 mutation_state = "jumps,"
-            if self._testMethodName == "test_contenteditable_paragraph_selection_em_dash_trimmed_space_append":
+            if self._testMethodName in {
+                "test_contenteditable_paragraph_selection_em_dash_trimmed_space_append",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_append",
+            }:
                 cleanup_script += (
                     'a.addEventListener("keydown",e=>{if(e.code==="F8"){'
                     'e.preventDefault();'
@@ -1102,19 +1113,27 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.addCleanup(markers["release"].touch, mode=0o600, exist_ok=True)
         return markers
 
-    def test_contenteditable_paragraph_selection_em_dash_trimmed_space_append(self):
+    def check_paragraph_em_dash_trimmed_space_append(self, *, selected):
         original, start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
-            selected=True
+            selected=selected
         )
+        gtk_clipboard = gtk.Gtk.Clipboard.get(gtk.Gdk.SELECTION_CLIPBOARD)
+        clipboard_changes = []
+        owner_handler = gtk_clipboard.connect(
+            "owner-change",
+            lambda _cb, event: clipboard_changes.append(event.owner),
+        )
+        self.addCleanup(gtk_clipboard.disconnect, owner_handler)
         markers = self.prepare_paste_boundary_markers("before-paste-publication")
         attempts = self.word_edit_attempts()
         diag = len(self.full_diagnostic())
         markers["arm"].touch(mode=0o600)
         try:
-            self.send_chord((gtk.KEY_LEFTSHIFT,))
+            self.send_chord((gtk.KEY_LEFTSHIFT,) if selected else ())
             self.pump_until(
                 markers["reached"].exists,
-                "paragraph selection reached pre-paste-publication barrier",
+                "paragraph selection reached pre-paste-publication barrier"
+                if selected else "paragraph word reached pre-paste-publication barrier",
                 timeout=3,
             )
             self.assertFalse(markers["arm"].exists())
@@ -1133,20 +1152,29 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             markers["release"].touch(mode=0o600, exist_ok=True)
         self.pump_until(
             lambda: self.word_edit_attempts() > attempts,
-            "appended paragraph selection resolved",
+            "appended paragraph selection resolved"
+            if selected else "appended paragraph word resolved",
             timeout=3,
         )
         self.wait_for_fresh_dom(
             self.browser_state()[-1],
-            "fresh DOM after appended paragraph selection refusal",
+            "fresh DOM after appended paragraph selection refusal"
+            if selected else "fresh DOM after appended paragraph word refusal",
         )
-        self.assertEqual(self.browser_state()[:3], [original + "after", start, end])
+        if selected:
+            self.assertEqual(self.browser_state()[:3], [original + "after", start, end])
+            self.assertEqual(
+                self.selection_text(gtk.Gdk.SELECTION_PRIMARY),
+                self.contenteditable_source[1],
+            )
+        else:
+            self.assertIn(
+                self.browser_state()[:3],
+                ([original + "after", end, end], [original + "after", start, end]),
+            )
         self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
-        self.assertEqual(
-            self.selection_text(gtk.Gdk.SELECTION_PRIMARY),
-            self.contenteditable_source[1],
-        )
         self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(clipboard_changes, [])
         self.assertNotIn("clipboard_publish generation=", self.full_diagnostic()[diag:])
         self.assertNotIn("[punto-e2e] trimmed_space_repair ", self.full_diagnostic()[diag:])
         self.assertEqual(self.clipboard_owner(), clipboard[0])
@@ -1155,6 +1183,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
         self.assertIsNone(self.harness.process.poll())
+
+    def test_contenteditable_paragraph_selection_em_dash_trimmed_space_append(self):
+        self.check_paragraph_em_dash_trimmed_space_append(selected=True)
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_append(self):
+        self.check_paragraph_em_dash_trimmed_space_append(selected=False)
 
     def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_external_tab(self):
         _original, _start, _end, clipboard = self.position_paragraph_em_dash_trimmed_space()
@@ -1639,6 +1673,18 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.check_paragraph_automatic_layout_interior(
             manual=False, replay_boundary="ack", hold_seconds=.05)
 
+    def test_contenteditable_paragraph_automatic_layout_interior_external_tab(self):
+        self.check_paragraph_automatic_layout_interior(
+            manual=True, replay_boundary="admission", external_action="tab")
+
+    def test_contenteditable_paragraph_automatic_layout_interior_external_group(self):
+        self.check_paragraph_automatic_layout_interior(
+            manual=True, replay_boundary="admission", external_action="group")
+
+    def test_contenteditable_paragraph_automatic_layout_interior_external_click(self):
+        self.check_paragraph_automatic_layout_interior(
+            manual=True, replay_boundary="admission", external_action="click")
+
     def test_contenteditable_paragraph_trimmed_space_undo(self):
         self.check_paragraph_automatic_layout(undo=True, trimmed=True)
 
@@ -1705,6 +1751,50 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertEqual(self.session_bridge_process.pid, helper_pid)
         for key in (gtk.KEY_PAUSE, gtk.KEY_Z, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+
+    def test_contenteditable_paragraph_trimmed_space_prefilled_combining_case_refuses(self):
+        original, start, end, clipboard = self.position_paragraph_em_dash_trimmed_space()
+        gtk_clipboard = gtk.Gtk.Clipboard.get(gtk.Gdk.SELECTION_CLIPBOARD)
+        clipboard_changes = []
+        owner_handler = gtk_clipboard.connect(
+            "owner-change",
+            lambda _cb, event: clipboard_changes.append(event.owner),
+        )
+        self.addCleanup(gtk_clipboard.disconnect, owner_handler)
+        daemon_pid = self.harness.process.pid
+        helper_pid = self.session_bridge_process.pid
+        attempts = self.word_edit_attempts()
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,))
+        self.pump_until(
+            lambda: self.word_edit_attempts() > attempts,
+            "decomposed combining-accent Ctrl+Pause resolved",
+            timeout=3,
+        )
+        self.wait_for_fresh_dom(
+            self.browser_state()[-1],
+            "fresh DOM after decomposed combining-accent Ctrl+Pause refusal",
+        )
+        self.assertIn(
+            self.browser_state()[:3],
+            ([original, end, end], [original, start, end]),
+        )
+        self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(clipboard_changes, [])
+        self.assertNotIn("clipboard_publish generation=", self.full_diagnostic()[diag:])
+        self.assertNotIn("[punto-e2e] trimmed_space_repair ", self.full_diagnostic()[diag:])
+        self.assertEqual(self.clipboard_owner(), clipboard[0])
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        self.assertEqual(self.harness.process.pid, daemon_pid)
+        self.assertEqual(self.session_bridge_process.pid, helper_pid)
+        self.assertIsNone(self.harness.process.poll())
+        self.assertIsNone(self.session_bridge_process.poll())
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(key))
 
     def check_paragraph_trimmed_space_manual(self, *, repeat_undo=False):
@@ -2792,7 +2882,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def check_paragraph_automatic_layout_interior(self, *, manual,
                                                   replay_boundary=None,
-                                                  hold_seconds=0.0):
+                                                  hold_seconds=0.0,
+                                                  external_action=None):
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
         helper_pid = self.session_bridge_process.pid
@@ -2829,8 +2920,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 self.addCleanup(marker.unlink, missing_ok=True)
             self.addCleanup(markers["release"].touch, mode=0o600, exist_ok=True)
         attempts = self.word_edit_attempts()
-        serial = self.browser_state()[-1]
+        state_before = self.browser_state()
+        serial = state_before[-1]
+        click_target = state_before[8] if external_action == "click" else None
         trigger = gtk.KEY_PAUSE if manual else gtk.KEY_SPACE
+        before_group = None
+        expected_group = None
         if markers is not None:
             markers["arm"].touch(mode=0o600)
             try:
@@ -2843,7 +2938,21 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     markers["arm"].exists(),
                     f"interior replay {replay_boundary} hook was consumed",
                 )
-                self.pump_for(hold_seconds)
+                if external_action == "tab":
+                    self.xdo("key", "--delay", "1", "Tab")
+                elif external_action == "group":
+                    before_group = self.keyboard_group()
+                    expected_group = 1 - before_group
+                    self.lock_keyboard_group(expected_group)
+                elif external_action == "click":
+                    left, top, decoration = click_target
+                    self.xdo(
+                        "mousemove", "--window", str(self.browser_window),
+                        str(int(left + 30)), str(int(top + decoration + 20)),
+                        "mousedown", "1", "mouseup", "1",
+                    )
+                else:
+                    self.pump_for(hold_seconds)
             finally:
                 markers["release"].touch(mode=0o600, exist_ok=True)
         else:
@@ -2853,13 +2962,44 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 lambda: self.word_edit_attempts() > attempts,
                 "stale interior replay admission resolved",
             )
-            self.pump_until(
-                lambda: self.browser_state()[:3] == ["before ghbdtn after", 14, 14],
-                "stale interior replay preserves unchanged text and collapsed caret",
-            )
-            self.wait_for_fresh_dom(self.browser_state()[-1],
-                                    "fresh DOM after stale interior replay refusal")
-            self.assertEqual(self.browser_state()[:3], ["before ghbdtn after", 14, 14])
+            if external_action in ("tab", "click"):
+                self.pump_until(
+                    lambda: self.browser_state()[6] == "b",
+                    f"external {external_action} moved focus to sibling input b",
+                )
+                self.wait_for_fresh_dom(
+                    self.browser_state()[-1],
+                    f"fresh DOM after external {external_action} interior replay refusal",
+                )
+                state = self.browser_state()
+                self.assertEqual(state[0], "before ghbdtn after")
+                self.assertEqual(state[3], "ghbdtn")
+                self.assertEqual(state[6], "b")
+                if external_action == "tab":
+                    self.assertGreater(state[9][0], 0)
+            elif external_action == "group":
+                self.pump_until(
+                    lambda: self.keyboard_group() == expected_group,
+                    "external XkbLockGroup changed active keyboard group",
+                )
+                self.wait_for_fresh_dom(
+                    self.browser_state()[-1],
+                    "fresh DOM after external XkbLockGroup interior replay refusal",
+                )
+                state = self.browser_state()
+                self.assertEqual(before_group, 1)
+                self.assertEqual(self.keyboard_group(), expected_group)
+                self.assertEqual(state[0], "before ghbdtn after")
+                self.assertIn(state[1:3], ([14, 14], [7, 14]))
+                self.assertEqual(state[3:7], ["ghbdtn", 0, 0, "a"])
+            else:
+                self.pump_until(
+                    lambda: self.browser_state()[:3] == ["before ghbdtn after", 14, 14],
+                    "stale interior replay preserves unchanged text and collapsed caret",
+                )
+                self.wait_for_fresh_dom(self.browser_state()[-1],
+                                        "fresh DOM after stale interior replay refusal")
+                self.assertEqual(self.browser_state()[:3], ["before ghbdtn after", 14, 14])
             self.assertEqual(self.dispatches(), 0)
             self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
         else:
@@ -2889,7 +3029,11 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.assert_paragraph_clipboard_restored(clipboard)
             self.assertEqual(self.dispatches(), 2)
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
-        self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+        if external_action in ("tab", "click"):
+            self.assertEqual(self.browser_state()[3], "ghbdtn")
+            self.assertEqual(self.browser_state()[6], "b")
+        else:
+            self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
         self.assertEqual(self.harness.process.pid, daemon_pid)
         self.assertEqual(self.session_bridge_process.pid, helper_pid)
         self.assertIsNone(self.harness.process.poll())

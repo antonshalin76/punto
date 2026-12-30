@@ -1265,10 +1265,15 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
             self->observation.range.at_word_start =
                 !include_prefix || g_unichar_isspace(g_utf8_get_char(text));
           if (self->request.scope == AccessibleScope::Selection) {
+            if (before.count < 0 || before.start < 0 ||
+                before.end < before.start || before.end > before.count) {
+              self->finish(AccessibleStatus::Stale);
+              return;
+            }
             auto *proof = g_variant_ref_sink(g_variant_new(
-                "(soiis)", self->observation.provider.c_str(),
+                "(soiiis)", self->observation.provider.c_str(),
                 self->observation.object.c_str(), before.start, before.end,
-                self->observation.range.sha256.c_str()));
+                before.count, self->observation.range.sha256.c_str()));
             self->observation.range.identity =
                 digest(g_variant_get_data(proof), g_variant_get_size(proof));
             g_variant_unref(proof);

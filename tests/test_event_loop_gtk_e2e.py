@@ -12321,7 +12321,9 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
 
-    def check_vte_selection_late_receipt(self, *, switch_pane: bool) -> None:
+    def check_vte_selection_late_receipt(
+        self, *, switch_pane: bool, during_paste: bool = False
+    ) -> None:
         other = Vte.Terminal()
         terminal, received = self.prepare_vte_line_editor("AbC", sibling=other)
         daemon_pid = self.harness.process.pid
@@ -12346,22 +12348,45 @@ class EventLoopGtkE2E(unittest.TestCase):
         diag_start = len(self.harness.diagnostic())
         self.send_chord((KEY_LEFTALT,))
         self.pump_until(lambda: bool(held), "first Insert held without a receipt")
-        self.pump_until(
-            lambda: "Word edit dispatch status=" in self.harness.diagnostic()[diag_start:],
-            "first command returned while still awaiting a receipt",
-        )
-        self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
-        self.assertNotIn("aBc", terminal.get_text_format(Vte.Format.TEXT))
-        self.send_chord((KEY_LEFTALT,))
-        self.pump_for(0.047)
-        self.assertTrue(terminal.has_focus())
-        self.assertEqual(
-            self.harness.diagnostic()[diag_start:].count("Word edit dispatch status="),
-            1,
-        )
-        if switch_pane:
-            other.grab_focus()
-            self.pump_until(other.has_focus, "sibling pane")
+        if during_paste:
+            self.assertTrue(terminal.has_focus())
+            self.send_chord((KEY_LEFTALT,))
+            self.pump_for(0.035)
+            self.assertEqual(
+                self.harness.diagnostic()[diag_start:].count("Word edit dispatch status="),
+                0,
+            )
+            if switch_pane:
+                other.grab_focus()
+                self.pump_until(other.has_focus, "sibling pane while buffered")
+            self.pump_for(0.025)
+            self.assertEqual(
+                self.harness.diagnostic()[diag_start:].count("Word edit dispatch status="),
+                0,
+            )
+            self.pump_until(
+                lambda: "Word edit dispatch status=" in self.harness.diagnostic()[diag_start:],
+                "first command returned while still awaiting a receipt",
+            )
+            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+            self.assertNotIn("aBc", terminal.get_text_format(Vte.Format.TEXT))
+        else:
+            self.pump_until(
+                lambda: "Word edit dispatch status=" in self.harness.diagnostic()[diag_start:],
+                "first command returned while still awaiting a receipt",
+            )
+            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")
+            self.assertNotIn("aBc", terminal.get_text_format(Vte.Format.TEXT))
+            self.send_chord((KEY_LEFTALT,))
+            self.pump_for(0.047)
+            self.assertTrue(terminal.has_focus())
+            self.assertEqual(
+                self.harness.diagnostic()[diag_start:].count("Word edit dispatch status="),
+                1,
+            )
+            if switch_pane:
+                other.grab_focus()
+                self.pump_until(other.has_focus, "sibling pane")
         terminal.paste_clipboard()
         self.pump_until(
             lambda: "aBc" in terminal.get_text_format(Vte.Format.TEXT),
@@ -12439,6 +12464,12 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_selection_late_receipt_same_pane_completes(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=False)
+
+    def test_vte_selection_during_paste_keeps_queued_pane(self) -> None:
+        self.check_vte_selection_late_receipt(switch_pane=True, during_paste=True)
+
+    def test_vte_selection_during_paste_same_pane_completes(self) -> None:
+        self.check_vte_selection_late_receipt(switch_pane=False, during_paste=True)
 
     def test_vte_selection_sibling_focus_before_paste_refuses(self) -> None:
         other = Vte.Terminal()

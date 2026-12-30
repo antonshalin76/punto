@@ -115,6 +115,8 @@ private:
   struct CapturedEvent : input_event {
     std::uint32_t source_index = 0;
     bool captured_during_protected_undo = false;
+    // A buffered Pause must not sample a later editor when the queue drains.
+    std::optional<std::string> buffered_pause_origin;
   };
   /// Обрабатывает входящее событие
   void handle_event(const CapturedEvent &ev);
@@ -141,7 +143,9 @@ private:
   /// Проверяет готовые результаты анализа и (при необходимости) применяет
   /// коррекции
   void process_ready_results();
-  void queue_manual_word_edit(HotkeyAction action);
+  void queue_manual_word_edit(
+      HotkeyAction action,
+      const std::optional<std::string> &buffered_pause_origin = std::nullopt);
   void queue_auto_word_edit(const WordResult &result);
   void finish_word_candidate(
       const X11Session::KeyboardObservation *observation = nullptr);

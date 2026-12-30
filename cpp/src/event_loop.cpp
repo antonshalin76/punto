@@ -1106,9 +1106,9 @@ int EventLoop::run() {
             continue;
 #endif
           note_input_event_accepted(ev);
-          const auto captured = capture_event(ev);
+          auto captured = capture_event(ev);
           if (held_tab_) {
-            pending_events_.push_back(captured);
+            pending_events_.push_back(std::move(captured));
           } else if (read_frame_passthrough_) {
             handle_captured_event(captured);
             if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
@@ -1120,7 +1120,7 @@ int EventLoop::run() {
             if (read_frame_events_.empty()) {
               read_frame_started_at_ = std::chrono::steady_clock::now();
             }
-            read_frame_events_.push_back(captured);
+            read_frame_events_.push_back(std::move(captured));
             if (read_frame_events_.size() > kMacroEventCapacity) {
               fail_input_pipeline();
               request_stop();
@@ -1551,7 +1551,8 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
             0x50550000 | static_cast<int>(determine_hotkey_action());
         emit_passthrough_event(request);
 #else
-        queue_manual_word_edit(determine_hotkey_action());
+        queue_manual_word_edit(determine_hotkey_action(),
+                               ev.buffered_pause_origin);
 #endif
       }
       pause_down_ = true;
@@ -2616,7 +2617,9 @@ void EventLoop::queue_undo(bool learn) {
       config_};
 }
 
-void EventLoop::queue_manual_word_edit(HotkeyAction action) {
+void EventLoop::queue_manual_word_edit(
+    HotkeyAction action,
+    const std::optional<std::string> &buffered_pause_origin) {
   if (ingress_transport_)
     return;
   using Kind = RawWordCandidate::Kind;
@@ -2649,18 +2652,25 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
     visible = buffer_.last_context().visible;
   }
   std::optional<std::string> selection_editor_token;
-  const bool bind_selection_origin =
-      selection_action && word_editor_ && word_editor_->has_pending_paste();
-  if (bind_selection_origin && x11_session_ && x11_session_->is_valid() &&
-      !config_load_pending_) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
-    selection_editor_token = word_editor_->editor_context(deadline);
+  bool require_selection_origin = false;
+  if (selection_action && buffered_pause_origin.has_value()) {
+    require_selection_origin = true;
+    if (!buffered_pause_origin->empty()) {
+      selection_editor_token = *buffered_pause_origin;
+    }
+  } else if (selection_action && word_editor_ &&
+             word_editor_->has_pending_paste()) {
+    require_selection_origin = true;
+    if (x11_session_ && x11_session_->is_valid() && !config_load_pending_) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+      selection_editor_token = word_editor_->editor_context(deadline);
+    }
   }
   // Queue replacement cancels pending analysis, not the completed editor edit.
   reset_async_state();
-  if (bind_selection_origin &&
-      (!selection_editor_token || selection_editor_token->empty())) {
+  if (require_selection_origin && (!selection_editor_token.has_value() ||
+                                   selection_editor_token->empty())) {
     return;
   }
   if (preserve_active_word) {
@@ -2690,7 +2700,7 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
     candidate.visible = std::move(visible);
   candidate.input_sequence = user_input_sequence_;
   if (selection_action) {
-    if (selection_editor_token)
+    if (selection_editor_token.has_value())
       candidate.editor_token = std::move(*selection_editor_token);
   } else if (!word.empty()) {
     candidate.history_context = history_context;
@@ -4045,7 +4055,14 @@ EventLoop::MacroReadStatus EventLoop::read_and_buffer_input_event() {
     return MacroReadStatus::Ignored;
 #endif
   note_input_event_accepted(event);
-  pending_events_.push_back(capture_event(event));
+  CapturedEvent captured = capture_event(event);
+  if (captured.type == EV_KEY && captured.code == KEY_PAUSE &&
+      captured.value == 1) {
+    captured.buffered_pause_origin.emplace(
+        word_editor_ ? word_editor_->active_editor_token()
+                     : std::string_view{});
+  }
+  pending_events_.push_back(std::move(captured));
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   if (pending_events_.size() == kMacroEventCapacity) {
     std::cerr << "[punto-e2e] macro_event_capacity reached=4096\n";
@@ -4129,7 +4146,7 @@ void EventLoop::drain_pending_events() {
   const bool capacity_drain = pending_events_.size() == kMacroEventCapacity;
 #endif
   while (!pending_events_.empty()) {
-    const auto event = pending_events_.front();
+    auto event = std::move(pending_events_.front());
     pending_events_.pop_front();
     if (read_frame_passthrough_) {
       handle_captured_event(event);
@@ -4146,13 +4163,15 @@ void EventLoop::drain_pending_events() {
     if (read_frame_events_.empty()) {
       read_frame_started_at_ = std::chrono::steady_clock::now();
     }
-    read_frame_events_.push_back(event);
+    const bool is_syn_report =
+        event.type == EV_SYN && event.code == SYN_REPORT;
+    read_frame_events_.push_back(std::move(event));
     if (read_frame_events_.size() > kMacroEventCapacity) {
       fail_input_pipeline();
       request_stop();
       break;
     }
-    if (event.type == EV_SYN && event.code == SYN_REPORT) {
+    if (is_syn_report) {
       dispatch_read_frame();
     }
     if (exit_code_ != 0 && stop_requested_.load(std::memory_order_relaxed)) {

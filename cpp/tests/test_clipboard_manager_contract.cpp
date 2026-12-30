@@ -828,6 +828,30 @@ struct ClipboardManagerTestAccess {
     return ClipboardManager::event_precedes_publication(state, event);
   }
 
+  static bool first_primary_after_empty(ClipboardManager &manager,
+                                        std::uint32_t reply,
+                                        std::uint32_t event, bool twice) {
+    manager.primary_ = {};
+    manager.primary_changed_during_open_ = false;
+    manager.empty_primary_sequence_ = reply;
+    xcb_xfixes_selection_notify_event_t change{};
+    change.selection = manager.atom_primary_;
+    change.owner = manager.window_;
+    change.subtype = XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER;
+    xcb_generic_event_t notification{};
+    std::memcpy(&notification, &change, sizeof(change));
+    notification.full_sequence = event;
+    manager.handle_owner_change(notification);
+    if (twice)
+      manager.handle_owner_change(notification);
+    manager.empty_primary_sequence_.reset();
+    return !manager.primary_changed_during_open_;
+  }
+
+  static bool clipboard_ready(const ClipboardManager &manager) {
+    return manager.clipboard_.baseline_initialized;
+  }
+
   static xcb_atom_t read_property(const ClipboardManager &manager) {
     return manager.atom_read_property_;
   }
@@ -3066,6 +3090,20 @@ void test_publication_rejects_obsolete_authority() {
           !Access::event_precedes_publication(last, 1) &&
           Access::event_precedes_publication(0, std::uint32_t{1} << 31),
       "publication serial qualifies equality, wrap and ambiguous half range");
+  {
+    Connection cold = connect_to();
+    auto probe =
+        Access::make(cold.value, cold.screen, std::chrono::milliseconds{50});
+    for (const auto reply : {0U, 1U, last}) {
+      for (const auto event : {reply - 1, reply, reply + 1, reply + (1U << 31)}) {
+        const bool first = event == reply || event == reply + 1;
+        expect(Access::first_primary_after_empty(*probe, reply, event, false) ==
+                       first &&
+                   !Access::first_primary_after_empty(*probe, reply, event, true),
+               "admit only the first PRIMARY publication after observed empty");
+      }
+    }
+  }
   Connection owner = connect_to();
   auto manager =
       Access::make(owner.value, owner.screen, std::chrono::milliseconds{50});
@@ -7813,7 +7851,12 @@ void test_prewrite_timeout_retry_contract() {
     }};
     expect(session.initialize(), "initialize private X11Session for retry");
     punto::ClipboardManager manager{session, 10ms};
+    expect(!manager.begin_primary_selection(Clock::now() + 200ms) &&
+               manager.is_open() && !Access::clipboard_ready(manager),
+           "cold PRIMARY admission defers the unrelated CLIPBOARD baseline");
     expect(manager.open(Clock::now() + 200ms), "open session ClipboardManager");
+    expect(Access::clipboard_ready(manager),
+           "regular edit initializes CLIPBOARD on the same connection");
     expect(manager.set_text(sel, "session-base") == punto::ClipboardResult::Ok,
            "own baseline on session ClipboardManager");
     const auto origin = manager.get_selection_identity(sel, Clock::now() + 200ms);

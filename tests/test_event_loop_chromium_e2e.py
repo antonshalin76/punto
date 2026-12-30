@@ -66,7 +66,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "test_extensionless_current_ru_word_with_en_desktop": "привет",
             "test_extensionless_current_en_word_with_ru_desktop": "ghbdtn",
             "test_current_word_whitespace_boundary_layout": "before ghbdtn-ghbdtn",
+            "test_current_word_held_pause_keeps_field": "ghbdtn",
             "test_current_word_long_plain_layout_immediate_undo": "before " + "ghbdtn" * 12,
+            "test_current_word_long_plain_layout_same_group_undo": "before " + "ghbdtn" * 12,
             "test_extensionless_selection_case_reselects_after_first_stroke": "before AB after",
             "test_extensionless_current_word_case_reselects_after_first_stroke": "before AB after",
             "test_extensionless_inverse_case_reselects_after_first_stroke": "before AB after",
@@ -380,8 +382,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 'a.addEventListener("keydown",e=>{if(e.key==="ArrowRight")rightDown++});'
                 'a.addEventListener("keyup",e=>{if(e.key==="ArrowRight")rightUp++});')
             cleanup_state = "[rightDown,rightUp],"
-        if (rollback_mode or
-                self._testMethodName == "test_current_word_long_plain_layout_immediate_undo"):
+        if rollback_mode or self._testMethodName in {
+            "test_current_word_long_plain_layout_immediate_undo",
+            "test_current_word_long_plain_layout_same_group_undo",
+        }:
             rollback_script = (
                 'let pasteEvents=0,pasteChords=0;'
                 'a.addEventListener("paste",()=>pasteEvents++);'
@@ -3511,16 +3515,45 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assert_layout_follows_actual_source(
             "before ghbdtn-ghbdtn", 0, "before привет-привет", 1, roundtrip=True)
 
+    def test_current_word_held_pause_keeps_field(self):
+        self.xdo("key", "End")
+        self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
+                        "first prefilled field")
+        self.harness.send_events([
+            (gtk.EV_KEY, gtk.KEY_PAUSE, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+        ])
+        self.pump_for(0.12)
+        self.xdo("key", "Tab", "End")
+        self.pump_until(lambda: self.browser_state()[3:7] == ["ghbdtn", 6, 6, "b"],
+                        "second prefilled field in the same window")
+        self.harness.send_events([
+            (gtk.EV_KEY, gtk.KEY_PAUSE, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+        ])
+        self.pump_for(0.4)
+        self.assertEqual(self.browser_state()[:7], ["ghbdtn", 6, 6, "ghbdtn", 6, 6, "b"])
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
+        self.harness.send_key(gtk.KEY_PAUSE)
+        self.pump_until(lambda: self.browser_state()[:7] ==
+                        ["ghbdtn", 6, 6, "привет", 6, 6, "b"],
+                        "fresh shortcut corrects only the second field")
+        self.wait_word_dispatches(1, "fresh word command")
+
     def test_current_word_long_plain_layout_immediate_undo(self):
+        self.check_long_plain_layout_undo(0)
+
+    def test_current_word_long_plain_layout_same_group_undo(self):
+        self.check_long_plain_layout_undo(1)
+
+    def check_long_plain_layout_undo(self, group):
         source = "before " + "ghbdtn" * 12
         expected = "before " + "привет" * 12
         caret = len(source)
         self.xdo("key", "End")
         self.pump_until(lambda: self.browser_state()[:3] == [source, caret, caret],
                         "pre-existing 72-char plain word without daemon history")
-        self.set_desktop_layout(0)
-        self.assertEqual(self.keyboard_group(), 0)
-        self.assertEqual(self.desktop_source_role(), 0)
+        self.set_desktop_layout(group)
+        self.assertEqual(self.keyboard_group(), group)
+        self.assertEqual(self.desktop_source_role(), group)
 
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(lambda: self.browser_state()[:3] == [expected, caret, caret],
@@ -3541,15 +3574,16 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                                 "fresh DOM after 72-char plain inverse")
         self.assertEqual(self.browser_state()[-2], [2, 2])
         self.assertEqual(self.browser_state()[:3], [source, caret, caret])
-        self.assertEqual(self.keyboard_group(), 0)
-        self.assertEqual(self.desktop_source_role(), 0)
+        self.assertEqual(self.keyboard_group(), group)
+        self.assertEqual(self.desktop_source_role(), group)
         self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
                         == "startup clipboard baseline",
                         "plain clipboard restored after inverse")
         self.assertEqual(self.output_count(gtk.KEY_Z), 0)
         self.harness.type_word("f")
-        self.pump_until(lambda: self.browser_state()[:3] == [source + "f", caret + 1, caret + 1],
-                        "next physical key follows restored English layout")
+        after = source + ("а" if group else "f")
+        self.pump_until(lambda: self.browser_state()[:3] == [after, caret + 1, caret + 1],
+                        "next physical key follows restored desktop layout")
         self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
         for key in (gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):

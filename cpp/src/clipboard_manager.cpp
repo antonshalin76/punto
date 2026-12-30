@@ -248,8 +248,17 @@ bool ClipboardManager::open() {
 }
 
 bool ClipboardManager::open(std::chrono::steady_clock::time_point deadline) {
+  return open_for(Selection::Clipboard, deadline);
+}
+
+bool ClipboardManager::open_for(
+    Selection sel, std::chrono::steady_clock::time_point deadline) {
   if (is_open()) {
-    return true;
+    if (sel == Selection::Primary || clipboard_.baseline_initialized ||
+        initialize_selection_baseline(Selection::Clipboard, deadline))
+      return true;
+    fail_closed();
+    return false;
   }
   close();
   if (session_ == nullptr || std::chrono::steady_clock::now() >= deadline) {
@@ -262,8 +271,8 @@ bool ClipboardManager::open(std::chrono::steady_clock::time_point deadline) {
     log_init_failure("session_lease", deadline);
     return false;
   }
-  const bool initialized =
-      initialize_connection(lease->open_bounded_connection(deadline), deadline);
+  const bool initialized = initialize_connection(
+      lease->open_bounded_connection(deadline), deadline, sel);
   if (initialized)
     connection_session_generation_ = lease->generation();
   return initialized;
@@ -271,7 +280,8 @@ bool ClipboardManager::open(std::chrono::steady_clock::time_point deadline) {
 
 bool ClipboardManager::initialize_connection(
     BoundedXcbConnection connection,
-    std::chrono::steady_clock::time_point deadline, bool initialize_baselines) {
+    std::chrono::steady_clock::time_point deadline,
+    std::optional<Selection> through) {
   if (!connection.is_open() || connection.screen_number() < 0) {
     log_init_failure("connection", deadline);
     return false;
@@ -383,13 +393,14 @@ bool ClipboardManager::initialize_connection(
       !connection_healthy()) {
     return fail("xfixes_watch");
   }
-  if (!initialize_baselines)
+  if (!through)
     return true;
   if (!initialize_selection_baseline(Selection::Primary, deadline)) {
     fail_closed();
     return false;
   }
-  if (!initialize_selection_baseline(Selection::Clipboard, deadline)) {
+  if (through == Selection::Clipboard &&
+      !initialize_selection_baseline(Selection::Clipboard, deadline)) {
     fail_closed();
     return false;
   }
@@ -674,7 +685,11 @@ bool ClipboardManager::initialize_selection_baseline(
       return fail("selection_owner");
     }
 
+    // XFixes may already have queued the first owner after the empty reply.
+    if (sel == Selection::Primary && owner->owner == XCB_WINDOW_NONE)
+      empty_primary_sequence_ = owner_cookie.sequence;
     (void)pump_events_until(deadline);
+    empty_primary_sequence_.reset();
     if (!connection_healthy()) {
       return fail("selection_pump");
     }
@@ -1768,7 +1783,11 @@ void ClipboardManager::handle_owner_change(
   } else if (change.selection == atom_primary_) {
     // Ctrl+A can first publish PRIMARY while the cold connection opens.
     // A prior owner, a second publication or an unknown baseline is ambiguous.
-    if (!primary_.baseline_initialized ||
+    const bool after_empty =
+        empty_primary_sequence_ &&
+        event.full_sequence - *empty_primary_sequence_ <=
+            std::numeric_limits<std::uint32_t>::max() / 2;
+    if ((!primary_.baseline_initialized && !after_empty) ||
         primary_.last_nonempty_owner != XCB_WINDOW_NONE ||
         change.owner == XCB_WINDOW_NONE ||
         change.subtype != XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER)
@@ -2672,7 +2691,8 @@ std::optional<SelectionIdentity> ClipboardManager::begin_primary_selection(
   // Include the first XFixes subscription in this gesture's admission fence.
   const bool cold = !is_open();
   primary_changed_during_open_ = false;
-  if (cold && !open(deadline))
+  // Defer unrelated CLIPBOARD conversions until the focused child is pinned.
+  if (cold && !open_for(Selection::Primary, deadline))
     return std::nullopt;
   const auto source = capture_primary_identity(deadline);
   if (!source || (cold && primary_changed_during_open_) ||
@@ -3257,7 +3277,8 @@ ClipboardManager::prepare_publication_witness(
       candidate_observer =
           std::make_unique<ClipboardManager>(*session_, timeout_);
       if (!candidate_observer->initialize_connection(
-              lease->open_bounded_connection(deadline), deadline, false)) {
+              lease->open_bounded_connection(deadline), deadline,
+              std::nullopt)) {
         return lease->valid() ? WitnessPreparation::Retryable
                               : WitnessPreparation::Terminal;
       }

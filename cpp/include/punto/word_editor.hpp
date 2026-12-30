@@ -70,6 +70,8 @@ struct WordEditRequest {
   std::optional<AutoHistory> before_auto = {};
   // True only when this Inverse undoes a single-paste Selection* operation.
   bool single_paste_selection = false;
+  // Desktop groups can be equal when correcting pre-existing text.
+  bool layout_word_pasted = false;
   // True when the edit may have submitted a separate trailing Space tap.
   bool repaired_trimmed_space = false;
   // Last physical text input for terminal echo and rendered GUI text.
@@ -127,6 +129,7 @@ struct WordEditOutcome {
   bool allow_native_undo_fallback = false;
   // True only when a non-terminal Selection* edit completed via a single paste.
   bool single_paste_selection = false;
+  bool layout_word_pasted = false;
   // True when a verified short paste was completed by a trailing Space.
   bool repaired_trimmed_space = false;
   // True when a verified short paste remained one Space short.

@@ -2707,7 +2707,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
        request.operation == WordEditOperation::Word ||
        (inverse && !request.single_paste_selection &&
         !request.protected_space_inverse() &&
-        request.source_layout != request.target_layout));
+        (request.layout_word_pasted ||
+         request.source_layout != request.target_layout)));
   const bool track_typing_position =
       kind == ActiveWindowKind::Gui &&
       (request.operation == WordEditOperation::Word || tracked_manual);
@@ -6653,7 +6654,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         renderer_layout && !paragraph_word && !paste_word && replacement &&
         replacement->size() > 1 &&
         (renderer == GuiRenderer::Code ||
-         replacement->size() > kMacroBudget / kRawKeyObservationBudget) &&
+         std::ssize(*replacement) > kMacroBudget / kRawKeyObservationBudget) &&
         protected_forward_inverse_eligible(outcome.original,
                                            outcome.replacement) &&
         ((!ends_with_whitespace(outcome.original) &&
@@ -6666,6 +6667,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       bool paste_clean_refusal_eligible = false;
       paste_replacement(confirmed_selection.get(), false, 0,
                         &paste_clean_refusal_eligible);
+      if (outcome.status == WordEditStatus::Dispatched)
+        outcome.layout_word_pasted = layout_word_paste;
       if (outcome.status == WordEditStatus::PreparedNotReplayed) {
         const bool cleaned =
             cleanup_selection(*confirmed_selection, hard_deadline);

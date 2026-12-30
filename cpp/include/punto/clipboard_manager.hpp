@@ -425,10 +425,12 @@ private:
   ClipboardManager(xcb_connection_t *connection, int screen_number,
                    std::chrono::milliseconds timeout);
 
+  [[nodiscard]] bool open_for(Selection sel,
+                              std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool
   initialize_connection(BoundedXcbConnection connection,
                         std::chrono::steady_clock::time_point deadline,
-                        bool initialize_baselines = true);
+                        std::optional<Selection> through = Selection::Clipboard);
   [[nodiscard]] std::optional<PasteReceiptToken>
   arm_paste_receipt_impl(Selection sel, const SelectionRead *source_context,
                          std::optional<std::uint32_t> expected_client,
@@ -648,6 +650,7 @@ private:
   SelectionState clipboard_;
   SelectionState primary_;
   bool primary_changed_during_open_ = false;
+  std::optional<std::uint32_t> empty_primary_sequence_;
 };
 
 } // namespace punto

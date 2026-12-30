@@ -2702,24 +2702,23 @@ void EventLoop::queue_manual_word_edit(
   if (!selection_action)
     candidate.visible = std::move(visible);
   candidate.input_sequence = user_input_sequence_;
-  if (!selection_action && !word.empty()) {
+  if (word_action && !word.empty() && !editor_token.empty()) {
     candidate.history_context = history_context;
     candidate.editor_token = editor_token;
-    candidate.bind_editor_token =
-        retained_origin != RetainedWordOrigin::None;
   }
   if (protected_pause_origin) {
     candidate.editor_token = protected_pause_origin->editor_token;
-    candidate.bind_editor_token = true;
     if (selection_action)
       candidate.selection_origin = protected_pause_origin->selection;
-  } else if (selection_action) {
+  } else if (candidate.editor_token.empty()) {
     if (!word_editor_)
       return;
-    candidate.selection_origin = word_editor_->begin_selection();
-    if (!candidate.selection_origin)
-      return;
-    // PRIMARY can survive a focus move to another pane in the same window.
+    if (selection_action) {
+      candidate.selection_origin = word_editor_->begin_selection();
+      if (!candidate.selection_origin)
+        return;
+    }
+    // A press can outlive focus in a field even when the X11 window stays put.
     const auto child = word_editor_->editor_context(
         std::chrono::steady_clock::now() + std::chrono::milliseconds{100},
         {}, [this](auto until) {
@@ -2729,7 +2728,6 @@ void EventLoop::queue_manual_word_edit(
     if (!child || child->empty())
       return;
     candidate.editor_token = *child;
-    candidate.bind_editor_token = true;
   }
   raw_word_candidate_ = std::move(candidate);
 }
@@ -2835,8 +2833,7 @@ void EventLoop::finish_word_candidate(
                         terminal_history,
                         0,
                         std::nullopt};
-    if (terminal_history || candidate.bind_editor_token)
-      pending_word_edit_->expected_editor_token = std::move(candidate.editor_token);
+    pending_word_edit_->expected_editor_token = std::move(candidate.editor_token);
     if (terminal_history) {
       for (const char character : candidate.trailing)
         source_keys.emplace_back(character == '\t' ? KEY_TAB : KEY_SPACE,
@@ -3368,6 +3365,7 @@ void EventLoop::complete_word_edit(const WordEditRequest &request,
                                     outcome.replacement_keys,
                                     outcome.replacement_position};
     undo_request_->single_paste_selection = outcome.single_paste_selection;
+    undo_request_->layout_word_pasted = outcome.layout_word_pasted;
     undo_request_->repaired_trimmed_space = outcome.repaired_trimmed_space;
     undo_request_->trimmed_space_unrepaired = outcome.trimmed_space_unrepaired;
     undo_exclusion_key_ =
@@ -3974,10 +3972,13 @@ bool EventLoop::macro_can_complete_space(const PrintableKeys &printable) {
       keyboard_observation_ && keyboard_observation_->num_lock_mask != 0 &&
       (keyboard_observation_->locked_mods &
        keyboard_observation_->num_lock_mask) != 0;
+  const auto cfg = std::atomic_load(&config_);
   std::optional<ScanCode> shift;
   bool shifted_text = false;
   const auto printable_key = [&](ScanCode code) noexcept {
     if (code >= KEY_CNT || !printable.levels[shift.has_value()].test(code))
+      return false;
+    if (shift && *shift == cfg->hotkey.modifier && code == cfg->hotkey.key)
       return false;
     if (code == KEY_SPACE)
       return !shift;

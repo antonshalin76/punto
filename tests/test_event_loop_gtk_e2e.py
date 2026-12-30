@@ -5853,7 +5853,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.layout_shortcut.selection_disturbances, 1)
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
 
-    def assert_initial_xinput_failure_is_safe(self, stage: str) -> None:
+    def assert_initial_xinput_failure_is_safe(self, stage: str, *, case: bool = False) -> None:
         self.prepare_word_editor()
         activations = self.desktop_activation_count()
         daemon_pid = self.harness.process.pid
@@ -5873,11 +5873,13 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.addCleanup(marker.unlink, missing_ok=True)
         arm.touch(mode=0o600)
         started = time.monotonic()
-        self.harness.send_key(KEY_PAUSE)
+        modifiers = (KEY_LEFTCTRL,) if case else ()
+        rejection = ("Word edit dispatch status=0" if case
+                     else "Word edit dispatch status=0 rejection_stage=xinput")
+        self.send_chord(modifiers)
         self.pump_until(consumed.exists, f"initial XInput {stage} fault consumed")
         self.pump_until(
-            lambda: "Word edit dispatch status=0 rejection_stage=xinput"
-            in self.harness.diagnostic(),
+            lambda: rejection in self.harness.diagnostic(),
             f"initial XInput {stage} rejection",
         )
         self.assertLess(time.monotonic() - started, 1.0)
@@ -5896,16 +5898,26 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.desktop_source_role(), 0)
         self.assertEqual(self.desktop_activation_count(), activations)
         self.assertEqual(ipc_request(b"GET_STATUS\n"), b"OK ENABLED\n")
-        self.harness.send_key(KEY_PAUSE)
+        source = "ghbdtn"
+        if case:
+            self.harness.type_word("a")
+            source += "a"
+            self.pump_until(lambda: self.entry.get_text() == source,
+                            "ordinary key appends after refused case edit")
+        expected = source.upper() if case else "привет"
+        self.send_chord(modifiers)
         self.pump_until(
-            lambda: self.entry.get_text() == "привет",
+            lambda: self.entry.get_text() == expected,
             f"healthy correction after initial XInput {stage} fault",
         )
+        self.assertEqual(self.entry.get_position(), len(expected))
+        self.assertEqual(self.entry.get_selection_bounds(), ())
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
-        self.assertEqual(self.desktop_activation_count(), activations + 1)
+        self.assertEqual(self.desktop_activation_count(), activations if case else activations + 1)
+        self.assertEqual(self.keyboard_group(), 0 if case else 1)
         self.harness.type_word("f")
-        self.pump_until(lambda: self.entry.get_text() == "привета",
-                        "next ordinary key follows the recovered Russian source")
+        self.pump_until(lambda: self.entry.get_text() == expected + ("f" if case else "а"),
+                        "next ordinary key follows the recovered source")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
                          "xinput clipboard sentinel")
         self.assertEqual(self.harness.process.pid, daemon_pid)
@@ -5919,6 +5931,12 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_word_layout_rejects_initial_xinput_version_failure(self) -> None:
         self.assert_initial_xinput_failure_is_safe("version")
+
+    def test_word_case_rejects_initial_xinput_barrier_failure(self) -> None:
+        self.assert_initial_xinput_failure_is_safe("barrier", case=True)
+
+    def test_word_case_rejects_initial_xinput_version_failure(self) -> None:
+        self.assert_initial_xinput_failure_is_safe("version", case=True)
 
     def prepare_russian_textview_word(self):
         self.prepare_word_editor()
@@ -6098,6 +6116,27 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
         self.assertFalse(self.key_is_down(KEY_LEFTSHIFT))
         self.assertIsNone(self.harness.process.poll())
+
+    def test_selection_layout_during_slow_accessible_origin(self) -> None:
+        self.prepare_slow_accessible_origin()
+        clipboard = self.selection_text(Gdk.SELECTION_CLIPBOARD)
+        self.harness.send_events([(EV_KEY, KEY_LEFTSHIFT, 1), (EV_SYN, SYN_REPORT, 0)])
+        self.pump_until(lambda: self.key_is_down(KEY_LEFTSHIFT), "held physical Shift")
+        self.pump_for(.15)
+        self.entry.origin_delay = .04
+        # Queue the selection and command before pumping the provider's reply to G.
+        self.harness.send_key(LETTER_CODES["g"])
+        self.harness.send_events([(EV_KEY, KEY_LEFTSHIFT, 0), (EV_SYN, SYN_REPORT, 0)])
+        self.send_chord((KEY_LEFTCTRL,), LETTER_CODES["a"])
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "П", "Shift+Pause converts selected G")
+        self.wait_word_dispatches(1, "selection dispatched after the slow origin capture")
+        self.assertEqual(self.entry.origin_delays, 1)
+        self.assertIn(b"origin_capture_result sequence=1 present=1", self.harness.stderr)
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        self.assertEqual(self.entry.get_position(), 1)
+        self.assertEqual(self.keyboard_group(), 1)
+        self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), clipboard)
 
     def test_auto_layout_expired_accessible_origin_recovers(self) -> None:
         self.prepare_slow_accessible_origin()
@@ -12322,7 +12361,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
 
     def check_vte_selection_late_receipt(
-        self, *, switch_pane: bool, during_paste: bool = False
+        self, *, switch_pane: bool, during_paste: bool = False,
+        past_busy_budget: bool = False,
     ) -> None:
         other = Vte.Terminal()
         terminal, received = self.prepare_vte_line_editor("AbC", sibling=other)
@@ -12387,6 +12427,10 @@ class EventLoopGtkE2E(unittest.TestCase):
             if switch_pane:
                 other.grab_focus()
                 self.pump_until(other.has_focus, "sibling pane")
+        if past_busy_budget:
+            # Keep the original clipboard receipt open beyond the old 500 ms edit block.
+            self.pump_for(.7)
+            self.assertNotIn("aBc", terminal.get_text_format(Vte.Format.TEXT))
         terminal.paste_clipboard()
         self.pump_until(
             lambda: "aBc" in terminal.get_text_format(Vte.Format.TEXT),
@@ -12464,6 +12508,12 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_selection_late_receipt_same_pane_completes(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=False)
+
+    def test_vte_selection_receipt_after_busy_keeps_queued_pane(self) -> None:
+        self.check_vte_selection_late_receipt(switch_pane=True, past_busy_budget=True)
+
+    def test_vte_selection_receipt_after_busy_same_pane_completes(self) -> None:
+        self.check_vte_selection_late_receipt(switch_pane=False, past_busy_budget=True)
 
     def test_vte_selection_during_paste_keeps_queued_pane(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=True, during_paste=True)

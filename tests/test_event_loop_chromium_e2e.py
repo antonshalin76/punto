@@ -125,6 +125,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             elif self._testMethodName == "test_contenteditable_paragraph_selection_interior_undo":
                 self.contenteditable_source = ("before ", "ghbdtn", " after")
                 contents = '<div><b>before </b><span>ghbdtn</span><i> after</i></div>'
+            elif self._testMethodName == "test_contenteditable_paragraph_selection_em_dash_trimmed_space_tab_refuses":
+                self.contenteditable_source = ("before ", "ghbdtn—ghbdtn \t", " after")
+                contents = '<div><b>before </b><span>ghbdtn—ghbdtn \t</span><i> after</i></div>'
             elif self.contenteditable_paragraphs:
                 source = ("привет мир\nкак дела" if "translit" in self._testMethodName else
                           "hELLo wORld\nmIXed cASe" if "case" in self._testMethodName else
@@ -245,12 +248,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_held_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_bare_ctrl_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_redirected_during_paste",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_split_after_redirect",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_external_tab",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_append",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_append",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior",
+                "test_contenteditable_paragraph_selection_em_dash_trimmed_space_tab_refuses",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo_xinput_refusal",
                 "test_contenteditable_paragraph_trimmed_space_prefilled_case_undo",
@@ -1285,6 +1290,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
         self.assertIsNone(self.harness.process.poll())
 
+    def test_contenteditable_paragraph_selection_em_dash_trimmed_space_tab_refuses(self):
+        self.assert_contenteditable_selection(
+            "привет—привет \t", (gtk.KEY_LEFTSHIFT,), 1, expect_refusal=True,
+        )
+        self.assertEqual(self.output_count(gtk.KEY_V), 0)
+
     def assert_paragraph_em_dash_trimmed_space_double_undo(self, original, end, clipboard):
         self.wait_word_dispatches(2, "em-dash trimmed-space double Ctrl+Z inverse dispatch")
         self.pump_until(
@@ -1455,6 +1466,31 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             at_barrier=duplicate_then_redirect,
             expect_restored=False,
         )
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_split_after_redirect(self):
+        def hold_ctrl_and_redirect():
+            self.harness.send_events([
+                (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+            ])
+            self.xdo("key", "Tab")
+            self.pump_until(lambda: self.browser_state()[6] == "b",
+                            "external Tab redirects focus while protected undo is held")
+
+        def finish_after_refusal(attempts, _expected, _end):
+            self.pump_until(lambda: self.word_edit_attempts() > attempts,
+                            "protected undo refuses before the split Ctrl+Z reaches Z")
+            self.harness.send_events([
+                (gtk.EV_KEY, gtk.KEY_Z, 1), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+                (gtk.EV_KEY, gtk.KEY_Z, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+                (gtk.EV_KEY, gtk.KEY_LEFTCTRL, 0), (gtk.EV_SYN, gtk.SYN_REPORT, 0),
+            ])
+
+        self.check_paragraph_em_dash_trimmed_space_double_undo_during_paste(
+            at_barrier=hold_ctrl_and_redirect, after_release=finish_after_refusal,
+            expect_restored=False,
+        )
+        state = self.browser_state()
+        self.assertEqual((state[3], state[6]), ("ghbdtn", "b"))
 
     def check_paragraph_em_dash_trimmed_space_interior(self, *, selected):
         original, start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
@@ -2626,14 +2662,11 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             marker.unlink(missing_ok=True)
             self.addCleanup(marker.unlink, missing_ok=True)
         if hold:
-            arm_key = "arm_retry_guard" if late else "arm_retry"
-            release_key = "release_retry_guard" if late else "release_retry"
-            self.addCleanup(
-                markers[release_key].touch,
-                mode=0o600,
-                exist_ok=True,
-            )
-            markers[arm_key].touch(mode=0o600)
+            self.addCleanup(markers["release_retry"].touch, mode=0o600, exist_ok=True)
+            markers["arm_retry"].touch(mode=0o600)
+            if late:
+                self.addCleanup(markers["release_retry_guard"].touch,
+                                mode=0o600, exist_ok=True)
         markers["expire"].touch(mode=0o600)
         return markers
 
@@ -2698,15 +2731,18 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "paragraph word and space ready before blocked paste retry",
         )
         markers = self.arm_first_paste_guard_retry_markers(hold=True, late=late)
-        held_key = "retry_guard_held" if late else "retry_held"
         release_key = "release_retry_guard" if late else "release_retry"
         diag = len(self.full_diagnostic())
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(
-            markers[held_key].exists,
-            "paste retry boundary held after witness prep" if late
-            else "paste retry boundary held after checked guard release",
+            markers["retry_held"].exists,
+            "paste retry boundary held after checked guard release",
         )
+        if late:
+            markers["arm_retry_guard"].touch(mode=0o600)
+            markers["release_retry"].touch(mode=0o600)
+            self.pump_until(markers["retry_guard_held"].exists,
+                            "second paste guard held after witness prep")
         mutate()
         markers[release_key].touch(mode=0o600)
         self.pump_until(

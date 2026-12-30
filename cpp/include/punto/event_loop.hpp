@@ -115,7 +115,7 @@ private:
   struct CapturedEvent : input_event {
     std::uint32_t source_index = 0;
     bool captured_during_protected_undo = false;
-    // A buffered Pause must not sample a later editor when the queue drains.
+    // A Pause captured during an edit carries that edit's proven origin.
     std::optional<std::string> buffered_pause_origin;
   };
   /// Обрабатывает входящее событие
@@ -136,9 +136,6 @@ private:
                           bool exact_inverse = true,
                           std::string_view learned_word = {});
   void queue_undo(bool learn);
-
-  /// Обновляет состояние модификаторов
-  void update_modifier_state(ScanCode code, bool pressed);
 
   /// Проверяет готовые результаты анализа и (при необходимости) применяет
   /// коррекции
@@ -369,10 +366,11 @@ private:
   bool defer_frame_output_ = false;
   bool macro_active_ = false;
   bool protected_undo_active_ = false;
+  // Ownership of a physical Ctrl press can outlast the inverse itself.
   bool protected_undo_ctrl_guard_ = false;
-  bool protected_undo_ctrl_spent_ = false;
   bool protected_undo_buffered_guard_ = false;
   bool macro_input_eof_ = false;
+  std::string pending_paste_editor_token_;
   std::chrono::steady_clock::time_point last_key_event_at_{};
   std::uint64_t word_dispatches_ = 0;
   bool pause_down_ = false;

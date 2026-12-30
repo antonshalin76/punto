@@ -1523,8 +1523,9 @@ void test_delivery_receipts_and_targets() {
          "foreign client takes clipboard ownership");
   (void)manager->pump_events();
   expect(!manager->paste_receipt_seen(*cleared_receipt) &&
-             manager->paste_receipt_request_seq(*cleared_receipt) == 0,
-         "selection clear invalidates confirmed receipt immediately");
+             manager->paste_receipt_request_seq(*cleared_receipt) == 0 &&
+             manager->paste_delivered(*cleared_receipt),
+         "selection clear revokes reads but preserves completed delivery");
   xcb_disconnect(foreign.value);
 
   expect(manager->set_text(punto::Selection::Primary, "primary") ==
@@ -4291,6 +4292,15 @@ void test_confirmed_receipt_concurrent_requests_after_deadline() {
       expect(!error, "install sentinel on both requested properties");
     }
     std::this_thread::sleep_until(receipt_deadline);
+    if (scenario != "lost-primary") {
+      Connection other = connect_to();
+      const auto requestor = create_window(other.value, other.screen);
+      const auto response = request_selection(
+          other.value, requestor, *manager, clipboard, utf8, properties[0]);
+      expect(response.property == XCB_ATOM_NONE,
+             "expiry blocks a fresh request from a different client");
+      xcb_disconnect(other.value);
+    }
     if (scenario == "lost-primary")
       own_primary(windows[1]);
     expect(Clock::now() >= receipt_deadline &&

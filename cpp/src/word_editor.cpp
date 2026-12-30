@@ -2005,17 +2005,14 @@ void WordEditor::pump(bool input_idle) {
     pending_.reset();
   };
   constexpr auto kRestoreAttemptBudget = std::chrono::milliseconds{20};
-  const auto restore_work_deadline = [&] {
-    return std::min(pending_->retirement_deadline,
-                    Clock::now() + kRestoreAttemptBudget);
-  };
   const auto restore_pending = [&] {
     const auto attempt_now = Clock::now();
     if (pending_->restore_only_at && attempt_now < *pending_->restore_only_at)
       return;
+    const auto budget = attempt_now + kRestoreAttemptBudget;
     const auto work_deadline = attempt_now >= pending_->retirement_deadline
-                                   ? attempt_now + kRestoreAttemptBudget
-                                   : restore_work_deadline();
+                                   ? budget
+                                   : std::min(pending_->retirement_deadline, budget);
     const auto status = clipboard_->restore_payload_if_generation(
         Selection::Clipboard, pending_->generation, pending_->previous,
         work_deadline);
@@ -2040,8 +2037,7 @@ void WordEditor::pump(bool input_idle) {
       pending_->restore_only_at = pending_->restore_only_at
                                       ? now + kPendingPasteReceiptQuietBudget
                                       : now;
-    } else if (status == PayloadRestoreStatus::AwaitingProof &&
-               now < pending_->retirement_deadline) {
+    } else if (status == PayloadRestoreStatus::AwaitingProof) {
       pending_->uncertain_restore = true;
       pending_->restore_only_at = now;
     } else {
@@ -2057,22 +2053,23 @@ void WordEditor::pump(bool input_idle) {
     retire_pending();
     return;
   }
-  if (pending_->restore_only_at && !input_idle)
+  if ((pending_->restore_only_at || pending_->uncertain_restore) && !input_idle)
     return;
   if (pending_->uncertain_restore) {
     if (!pending_->restore_admitted) {
       return;
     }
+    // ClipboardManager bounds each submitted write by its own witness.
+    // The earlier paste deadline never authorizes or retires that write.
     const auto status = clipboard_->restore_payload_after_uncertain(
         Selection::Clipboard, pending_->publication, pending_->previous,
-        restore_work_deadline());
+        Clock::now() + kRestoreAttemptBudget);
     if (status == PayloadRestoreStatus::Restored) {
       if (receipt) {
         clipboard_->cancel_paste_receipt(*receipt);
       }
       pending_.reset();
-    } else if (status == PayloadRestoreStatus::Terminal ||
-               Clock::now() >= pending_->retirement_deadline) {
+    } else if (status == PayloadRestoreStatus::Terminal) {
       retire_pending();
     }
     return;
@@ -2395,6 +2392,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           return false;
         }
         if (contains_literal_tab(orig, repl) ||
+            (selection && !protected_forward_inverse_eligible(orig, repl)) ||
             !single_trailing_space_pair(orig, repl,
                                         allow_unrepaired_short_orig)) {
           return true;
@@ -4002,7 +4000,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   // A shell expansion or a changed input context can leave a different word
   // at the cursor. Check the visible boundary twice before counted erasure.
   DesktopLayoutClient::TerminalPeer terminal_peer{wait_peer_};
-  const auto terminal_matches = [&] {
+  const auto terminal_matches = [&](bool *stale_echo = nullptr) {
     const auto pid = application_pid(connection, *initial_focus, deadline);
     const auto length = utf8_codepoint_count(request.expected);
     if (!pid || length == 0 || length > kAccessibleWordSelectionCharacters ||
@@ -4020,6 +4018,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     auto verified = desktop_layout_->observe_editor(
         lease->info(), *pid, deadline, wait_, expected_token, suffix,
         AccessibleScope::Terminal, false, &terminal_peer);
+    if (stale_echo)
+      *stale_echo = verified.status == AccessibleStatus::Stale &&
+                    !expected_token.empty();
     if (verified.status != AccessibleStatus::Observed ||
         verified.token.empty() || !lease->valid() ||
         !keyboard_binding.poll_valid(connection, deadline) ||
@@ -4583,8 +4584,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       outcome.rejection_stage = "trimmed_space_unrepairable";
       return;
     }
-    if (!terminal && !held_tab_paste && unsupported_tail && initial_editor) {
+    if (!terminal && !held_tab_paste && unsupported_tail) {
       outcome.rejection_stage = "trimmed_space_unrepairable";
+      if (!initial_editor || !editor_pid)
+        return;
       const auto end = selection ? initial_editor->range.end
                                  : std::max(initial_editor->caret,
                                             initial_editor->selection_end);
@@ -4995,7 +4998,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       (void)keyboard_binding.poll_valid(connection, deadline);
       pump();
     }
-    if (!clipboard_ || !clipboard_->paste_receipt_seen(*receipt)) {
+    if (!clipboard_ ||
+        !(erase_count != 0 ? clipboard_->paste_delivered(*receipt)
+                           : clipboard_->paste_receipt_seen(*receipt))) {
       return;
     }
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
@@ -5535,18 +5540,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     // Inline and nested editors can trim the same clipboard text. An
     // identical object path says nothing about preservation of that space.
     const bool verify_selection_space =
-        !terminal && !contains_literal_tab(outcome.original, outcome.replacement) &&
-        single_trailing_space_pair(outcome.original, outcome.replacement);
+        !terminal && single_trailing_space_pair(outcome.original, outcome.replacement) &&
+        !has_unsupported_trailing_whitespace(outcome.original, outcome.replacement);
     if (verify_selection_space) {
       if (outcome.original.find_first_of("\r\n") != std::string::npos ||
           outcome.replacement.find_first_of("\r\n") != std::string::npos ||
           !initial_editor || !editor_pid || !outcome.replacement_position ||
           outcome.replacement_position->object !=
-              initial_editor->selection_object ||
-          !protected_forward_inverse_eligible(outcome.original,
-                                              outcome.replacement) ||
-          has_unsupported_trailing_whitespace(outcome.original,
-                                              outcome.replacement)) {
+              initial_editor->selection_object) {
         outcome.rejection_stage = "trimmed_space_unrepairable";
         return outcome;
       }
@@ -5625,7 +5626,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                                 ? started
                                 : request.last_text_input_at;
     const auto settle = last_input + kSelectionClientSettle;
-    if ((Clock::now() < settle && !wait(settle)) || !terminal_matches()) {
+    // A fresh echo takes the early path. A delayed one may settle only
+    // inside the original window, still bound to the same terminal token.
+    const auto original_settle = started + kSelectionClientSettle;
+    bool stale_echo = false;
+    if ((Clock::now() < settle && !wait(settle)) ||
+        (!terminal_matches(&stale_echo) &&
+         !(stale_echo && Clock::now() < original_settle &&
+           wait(original_settle) && terminal_matches()))) {
       outcome.rejection_stage = "terminal_echo_unverified";
       return outcome;
     }

@@ -263,6 +263,12 @@ public:
   paste_receipt_status(const PasteReceiptToken &token) const noexcept;
   [[nodiscard]] bool
   paste_receipt_seen(const PasteReceiptToken &token) const noexcept;
+  // Records the completed transfer only. Never authorizes a subsequent read.
+  [[nodiscard]] bool
+  paste_delivered(const PasteReceiptToken &token) const noexcept {
+    return token.id != 0 && token.id == last_delivery_.id &&
+           token.selection == last_delivery_.selection;
+  }
   /** Successful text deliveries to the client bound to this receipt. */
   [[nodiscard]] std::uint64_t
   paste_receipt_request_seq(const PasteReceiptToken &token) const noexcept;
@@ -626,6 +632,7 @@ private:
   xcb_atom_t atom_server_time_ = XCB_ATOM_NONE;
   std::uint8_t xfixes_event_base_ = 0;
   std::uint64_t next_receipt_id_ = 0;
+  PasteReceiptToken last_delivery_;
   std::uint64_t next_transition_id_ = 0;
   bool handling_selection_request_ = false;
   std::optional<std::chrono::steady_clock::time_point>

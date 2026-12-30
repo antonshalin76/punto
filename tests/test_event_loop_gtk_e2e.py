@@ -8632,6 +8632,19 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD),
                          "startup clipboard baseline")
 
+    def test_selected_combining_mark_and_space_keep_plain_text(self) -> None:
+        self.prepare_word_editor()
+        source = "Cafe\u0301 "
+        self.entry.set_text("before " + source + "after")
+        self.entry.select_region(7, 7 + len(source))
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == source,
+                        "exact selection with a combining mark and separator")
+        self.send_chord((KEY_LEFTALT,))
+        self.wait_word_dispatches(1, "plain selection case change")
+        self.pump_until(lambda: self.entry.get_text() == "before cAFE\u0301 after",
+                        "combining mark and space preserved before next word")
+        self.assertEqual(self.entry.get_position(), 7 + len(source))
+
     def test_gui_queued_inverse_survives_transient_clipboard_restore_failure(self) -> None:
         self.prepare_selected_case_paste()
         native_undo_keys = []

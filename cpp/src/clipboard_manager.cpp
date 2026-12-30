@@ -1221,12 +1221,12 @@ std::optional<std::chrono::steady_clock::time_point>
 ClipboardManager::observe_request_receipt_deadline(
     const SelectionState &state,
     const xcb_selection_request_event_t &request) const noexcept {
-  // Only a data request first observed after confirmation can outlive it.
+  // Only fresh requests from the confirmed client outlive the original
+  // receipt. Format negotiation and data reads use the same cutoff.
   if (state.owns && state.armed_receipt_id != 0 &&
       state.armed_generation == state.generation &&
       state.confirmed_receipt_id == state.armed_receipt_id &&
-      !state.receipt_pending_dispatch && request.target != atom_targets_ &&
-      request.target != atom_timestamp_ &&
+      !state.receipt_pending_dispatch &&
       resource_client_id(request.requestor) == state.expected_requestor_client) {
     return std::nullopt;
   }
@@ -1325,6 +1325,12 @@ bool ClipboardManager::handle_selection_request(
     return false;
   }
 
+  const auto receipt_cutoff = state->delivery_deadline(receipt_deadline);
+  deadline = std::min(deadline, receipt_cutoff);
+  if (std::chrono::steady_clock::now() >= deadline) {
+    (void)send_notify(XCB_ATOM_NONE);
+    return false;
+  }
   if (request.target == atom_targets_) {
     std::vector<xcb_atom_t> targets{atom_targets_, atom_timestamp_};
     if (state->payload)
@@ -1379,11 +1385,6 @@ bool ClipboardManager::handle_selection_request(
 #endif
 
   const std::uint64_t generation = state->generation;
-  const auto receipt_cutoff = state->delivery_deadline(receipt_deadline);
-  if (state->armed_receipt_id != 0 && state->armed_generation == generation &&
-      resource_client_id(request.requestor) == state->expected_requestor_client) {
-    deadline = std::min(deadline, receipt_cutoff);
-  }
   const auto primary_context = state->payload_primary();
   if (primary_context && !selection_identity_matches(
                              Selection::Primary, *primary_context, deadline)) {
@@ -1489,6 +1490,7 @@ void ClipboardManager::finish_transfer(Selection sel, std::uint64_t generation,
       state.armed_generation == generation &&
       resource_client_id(requestor) == state.expected_requestor_client) {
     state.confirmed_receipt_id = receipt_id;
+    last_delivery_ = {sel, receipt_id};
     state.receipt_request_sequence =
         next_generation(state.receipt_request_sequence);
   }

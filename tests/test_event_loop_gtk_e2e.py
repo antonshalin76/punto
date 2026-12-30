@@ -6500,21 +6500,30 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "next typed symbol uses the selected target layout")
 
     def test_selection_change_while_pause_held_requires_fresh_press(self) -> None:
+        self.check_selection_at_press(buffered=False)
+
+    def test_selection_change_before_pause_frame_end(self) -> None:
+        self.check_selection_at_press(buffered=True)
+
+    def test_buffered_pause_expiry_preserves_selection(self) -> None:
+        self.check_selection_at_press(buffered=True, expire=True)
+
+    def check_selection_at_press(self, *, buffered: bool, expire: bool = False) -> None:
         self.prepare_word_editor()
         original = "first ghbdtn"
         self.entry.set_text(original)
-        self.entry.select_region(0, 5)
-        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "first",
+        first = (6, len(original)) if expire else (0, 5)
+        self.entry.select_region(*first)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY)
+                        == original[slice(*first)],
                         "first selection published")
-        self.harness.send_events([
-            (EV_KEY, KEY_LEFTSHIFT, 1), (EV_SYN, SYN_REPORT, 0),
-            (EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0),
-        ])
-        self.pump_until(lambda: self.output_count(KEY_LEFTSHIFT) > 0, "Shift delivered")
-        self.pump_for(0.04)
-        self.entry.select_region(6, len(original))
-        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
-                        "selection changed before release")
+        with self.pending_pause(KEY_LEFTSHIFT, buffered=buffered):
+            if expire:
+                self.pump_for(0.12)
+            else:
+                self.entry.select_region(6, len(original))
+                self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                                "selection changed before release")
         self.harness.send_events([
             (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
             (EV_KEY, KEY_LEFTSHIFT, 0), (EV_SYN, SYN_REPORT, 0),
@@ -12947,14 +12956,16 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_vte_selection_during_paste_same_pane_completes(self) -> None:
         self.check_vte_selection_late_receipt(switch_pane=False, during_paste=True)
 
-    @contextlib.contextmanager
     def delayed_origin_bridge(self):
-        bridge = self.session_bridge_process
+        return self.stopped_fixture(self.session_bridge_process)
+
+    @contextlib.contextmanager
+    def stopped_fixture(self, process):
         namespace = os.readlink("/proc/self/ns/pid")
         self.assertNotEqual(namespace, os.environ["PUNTO_E2E_OUTER_PID_NAMESPACE"])
-        self.assertEqual(os.readlink(f"/proc/{bridge.pid}/ns/pid"), namespace)
-        self.assertIsNone(bridge.poll())
-        peer = os.pidfd_open(bridge.pid)
+        self.assertEqual(os.readlink(f"/proc/{process.pid}/ns/pid"), namespace)
+        self.assertIsNone(process.poll())
+        peer = os.pidfd_open(process.pid)
         try:
             signal.pidfd_send_signal(peer, signal.SIGSTOP)
             yield
@@ -12964,13 +12975,43 @@ class EventLoopGtkE2E(unittest.TestCase):
             finally:
                 os.close(peer)
 
+    @contextlib.contextmanager
+    def pending_pause(self, modifier: int, *, buffered: bool):
+        self.harness.send_events([(EV_KEY, modifier, 1), (EV_SYN, SYN_REPORT, 0)])
+        self.pump_until(lambda: self.output_count(modifier) > 0, "modifier delivered")
+        if not buffered:
+            self.harness.send_events([(EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0)])
+            self.pump_for(0.04)
+            yield
+            return
+        # Reading the repeat proves the press was accepted, even without SYN.
+        daemon = self.harness.process
+        self.harness.send_events([(EV_KEY, KEY_PAUSE, 1), (EV_KEY, KEY_PAUSE, 2)])
+        remaining = array.array("i", [1])
+        end = time.monotonic() + 0.1
+        while remaining[0] and time.monotonic() < end:
+            fcntl.ioctl(daemon.stdin.fileno(), termios.FIONREAD, remaining)
+        self.assertEqual(remaining[0], 0)
+        with self.stopped_fixture(daemon):
+            yield
+            self.pump_for(0.02)
+            self.harness.send_events([(EV_SYN, SYN_REPORT, 0)])
+        self.pump_for(0.12)
+
+    def test_vte_selection_cold_origin_rejects_sibling(self) -> None:
+        self.check_vte_selection_origin(delayed=True, restart=True)
+
+    def test_vte_selection_buffered_origin_rejects_sibling(self) -> None:
+        self.check_vte_selection_origin(delayed=False, buffered=True)
+
     def test_vte_selection_delayed_origin_rejects_sibling(self) -> None:
         self.check_vte_selection_origin(delayed=True)
 
     def test_vte_selection_held_hotkey_keeps_original_pane(self) -> None:
         self.check_vte_selection_origin(delayed=False)
 
-    def check_vte_selection_origin(self, *, delayed: bool) -> None:
+    def check_vte_selection_origin(self, *, delayed: bool, restart: bool = False,
+                                   buffered: bool = False) -> None:
         other = Vte.Terminal()
         terminal, _ = self.prepare_vte_line_editor("AbC", sibling=other)
         self.set_desktop_layout(1)
@@ -12979,13 +13020,29 @@ class EventLoopGtkE2E(unittest.TestCase):
         strikes = []
         other.connect("key-press-event",
                       lambda _term, event: strikes.append(event.keyval) or False)
-        with self.delayed_origin_bridge() if delayed else contextlib.nullcontext():
-            self.harness.send_events([
-                (EV_KEY, KEY_LEFTALT, 1), (EV_SYN, SYN_REPORT, 0),
-                (EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0),
-            ])
+        if restart:
+            # Hold Alt so idle editor preparation cannot warm the new bridge.
+            self.harness.send_events([(EV_KEY, KEY_LEFTALT, 1), (EV_SYN, SYN_REPORT, 0)])
             self.pump_until(lambda: self.output_count(KEY_LEFTALT) > 0, "Alt delivered")
-            self.pump_for(0.014 if delayed else 0.12)
+            cls = self.__class__
+            cls.session_bridge_process.terminate()
+            cls.session_bridge_process.wait(timeout=2)
+            cls.session_bridge_process = subprocess.Popen(
+                [str(SESSION_BRIDGE)], env=cls.session_bridge_environment,
+                stdout=subprocess.PIPE, stderr=None, text=True)
+            self.pump_until(pathlib.Path("/run/user/0/punto/session-bridge.json").exists,
+                            "new session bridge")
+            self.pump_for(0.10)
+        with contextlib.ExitStack() as stack:
+            if delayed:
+                stack.enter_context(self.delayed_origin_bridge())
+            if restart:
+                self.harness.send_events([(EV_KEY, KEY_PAUSE, 1), (EV_SYN, SYN_REPORT, 0)])
+                self.pump_for(0.018)
+            else:
+                stack.enter_context(self.pending_pause(KEY_LEFTALT, buffered=buffered))
+                if not buffered and not delayed:
+                    self.pump_for(0.08)
             other.grab_focus()
             self.pump_until(other.has_focus, "focused sibling pane")
             self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), "AbC")

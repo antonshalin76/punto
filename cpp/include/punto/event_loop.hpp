@@ -120,6 +120,8 @@ private:
   struct CapturedEvent : input_event {
     std::uint32_t source_index = 0;
     bool captured_during_protected_undo = false;
+    std::chrono::steady_clock::time_point pause_deadline{};
+    std::optional<std::uint64_t> selection_watch;
     // Presence marks a protected press even when its proof is incomplete.
     std::optional<PauseOrigin> protected_pause_origin;
   };
@@ -148,9 +150,7 @@ private:
   /// Проверяет готовые результаты анализа и (при необходимости) применяет
   /// коррекции
   void process_ready_results();
-  void queue_manual_word_edit(
-      HotkeyAction action,
-      const std::optional<PauseOrigin> &protected_pause_origin);
+  void queue_manual_word_edit(HotkeyAction action, const CapturedEvent &press);
   void queue_auto_word_edit(const WordResult &result);
   void finish_word_candidate(
       const X11Session::KeyboardObservation *observation = nullptr);

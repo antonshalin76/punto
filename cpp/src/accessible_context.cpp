@@ -121,10 +121,10 @@ struct AccessibleContext::State : std::enable_shared_from_this<State> {
   guint window_subscription = 0, focus_subscription = 0;
   guint cache_subscription = 0, owner_subscription = 0;
   guint64 epoch = 0, focus_generation = 1, range_generation = 1;
-  guint64 last_focus_event_us = 0;
+  guint64 focus_known_since_us = 0;
   void focus_changed() {
     ++focus_generation;
-    last_focus_event_us = now();
+    focus_known_since_us = now();
   }
   bool ready = false;
   std::unordered_map<std::string, guint> provider_pids;
@@ -445,6 +445,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     constexpr std::array<const char *, 3> events{
         "object:", "window:", "focus:"};
     if (index > events.size()) {
+      // This connection cannot vouch for focus before all watches were live.
+      state->focus_changed();
       state->ready = true;
       bootstrap();
       return;
@@ -1727,7 +1729,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     // the request was queued. Its current token alone cannot prove origin.
     if (request.scope == AccessibleScope::Child && !request.preparation &&
         request.expected_token.empty() &&
-        state->last_focus_event_us + kEditorOriginWindow.count() >=
+        state->focus_known_since_us + kEditorOriginWindow.count() >=
             request.deadline_us) {
       finish(AccessibleStatus::Stale);
       return;

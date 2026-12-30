@@ -535,6 +535,9 @@ EventLoop::CapturedEvent EventLoop::capture_event(
   captured.source_index = next_capture_source_index_;
   captured.captured_during_protected_undo = protected_undo_active_;
   if (event.type == EV_KEY && event.code == KEY_PAUSE && event.value == 1) {
+    // Frame dispatch and a held Tab can both outlive the original target.
+    captured.pause_deadline =
+        std::chrono::steady_clock::now() + kEditorOriginWindow;
     const bool pending_paste = word_editor_ && word_editor_->has_pending_paste();
     if (macro_active_ || protected_undo_active_ || pending_paste) {
       auto &origin = captured.protected_pause_origin.emplace();
@@ -547,6 +550,16 @@ EventLoop::CapturedEvent EventLoop::capture_event(
         if (!origin.editor_token.empty())
           origin.selection = word_editor_->selection_origin(deadline);
       }
+    } else if (word_editor_ && !ingress_transport_ &&
+               (modifiers_.any_alt() || modifiers_.any_shift() ||
+                !pending_events_.empty() ||
+                std::any_of(
+                    read_frame_events_.begin(), read_frame_events_.end(),
+                    [](const input_event &prior) {
+                      return prior.type == EV_KEY && is_modifier(prior.code);
+                    }))) {
+      // A modifier in this same frame might not have reached handle_event yet.
+      captured.selection_watch = word_editor_->watch_selection();
     }
   }
   if (next_capture_source_index_ == UINT32_MAX) {
@@ -1587,8 +1600,7 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
             0x50550000 | static_cast<int>(determine_hotkey_action());
         emit_passthrough_event(request);
 #else
-        queue_manual_word_edit(determine_hotkey_action(),
-                               ev.protected_pause_origin);
+        queue_manual_word_edit(determine_hotkey_action(), ev);
 #endif
       }
       pause_down_ = true;
@@ -2637,12 +2649,11 @@ void EventLoop::queue_undo(bool learn) {
       config_};
 }
 
-void EventLoop::queue_manual_word_edit(
-    HotkeyAction action,
-    const std::optional<PauseOrigin> &protected_pause_origin) {
+void EventLoop::queue_manual_word_edit(HotkeyAction action,
+                                       const CapturedEvent &press) {
   if (ingress_transport_)
     return;
-  const auto pressed = std::chrono::steady_clock::now();
+  const auto &protected_pause_origin = press.protected_pause_origin;
   using Kind = RawWordCandidate::Kind;
   const auto word = buffer_.get_active_word();
   const bool word_action = action == HotkeyAction::InvertLayoutWord ||
@@ -2714,11 +2725,12 @@ void EventLoop::queue_manual_word_edit(
     if (selection_action)
       candidate.selection_origin = protected_pause_origin->selection;
   } else if (candidate.editor_token.empty()) {
-    if (!word_editor_)
+    if (!word_editor_ ||
+        std::chrono::steady_clock::now() >= press.pause_deadline)
       return;
-    candidate.origin_deadline = pressed + kEditorOriginWindow;
+    candidate.origin_deadline = press.pause_deadline;
     if (selection_action) {
-      candidate.selection_watch = word_editor_->watch_selection();
+      candidate.selection_watch = press.selection_watch;
       if (!candidate.selection_watch)
         return;
     }

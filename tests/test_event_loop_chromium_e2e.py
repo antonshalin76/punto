@@ -240,7 +240,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_bare_ctrl_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_double_undo_redirected_during_paste",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_interior",
+                "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_external_tab",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space",
+                "test_contenteditable_paragraph_selection_em_dash_trimmed_space_append",
                 "test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo",
                 "test_contenteditable_paragraph_current_word_em_dash_trimmed_space_immediate_undo_xinput_refusal",
@@ -281,6 +283,11 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     'if(jumps++)return;const t=a.firstChild.querySelector("b").firstChild;'
                     'getSelection().collapse(t,t.length)});')
                 mutation_state = "jumps,"
+            if self._testMethodName == "test_contenteditable_paragraph_selection_em_dash_trimmed_space_append":
+                cleanup_script += (
+                    'a.addEventListener("keydown",e=>{if(e.code==="F8"){'
+                    'e.preventDefault();'
+                    'a.firstChild.appendChild(document.createTextNode("after"))}});')
             if self._testMethodName == "test_contenteditable_paragraph_selection_layout_phrase_redirect":
                 cleanup_script += (
                     'let jumps=0;a.addEventListener("input",e=>{'
@@ -1082,6 +1089,127 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] == [expected + "а", end + 1, end + 1],
                         "next physical key uses RU layout after em-dash space repair")
+
+    def prepare_paste_boundary_markers(self, boundary):
+        markers = {
+            "arm": pathlib.Path("/run", f"punto-e2e-arm-{boundary}"),
+            "reached": pathlib.Path("/run", f"punto-e2e-{boundary}"),
+            "release": pathlib.Path("/run", f"punto-e2e-release-{boundary}"),
+        }
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(markers["release"].touch, mode=0o600, exist_ok=True)
+        return markers
+
+    def test_contenteditable_paragraph_selection_em_dash_trimmed_space_append(self):
+        original, start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
+            selected=True
+        )
+        markers = self.prepare_paste_boundary_markers("before-paste-publication")
+        attempts = self.word_edit_attempts()
+        diag = len(self.full_diagnostic())
+        markers["arm"].touch(mode=0o600)
+        try:
+            self.send_chord((gtk.KEY_LEFTSHIFT,))
+            self.pump_until(
+                markers["reached"].exists,
+                "paragraph selection reached pre-paste-publication barrier",
+                timeout=3,
+            )
+            self.assertFalse(markers["arm"].exists())
+            self.xdo("key", "--delay", "1", "F8")
+            self.pump_until(
+                lambda: self.browser_state()[:3] == [original + "after", start, end],
+                "appended sibling text makes selection interior",
+                timeout=1.5,
+            )
+            self.pump_for(0.036)
+            self.assertEqual(
+                self.selection_text(gtk.Gdk.SELECTION_PRIMARY),
+                self.contenteditable_source[1],
+            )
+        finally:
+            markers["release"].touch(mode=0o600, exist_ok=True)
+        self.pump_until(
+            lambda: self.word_edit_attempts() > attempts,
+            "appended paragraph selection resolved",
+            timeout=3,
+        )
+        self.wait_for_fresh_dom(
+            self.browser_state()[-1],
+            "fresh DOM after appended paragraph selection refusal",
+        )
+        self.assertEqual(self.browser_state()[:3], [original + "after", start, end])
+        self.assertEqual(self.browser_state()[3:7], ["ghbdtn", 0, 0, "a"])
+        self.assertEqual(
+            self.selection_text(gtk.Gdk.SELECTION_PRIMARY),
+            self.contenteditable_source[1],
+        )
+        self.assertEqual(self.dispatches(), 0)
+        self.assertNotIn("clipboard_publish generation=", self.full_diagnostic()[diag:])
+        self.assertNotIn("[punto-e2e] trimmed_space_repair ", self.full_diagnostic()[diag:])
+        self.assertEqual(self.clipboard_owner(), clipboard[0])
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
+            self.assertFalse(self.key_is_down(key))
+        self.assertIsNone(self.harness.process.poll())
+
+    def test_contenteditable_paragraph_current_word_em_dash_trimmed_space_external_tab(self):
+        _original, _start, _end, clipboard = self.position_paragraph_em_dash_trimmed_space()
+        prefix, _source, suffix = self.contenteditable_source
+        expected_body = prefix + "привет—привет" + suffix
+        markers = self.prepare_paste_boundary_markers("before-repair-tap")
+        diag = len(self.full_diagnostic())
+        markers["arm"].touch(mode=0o600)
+        try:
+            self.send_chord(())
+            self.pump_until(
+                markers["reached"].exists,
+                "trimmed-space repair reached before-repair-tap barrier",
+                timeout=3,
+            )
+            self.assertFalse(markers["arm"].exists())
+            self.xdo("key", "--delay", "1", "Tab")
+        finally:
+            markers["release"].touch(mode=0o600, exist_ok=True)
+        self.pump_until(
+            lambda: "[punto-e2e] trimmed_space_repair " in self.full_diagnostic()[diag:],
+            "trimmed-space repair decision after external Tab",
+            timeout=3,
+        )
+        self.wait_word_dispatches(
+            1,
+            "em-dash trimmed-space paste completed without repair Space",
+        )
+        self.pump_until(
+            lambda: self.browser_state()[6] == "b",
+            "external Tab moved focus to sibling input b",
+            timeout=3,
+        )
+        self.wait_for_fresh_dom(
+            self.browser_state()[-1],
+            "fresh DOM after external Tab before repair Space",
+        )
+        repair_lines = [
+            line for line in self.full_diagnostic()[diag:].splitlines()
+            if line.startswith("[punto-e2e] trimmed_space_repair ")
+        ]
+        self.assertEqual(len(repair_lines), 1, repair_lines)
+        self.assertIn("sent=0 ", repair_lines[0])
+        state = self.browser_state()
+        self.assertEqual(state[0], expected_body)
+        self.assertEqual(state[3], "ghbdtn")
+        self.assertEqual(state[6], "b")
+        self.assert_paragraph_clipboard_restored(clipboard)
+        self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
+        for key in (gtk.KEY_PAUSE, gtk.KEY_SPACE, gtk.KEY_TAB,
+                    gtk.KEY_LEFTCTRL, gtk.KEY_RIGHTCTRL,
+                    gtk.KEY_LEFTSHIFT, gtk.KEY_RIGHTSHIFT,
+                    gtk.KEY_LEFTALT, gtk.KEY_RIGHTALT):
+            self.assertFalse(self.key_is_down(key), f"key {key} remains pressed")
+        self.assertIsNone(self.harness.process.poll())
 
     def test_contenteditable_paragraph_selection_em_dash_trimmed_space(self):
         original, expected, end, clipboard = self.prepare_paragraph_em_dash_trimmed_space(

@@ -2623,9 +2623,13 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
   const auto word = buffer_.get_active_word();
   const bool word_action = action == HotkeyAction::InvertLayoutWord ||
                            action == HotkeyAction::InvertCaseWord;
+  const bool selection_action =
+      action == HotkeyAction::InvertLayoutSelection ||
+      action == HotkeyAction::InvertCaseSelection ||
+      action == HotkeyAction::TranslitSelection;
   const auto retained_origin = retained_word_origin_;
   std::string trailing;
-  if (buffer_.current_word().empty()) {
+  if (!selection_action && buffer_.current_word().empty()) {
     for (const ScanCode code : buffer_.trailing()) {
       if (code != KEY_SPACE && code != KEY_TAB)
         return;
@@ -2644,8 +2648,21 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
   if (buffer_.current_word().empty() && !buffer_.last_word().empty()) {
     visible = buffer_.last_context().visible;
   }
+  std::optional<std::string> selection_editor_token;
+  const bool bind_selection_origin =
+      selection_action && word_editor_ && word_editor_->has_pending_paste();
+  if (bind_selection_origin && x11_session_ && x11_session_->is_valid() &&
+      !config_load_pending_) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{100};
+    selection_editor_token = word_editor_->editor_context(deadline);
+  }
   // Queue replacement cancels pending analysis, not the completed editor edit.
   reset_async_state();
+  if (bind_selection_origin &&
+      (!selection_editor_token || selection_editor_token->empty())) {
+    return;
+  }
   if (preserve_active_word) {
     input_history_editor_token_ = editor_token;
     active_word_visible_ = visible;
@@ -2660,22 +2677,28 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action) {
       : action == HotkeyAction::TranslitSelection   ? Kind::SelectionTranslit
       : action == HotkeyAction::InvertCaseWord      ? Kind::ManualCase
                                                     : Kind::ManualLayout;
-  raw_word_candidate_ =
-      RawWordCandidate{kind,
-                       ++next_word_observation_id_,
-                       std::vector<KeyEntry>{word.begin(), word.end()},
-                       std::move(trailing),
-                       word.size(),
-                       current_layout_,
-                       std::atomic_load(&config_)};
-  raw_word_candidate_->visible = std::move(visible);
-  raw_word_candidate_->input_sequence = user_input_sequence_;
-  if (!word.empty()) {
-    raw_word_candidate_->history_context = history_context;
-    raw_word_candidate_->editor_token = editor_token;
-    raw_word_candidate_->retained_editor_origin =
+  RawWordCandidate candidate{
+      kind,
+      ++next_word_observation_id_,
+      selection_action ? std::vector<KeyEntry>{}
+                       : std::vector<KeyEntry>{word.begin(), word.end()},
+      selection_action ? std::string{} : std::move(trailing),
+      selection_action ? 0U : word.size(),
+      current_layout_,
+      std::atomic_load(&config_)};
+  if (!selection_action)
+    candidate.visible = std::move(visible);
+  candidate.input_sequence = user_input_sequence_;
+  if (selection_action) {
+    if (selection_editor_token)
+      candidate.editor_token = std::move(*selection_editor_token);
+  } else if (!word.empty()) {
+    candidate.history_context = history_context;
+    candidate.editor_token = editor_token;
+    candidate.retained_editor_origin =
         retained_origin != RetainedWordOrigin::None;
   }
+  raw_word_candidate_ = std::move(candidate);
 }
 
 void EventLoop::finish_word_candidate(
@@ -2749,6 +2772,8 @@ void EventLoop::finish_word_candidate(
                                            true,
                                            0,
                                            std::nullopt};
+      pending_word_edit_->expected_editor_token =
+          std::move(candidate.editor_token);
       return;
     }
     const auto source =

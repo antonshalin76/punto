@@ -154,7 +154,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   };
   struct NativePart {
     std::string object, text;
-    gint begin = 0, end = 0;
+    gint begin = 0, end = 0, count = -1;
   };
   std::shared_ptr<State> state;
   AccessibleRequest request;
@@ -1490,7 +1490,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                        part.end = index + 1 == self->native_parts.size()
                                       ? self->native_end
                                       : meta.count;
-                       if (part.end < part.begin || part.end > meta.count ||
+                       part.count = meta.count;
+                       if (part.count < 0 || part.begin < 0 ||
+                           part.end < part.begin || part.end > part.count ||
                            part.end - part.begin > kAccessibleRangeCharacters ||
                            meta.start != part.begin || meta.end != part.end) {
                          self->finish(AccessibleStatus::Stale);
@@ -1558,17 +1560,24 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                  }
                  std::string text;
                  GVariantBuilder parts;
-                 g_variant_builder_init(&parts, G_VARIANT_TYPE("a(soiis)"));
+                 g_variant_builder_init(&parts, G_VARIANT_TYPE("a(soiiis)"));
                  bool first = true;
                  for (const auto &part : self->native_parts) {
+                   if (part.count < 0 || part.begin < 0 ||
+                       part.end < part.begin || part.end > part.count) {
+                     g_variant_builder_clear(&parts);
+                     self->finish(AccessibleStatus::Stale);
+                     return;
+                   }
                    if (!first)
                      text += '\n';
                    first = false;
                    text += part.text;
                    const auto hash = digest(part.text.data(), part.text.size());
                    g_variant_builder_add(
-                       &parts, "(soiis)", self->observation.provider.c_str(),
-                       part.object.c_str(), part.begin, part.end, hash.c_str());
+                       &parts, "(soiiis)", self->observation.provider.c_str(),
+                       part.object.c_str(), part.begin, part.end, part.count,
+                       hash.c_str());
                  }
                  const auto characters = g_utf8_strlen(
                      text.data(), static_cast<gssize>(text.size()));
@@ -1579,7 +1588,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                    return;
                  }
                  auto *proof = g_variant_ref_sink(g_variant_new(
-                     "(so@a((so)i(so)ib)@a(soiis))",
+                     "(so@a((so)i(so)ib)@a(soiiis))",
                      self->observation.provider.c_str(),
                      self->observation.object.c_str(), self->native_endpoints,
                      g_variant_builder_end(&parts)));

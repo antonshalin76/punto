@@ -7832,6 +7832,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         handler = self.entry.connect("paste-clipboard", delay_paste)
         if markers is not None:
             markers["punto-e2e-arm-after-paste-receipt"].touch(mode=0o600)
+        dispatch_start = len(self.harness.stderr)
         self.send_chord((KEY_LEFTALT,))
         if markers is not None:
             self.pump_until(markers["punto-e2e-after-paste-receipt"].exists,
@@ -7841,8 +7842,12 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: len(intercepted) == 1, "application receives paste chord")
         if after_intercept is not None:
             after_intercept()
-        self.pump_until(lambda: "Word edit dispatch status=3" in self.harness.diagnostic(),
-                        "bounded paste transfer wait expires")
+        self.pump_until(
+            lambda: self.harness.stderr.find(
+                b"[punto] Word edit dispatch status=3 rejection_stage=", dispatch_start
+            ) >= 0,
+            "bounded paste transfer wait expires",
+        )
         self.assertEqual(self.entry.get_text(), PASTE_CASE_ORIGINAL)
         self.assertEqual(self.entry.get_selection_bounds(), PASTE_CASE_BOUNDS)
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
@@ -8087,8 +8092,14 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_paused_restore_lost_timestamp_preserves_new_copy(self) -> None:
         self.check_paused_clipboard_restore(drop_timestamp=True, new_copy=True)
 
+    def test_expired_same_client_paste_cannot_read_pending_rollback(self) -> None:
+        self.check_paused_clipboard_restore(
+            drop_timestamp=True, probe_expired_payload=True
+        )
+
     def check_paused_clipboard_restore(
-        self, *, drop_timestamp: bool, new_copy: bool = False
+        self, *, drop_timestamp: bool, new_copy: bool = False,
+        probe_expired_payload: bool = False,
     ) -> None:
         drop = pathlib.Path("/run/punto-e2e-drop-rollback-timestamp")
         dropped = pathlib.Path("/run/punto-e2e-rollback-timestamp-dropped")
@@ -8106,10 +8117,24 @@ class EventLoopGtkE2E(unittest.TestCase):
                     drop.touch(mode=0o600, exist_ok=False)
             finally:
                 os.kill(pid, signal.SIGCONT)
+            if probe_expired_payload:
+                self.pump_until(dropped.exists, "expired paste loses its first restore timestamp")
+                self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), PASTE_CASE_SOURCE)
+                try:
+                    for _ in range(10):
+                        drop.touch(mode=0o600, exist_ok=True)
+                        self.assertIn(
+                            self.selection_text(Gdk.SELECTION_CLIPBOARD),
+                            (None, "startup clipboard baseline"),
+                            "same GTK client must not receive the expired replacement",
+                        )
+                finally:
+                    drop.unlink(missing_ok=True)
+                self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), PASTE_CASE_SOURCE)
 
         self.delay_selection_paste(after_intercept=hold_driver)
         expected = "startup clipboard baseline"
-        if drop_timestamp:
+        if drop_timestamp and not probe_expired_payload:
             self.pump_until(dropped.exists, "restore missed the server timestamp")
             if new_copy:
                 expected = "new user copy"
@@ -11650,6 +11675,53 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: received.exists() and received.read_bytes() == "привета\n".encode(),
                         "exact corrected canonical PTY input")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
+
+    def test_vte_input_flows_while_clipboard_restore_timestamp_is_lost(self) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        drop = pathlib.Path("/run/punto-e2e-drop-rollback-timestamp")
+        dropped = pathlib.Path("/run/punto-e2e-rollback-timestamp-dropped")
+        for marker in (drop, dropped):
+            marker.unlink(missing_ok=True)
+            self.addCleanup(marker.unlink, missing_ok=True)
+
+        def last_line() -> list[str]:
+            return terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1:]
+
+        def drop_restore_timestamps() -> bool:
+            if not drop.exists():
+                drop.touch(mode=0o600, exist_ok=True)
+            return dropped.exists()
+
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: last_line() == ["ghbdtn"], "physical terminal source word")
+        self.harness.send_key(KEY_PAUSE)
+        self.pump_until(lambda: last_line() == ["привет"], "replacement is visible in VTE")
+        self.assertFalse(received.exists(), "correction must not submit a command")
+
+        expected = "привета\n".encode()
+        try:
+            self.pump_until(drop_restore_timestamps,
+                            "clipboard restoration loses an actual server timestamp")
+            self.harness.type_word("f")
+            self.pump_until(
+                lambda: drop_restore_timestamps() and last_line() == ["привета"],
+                "next key reaches VTE while restoration still loses timestamps",
+                timeout=1.5,
+            )
+            self.harness.send_key(KEY_ENTER)
+            self.pump_until(
+                lambda: drop_restore_timestamps()
+                and received.exists() and received.read_bytes() == expected,
+                "one exact canonical PTY line during the timestamp outage",
+            )
+        finally:
+            drop.unlink(missing_ok=True)
+
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline",
+                        "original clipboard is restored after timestamps resume")
+        self.assertEqual(received.read_bytes(), expected)
+        self.assertEqual(self.output_count(KEY_ENTER), 1)
 
     def test_vte_remapped_insert_refuses_before_delete_and_recovers(self) -> None:
         terminal, received = self.prepare_vte_line_editor()

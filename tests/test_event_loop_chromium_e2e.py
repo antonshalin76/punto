@@ -69,6 +69,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "test_current_word_long_plain_layout_immediate_undo": "before " + "ghbdtn" * 12,
             "test_extensionless_selection_case_reselects_after_first_stroke": "before AB after",
             "test_extensionless_current_word_case_reselects_after_first_stroke": "before AB after",
+            "test_extensionless_inverse_case_reselects_after_first_stroke": "before AB after",
+            "test_extensionless_automatic_reselects_after_first_stroke": "before  after",
             "test_extensionless_selected_ru_word_with_en_desktop": "привет",
             "test_extensionless_selected_en_word_with_ru_desktop": "ghbdtn",
             "test_selected_primary_punctuation_key_levels": "бБюЮжЖэЭхХъЪёЁ",
@@ -95,6 +97,13 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         }
         contenteditable = self._testMethodName.startswith("test_contenteditable_")
         single_final_tab = self._testMethodName.endswith("_em_dash_single_tab_refuses")
+        inline_em_dash_space = self._testMethodName.startswith(
+            "test_contenteditable_inline_selection_em_dash_trimmed_space"
+        )
+        textarea_endings = {
+            "test_extensionless_textarea_em_dash_tab_immediate_undo": "&#9;",
+            "test_extensionless_textarea_em_dash_double_space_immediate_undo": "  ",
+        }
         if contenteditable:
             self.contenteditable_paragraphs = "paragraph" in self._testMethodName
             self.contenteditable_mutation = (
@@ -137,6 +146,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 contents = '<b>before </b><span>ghbdtn—ghbdtn\t</span><i> after</i>'
                 if self.contenteditable_paragraphs:
                     contents = '<div>' + contents + '</div>'
+            elif inline_em_dash_space:
+                suffix = "after" if "_interior" in self._testMethodName else ""
+                self.contenteditable_source = ("before ", "ghbdtn—ghbdtn ", suffix)
+                contents = '<b>before </b><span>ghbdtn—ghbdtn </span>'
+                if suffix:
+                    contents += '<i>after</i>'
             elif self.contenteditable_paragraphs:
                 source = ("привет мир\nкак дела" if "translit" in self._testMethodName else
                           "hELLo wORld\nmIXed cASe" if "case" in self._testMethodName else
@@ -193,6 +208,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             first_control = '<input id="a" autofocus value="hELLo.">'
         elif self._testMethodName == "test_extensionless_current_word_uses_actual_literal_tab":
             first_control = '<textarea id="a" autofocus>ghbdtn&#9;</textarea>'
+        elif self._testMethodName in textarea_endings:
+            ending = textarea_endings[self._testMethodName]
+            first_control = f'<textarea id="a" autofocus>ghbdtn—ghbdtn{ending}</textarea>'
         elif rollback_mode or self._testMethodName in {
             "test_extensionless_unrepresentable_selection_restores_plain_clipboard",
             "test_extensionless_unrepresentable_selection_preserves_rich_clipboard",
@@ -208,7 +226,17 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         cleanup_script = ""
         cleanup_state = ""
         mutation_state = ""
-        if self._testMethodName.endswith("_case_reselects_after_first_stroke"):
+        reselect_values = {
+            "test_extensionless_inverse_case_reselects_after_first_stroke": "before A after",
+            "test_extensionless_automatic_reselects_after_first_stroke": "before п after",
+        }
+        if self._testMethodName in reselect_values:
+            value = json.dumps(reselect_values[self._testMethodName])
+            cleanup_script = (
+                f'function reselect(){{if(a.value!=={value})return;'
+                'a.removeEventListener("input",reselect);a.select()}'
+                'a.addEventListener("input",reselect);')
+        elif self._testMethodName.endswith("_case_reselects_after_first_stroke"):
             cleanup_script = 'a.addEventListener("input",()=>a.select(),{once:true});'
         if self._testMethodName == "test_manual_word_after_delayed_last_character":
             cleanup_script = (
@@ -238,7 +266,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 'p.setEnd(r.startContainer,r.startOffset);const start=p.toString().length;'
                 'p.setEnd(r.endContainer,r.endOffset);return[start,p.toString().length]}')
             first_state = "a.innerText,...rangeOffsets(),"
-            if single_final_tab or self._testMethodName in {
+            if (single_final_tab or
+                (inline_em_dash_space and not self._testMethodName.endswith("_verbatim")) or
+                self._testMethodName in {
                 "test_contenteditable_paragraph_automatic_layout_trimmed_space",
                 "test_contenteditable_paragraph_automatic_layout_trimmed_space_numlock_decimal",
                 "test_contenteditable_paragraph_trimmed_space_undo",
@@ -274,7 +304,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 "test_contenteditable_paragraph_current_word_double_space",
                 "test_contenteditable_paragraph_selection_layout_multiline_phrase_single_space",
                 "test_contenteditable_paragraph_selection_layout_multiline_phrase_double_space",
-            }:
+            }):
                 cleanup_script += (
                     'a.addEventListener("paste",e=>{e.preventDefault();'
                     'const d=e.clipboardData.getData("text/plain");'
@@ -1571,7 +1601,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         original, _start, end, clipboard = self.position_paragraph_em_dash_trimmed_space(
             selected=selected
         )
-        expected = "before привет—привет after"
+        prefix, _source, suffix = self.contenteditable_source
+        expected = prefix + "привет—привет " + suffix
         diag = len(self.full_diagnostic())
         self.send_chord((gtk.KEY_LEFTSHIFT,) if selected else ())
         self.wait_word_dispatches(
@@ -1629,6 +1660,18 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.check_paragraph_em_dash_trimmed_space_interior(selected=False, trims_space=False)
 
     def test_contenteditable_paragraph_selection_em_dash_trimmed_space_interior_verbatim(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=False)
+
+    def test_contenteditable_inline_selection_em_dash_trimmed_space(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=True)
+
+    def test_contenteditable_inline_selection_em_dash_trimmed_space_verbatim(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=False)
+
+    def test_contenteditable_inline_selection_em_dash_trimmed_space_interior(self):
+        self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=True)
+
+    def test_contenteditable_inline_selection_em_dash_trimmed_space_interior_verbatim(self):
         self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=False)
 
     def check_paragraph_em_dash_trimmed_space_immediate_undo(
@@ -3539,6 +3582,45 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         for code in (gtk.KEY_PAUSE, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT, gtk.KEY_LEFTALT):
             self.assertFalse(self.key_is_down(code))
 
+    def test_extensionless_automatic_reselects_after_first_stroke(self):
+        self.set_desktop_layout(0)
+        clipboard = self.plain_clipboard_snapshot()
+        self.xdo("key", "Home", *(["Right"] * 7))
+        self.pump_until(lambda: self.browser_state()[:3] == ["before  after", 7, 7],
+                        "caret between auto-correction neighbors")
+        self.assertEqual(gtk.ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn after", 13, 13],
+                        "source word before automatic replay")
+        diag = len(self.full_diagnostic())
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.pump_until(lambda: "Word edit dispatch status=3" in self.full_diagnostic()[diag:],
+                        "automatic replay stops after the input handler selects all")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "DOM after interrupted automatic replay")
+        self.assertEqual(self.browser_state()[:7],
+                         ["before п after", 0, 14, "ghbdtn", 0, 0, "a"])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+
+        self.set_desktop_layout(0)
+        self.xdo("key", "Home", *(["Right"] * 7), "shift+Right")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before п after", 7, 8],
+                        "only the partial word is selected for retyping")
+        self.harness.send_key(gtk.KEY_BACKSPACE)
+        self.pump_until(lambda: self.browser_state()[:3] == ["before  after", 7, 7],
+                        "fresh typing range preserves neighboring words")
+        self.harness.type_word("ghbdtn")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ghbdtn after", 13, 13],
+                        "fresh physical source after interrupted automatic replay")
+        self.harness.send_key(gtk.KEY_SPACE)
+        self.wait_word_dispatches(1, "fresh automatic correction")
+        self.pump_until(
+            lambda: self.browser_state()[:7] ==
+            ["before привет  after", 14, 14, "ghbdtn", 0, 0, "a"],
+            "fresh automatic replay keeps both neighbors and the delimiter",
+        )
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+
     def test_current_word_keypad_origin_survives_roundtrip(self):
         self.set_desktop_layout(0)
         self.keyboard_locks(16)
@@ -3781,6 +3863,41 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.dispatches(), 3)
         for key in (gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT):
             self.assertFalse(self.key_is_down(key))
+
+    def check_extensionless_textarea_em_dash_immediate_undo(self, ending):
+        original = "ghbdtn—ghbdtn" + ending
+        expected = "привет—привет" + ending
+        end = len(original)
+        self.set_desktop_layout(0)
+        clipboard = self.plain_clipboard_snapshot()
+        self.xdo("key", "End")
+        self.pump_until(
+            lambda: self.browser_state()[:7] == [original, end, end, "ghbdtn", 0, 0, "a"],
+            "textarea caret after literal trailing whitespace",
+        )
+        self.send_chord(())
+        self.pump_until(
+            lambda: self.browser_state()[:7] == [expected, end, end, "ghbdtn", 0, 0, "a"],
+            "textarea layout correction preserves the em dash and trailing whitespace",
+        )
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.wait_word_dispatches(2, "immediate textarea inverse dispatch")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "DOM after textarea inverse")
+        self.pump_until(
+            lambda: self.browser_state()[:7] == [original, end, end, "ghbdtn", 0, 0, "a"],
+            "textarea undo restores exact text, caret and focus",
+        )
+        self.assertEqual(self.browser_state()[9], [0, 0])
+        self.assertEqual(self.keyboard_group(), 0)
+        self.assertEqual(self.desktop_source_role(), 0)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assert_paragraph_clipboard_restored(clipboard)
+
+    def test_extensionless_textarea_em_dash_tab_immediate_undo(self):
+        self.check_extensionless_textarea_em_dash_immediate_undo("\t")
+
+    def test_extensionless_textarea_em_dash_double_space_immediate_undo(self):
+        self.check_extensionless_textarea_em_dash_immediate_undo("  ")
 
     def prepare_unrepresentable_selection(self):
         # Bound growth without invalidating ASan's existing shadow mappings.
@@ -4177,6 +4294,38 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_extensionless_current_word_case_reselects_after_first_stroke(self):
         self.check_extensionless_case_reselects_after_first_stroke(selected=False)
+
+    def test_extensionless_inverse_case_reselects_after_first_stroke(self):
+        clipboard = self.plain_clipboard_snapshot()
+        self.xdo("key", "Home", *(["Right"] * 9))
+        self.pump_until(lambda: self.browser_state()[:3] == ["before AB after", 9, 9],
+                        "initial range for current-word case conversion")
+        self.send_chord((gtk.KEY_LEFTCTRL,))
+        self.wait_word_dispatches(1, "current-word case conversion dispatched")
+        self.pump_until(lambda: self.browser_state()[:3] == ["before ab after", 9, 9],
+                        "case conversion preserves neighboring words")
+        diag = len(self.full_diagnostic())
+        self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+        self.pump_until(lambda: "Word edit dispatch status=3" in self.full_diagnostic()[diag:],
+                        "inverse stops after the input handler selects all")
+        self.wait_for_fresh_dom(self.browser_state()[-1], "DOM after interrupted inverse")
+        self.assertEqual(self.browser_state()[:7],
+                         ["before A after", 0, 14, "ghbdtn", 0, 0, "a"])
+        self.assertEqual(self.dispatches(), 1)
+        self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
+
+        self.xdo("key", "Home", *(["Right"] * 8))
+        self.pump_until(lambda: self.browser_state()[:3] == ["before A after", 8, 8],
+                        "new caret after the one-shot inverse input handler")
+        self.send_chord((gtk.KEY_LEFTCTRL,))
+        self.wait_word_dispatches(2, "fresh case conversion after interrupted inverse")
+        self.pump_until(
+            lambda: self.browser_state()[:7] ==
+            ["before a after", 8, 8, "ghbdtn", 0, 0, "a"],
+            "fresh case correction keeps both neighbors",
+        )
+        self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
 
     def test_extensionless_selection_case_long_replay(self):
         source, expected = "a" * 128, "A" * 128

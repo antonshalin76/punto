@@ -8958,22 +8958,23 @@ void test_prewrite_timeout_retry_contract() {
                    std::optional<std::string>{"expired-live-base"},
            "live proven generation restores even after prior proof expired");
   }
-  {
+  for (bool expired : {false, true}) {
     SessionFixture session_fixture{server.display};
     punto::ClipboardManager manager{*session_fixture.session, 10ms};
     expect(manager.open(Clock::now() + 200ms),
-           "open session manager for pre-submission expired proof retention");
+           "open session manager for pre-submission disconnect");
     expect(manager.set_text(sel, "pre-sub-base") == punto::ClipboardResult::Ok,
-           "baseline for pre-submission expired proof retention");
+           "baseline for pre-submission disconnect");
     const auto saved = manager.capture_payload(sel, Clock::now() + 200ms);
     expect(saved && saved->payload,
-           "capture baseline for pre-submission expired proof retention");
+           "capture baseline for pre-submission disconnect");
     const auto pub = manager.set_payload_if_owner(
         sel, saved->origin, manager.text_payload("pre-sub-temp"),
         Clock::now() + 200ms, true, nullptr, nullptr, true);
     expect(pub.submitted && pub.completed && manager.is_open(),
-           "publish before pre-submission expired proof test");
-    Access::set_publication_proof_deadline(manager, Clock::now() - 1ms);
+           "publish before pre-submission disconnect");
+    if (expired)
+      Access::set_publication_proof_deadline(manager, Clock::now() - 1ms);
     // Transient pre-write GrabStop keeps live manager Retryable.
     guard::reset(Access::connection(manager));
     guard::stage = guard::Stage::GrabStop;
@@ -8993,10 +8994,9 @@ void test_prewrite_timeout_retry_contract() {
     resume1.join();
     expect(guard::consumed && guard::writes == 0 && manager.is_open() &&
                retryable == punto::PayloadRestoreStatus::Retryable,
-           "live restore with expired prior proof stays Retryable on transient "
-           "GrabStop");
-    // Pre-submission disconnect past caller deadline retains expired original
-    // proof and refuses disconnected recovery (no expiry extension).
+           "live restore stays retryable on transient GrabStop");
+    // Even a fresh witness of the paste cannot authorize a new write after
+    // losing the publisher before the restore was submitted.
     guard::reset(Access::connection(manager));
     guard::stage = guard::Stage::GrabStop;
     guard::server = server.pid;
@@ -9010,13 +9010,12 @@ void test_prewrite_timeout_retry_contract() {
     rescue2.join();
     expect(guard::consumed && guard::writes == 0 && !manager.is_open() &&
                disconnected == punto::PayloadRestoreStatus::Terminal,
-           "pre-submission disconnect retains expired original proof without "
-           "extending disconnected recovery");
+           "pre-submission disconnect ends the live restore");
     guard::reset();
     expect(manager.restore_payload_after_uncertain(sel, pub, *saved,
                                                    Clock::now() + 200ms) ==
                punto::PayloadRestoreStatus::Terminal,
-           "expired disconnected uncertain restore returns Terminal");
+           "pre-submission loss cannot be adopted as an uncertain restore");
   }
   {
     SessionFixture session_fixture{server.display};

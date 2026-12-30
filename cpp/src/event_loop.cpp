@@ -955,8 +955,6 @@ int EventLoop::run() {
     service_ipc_commands();
     poll_config_load_completion();
     observe_ipc_fatal();
-    if (word_editor_)
-      word_editor_->pump();
     if (stop_requested_.load(std::memory_order_relaxed)) {
       break;
     }
@@ -1093,6 +1091,11 @@ int EventLoop::run() {
     }
 
     int ret = poll(pfds.data(), nfds, 1); // 1ms тик
+    if (word_editor_ && ret >= 0) {
+      const bool input_idle = ret == 0 && !held_tab_ && pending_events_.empty() &&
+                              input_frame_size_ == 0 && input_frame_accepts_.empty();
+      word_editor_->pump(input_idle);
+    }
 
     if (ret > 0) {
       if (stop_signal_fd_ >= 0 && (pfds[1].revents & POLLIN)) {

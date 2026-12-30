@@ -3600,18 +3600,23 @@ PayloadRestoreStatus ClipboardManager::restore_payload_if_generation(
 PayloadRestoreStatus ClipboardManager::restore_payload(
     Selection sel, std::uint64_t expected_generation, SelectionPayload payload,
     std::chrono::steady_clock::time_point deadline) {
-  const auto witness_awaiting = [&] {
-    return !is_open() && publication_proof_ &&
-           publication_proof_->selection == sel && publication_witness_ &&
-           publication_witness_->is_open() &&
-           std::chrono::steady_clock::now() < publication_proof_->deadline;
-  };
+  PayloadPublication submission;
   const auto handle_closed = [&] {
     if (connection_ != nullptr) {
       fail_closed();
     }
-    return witness_awaiting() ? PayloadRestoreStatus::AwaitingProof
-                              : PayloadRestoreStatus::Terminal;
+    // The earlier paste's witness cannot authorize a restore after publisher
+    // loss. Only a submitted restore can have an outcome left to resolve.
+    if (publication_proof_ && publication_proof_->selection == sel) {
+      if (submission.submitted && submission.witness_id == publication_proof_->id &&
+          publication_witness_ && publication_witness_->is_open() &&
+          std::chrono::steady_clock::now() < publication_proof_->deadline) {
+        return PayloadRestoreStatus::AwaitingProof;
+      }
+      cancel_publication_witness(
+          PayloadPublication{false, false, 0, publication_proof_->id});
+    }
+    return PayloadRestoreStatus::Terminal;
   };
   if (!is_open()) {
     return handle_closed();
@@ -3696,7 +3701,6 @@ PayloadRestoreStatus ClipboardManager::restore_payload(
     publication_proof_->id = id;
     active_witness_id = id;
   }
-  PayloadPublication submission;
   submission.witness_id = active_witness_id;
   const bool restored = publish_payload(
       sel, std::move(payload), *timestamp, deadline,

@@ -1969,7 +1969,7 @@ WordEditor::editor_context(Deadline deadline, std::string_view expected_token,
   return std::move(observed.token);
 }
 
-void WordEditor::pump() {
+void WordEditor::pump(bool input_idle) {
   if (!clipboard_) {
     return;
   }
@@ -2040,21 +2040,26 @@ void WordEditor::pump() {
       pending_->restore_only_at = pending_->restore_only_at
                                       ? now + kPendingPasteReceiptQuietBudget
                                       : now;
-    } else if (!pending_->restore_only_at && now < pending_->retirement_deadline) {
-      pending_->uncertain_restore =
-          status == PayloadRestoreStatus::AwaitingProof;
+    } else if (status == PayloadRestoreStatus::AwaitingProof &&
+               now < pending_->retirement_deadline) {
+      pending_->uncertain_restore = true;
+      pending_->restore_only_at = now;
     } else {
       retire_pending();
     }
   };
-  if (!clipboard_->is_open() || pending_->uncertain_restore) {
-    // Witness adoption can resolve an uncertain publication. A deferred
-    // pre-submit restore has authority only on the original connection.
-    if (pending_->restore_only_at) {
-      retire_pending();
-      return;
-    }
-    pending_->uncertain_restore = true;
+  // Observe owner changes even during input. A witness only resolves a
+  // submitted write. A confirmed publisher must retain its live generation.
+  if (!pending_->uncertain_restore &&
+      (!clipboard_->is_open() ||
+       !clipboard_->locally_owns_generation(Selection::Clipboard,
+                                             pending_->generation))) {
+    retire_pending();
+    return;
+  }
+  if (pending_->restore_only_at && !input_idle)
+    return;
+  if (pending_->uncertain_restore) {
     if (!pending_->restore_admitted) {
       return;
     }
@@ -2070,15 +2075,6 @@ void WordEditor::pump() {
                Clock::now() >= pending_->retirement_deadline) {
       retire_pending();
     }
-    return;
-  }
-  // Event pumping observes foreign ownership; quiet waiting must not destroy
-  // our publisher on an unrelated owner-query timeout. Restoration still
-  // obtains a fresh, server-fenced conditional ownership proof.
-  if (!clipboard_->locally_owns_generation(Selection::Clipboard,
-                                           pending_->generation)) {
-    // A foreign copy wins, including copy followed by release to NONE.
-    retire_pending();
     return;
   }
   if (receipt && !pending_->restore_only_at) {
@@ -5158,12 +5154,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           return;
         }
       }
-      const bool deferred = pending_ && pending_->generation == generation &&
-                            pending_->restore_only_at.has_value();
-      if (!clipboard_ || !clipboard_->is_open() ||
-          (!deferred && clipboard_->locally_owns_generation(
-                            Selection::Clipboard, generation)) ||
-          !terminal_child_matches()) {
+      // Delivery was confirmed above. The remaining authority for undo is
+      // the original terminal pane, independent of clipboard recovery.
+      if (restoring() || !terminal_child_matches()) {
         return;
       }
     }

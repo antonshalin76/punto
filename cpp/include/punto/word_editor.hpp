@@ -145,7 +145,9 @@ public:
           wait_peer = {});
   ~WordEditor();
   [[nodiscard]] WordEditOutcome execute(const WordEditRequest &request);
-  void pump();
+  // Nested waits service clipboard clients. Only an idle input poll may
+  // resume a restore handed back to the outer loop.
+  void pump(bool input_idle = false);
   // Cancel intent, retaining completed identity but never an old edit range.
   void reset();
   // Short admission fence after a queued paste. The retained payload may

@@ -148,8 +148,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                     contents = '<div>' + contents + '</div>'
             elif inline_em_dash_space:
                 suffix = "after" if "_interior" in self._testMethodName else ""
-                self.contenteditable_source = ("before ", "ghbdtn—ghbdtn ", suffix)
-                contents = '<b>before </b><span>ghbdtn—ghbdtn </span>'
+                if self._testMethodName.endswith("_interior_with_tab_refuses"):
+                    self.contenteditable_source = ("before ", "ghbdtn\tvbh ", suffix)
+                    contents = '<b>before </b><span>ghbdtn\tvbh </span>'
+                else:
+                    self.contenteditable_source = ("before ", "ghbdtn—ghbdtn ", suffix)
+                    contents = '<b>before </b><span>ghbdtn—ghbdtn </span>'
                 if suffix:
                     contents += '<i>after</i>'
             elif self.contenteditable_paragraphs:
@@ -1675,6 +1679,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_contenteditable_inline_selection_em_dash_trimmed_space_interior_verbatim(self):
         self.check_paragraph_em_dash_trimmed_space_interior(selected=True, trims_space=False)
+
+    def test_contenteditable_inline_selection_em_dash_trimmed_space_interior_with_tab_refuses(self):
+        self.assert_contenteditable_selection(
+            None, (gtk.KEY_LEFTSHIFT,), 1, expect_refusal=True)
 
     def check_paragraph_em_dash_trimmed_space_immediate_undo(
         self, *, fail_xinput_version=False,

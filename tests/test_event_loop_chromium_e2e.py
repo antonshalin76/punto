@@ -405,6 +405,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "test_extensionless_selection_case_at_replay_limit",
             "test_extensionless_word_case_paste_undo",
             "test_extensionless_selection_case_paste_undo",
+            "test_extensionless_word_case_paste_space_undo",
+            "test_extensionless_selection_case_paste_space_undo",
             "test_extensionless_long_case_snapshot_refusal",
         }:
             rollback_script = (
@@ -4518,8 +4520,15 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
     def test_extensionless_selection_case_paste_undo(self):
         self.check_plain_case_delivery(61, selected=True, paste=True, undo=True)
 
-    def check_plain_case_delivery(self, length, *, selected, paste, undo=False):
-        source, expected = "a" * length, "A" * length
+    def test_extensionless_word_case_paste_space_undo(self):
+        self.check_plain_case_delivery(61, selected=False, paste=True, undo=True, trailing=" ")
+
+    def test_extensionless_selection_case_paste_space_undo(self):
+        self.check_plain_case_delivery(61, selected=True, paste=True, undo=True, trailing=" ")
+
+    def check_plain_case_delivery(self, letters, *, selected, paste, undo=False, trailing=""):
+        source, expected = "a" * letters + trailing, "A" * letters + trailing
+        length = len(source)
         self.xdo("type", "--clearmodifiers", "--delay", "0", source)
         self.pump_until(lambda: self.browser_state()[:3] == [source, length, length],
                         "pre-existing long application text")

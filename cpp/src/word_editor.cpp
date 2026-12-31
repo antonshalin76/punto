@@ -6578,7 +6578,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       const bool observe_count =
           track_typing_position || paste_only_inverse ||
           valid_unrepaired_trimmed_inverse ||
-          ((paragraph_word || current_word || renderer_layout) &&
+          ((paragraph_word || current_word || renderer_layout || case_paste_inverse) &&
            collapsed_editor_range(*initial_editor));
       const auto ready = observe_gui(
           deadline, std::nullopt,

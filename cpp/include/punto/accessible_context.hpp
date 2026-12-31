@@ -72,6 +72,7 @@ struct AccessibleRequest {
   bool include_selection_position = false;
   bool include_typing_span = false;
   std::optional<gint> terminal_max_caret = std::nullopt;
+  std::optional<AccessibleRange> terminal_prior_range = std::nullopt;
 };
 
 struct TypingTrajectory {

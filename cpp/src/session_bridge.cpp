@@ -766,6 +766,7 @@ private:
     std::unique_ptr<HeldState> held_state;
     std::string terminal_token{};
     std::optional<gint> terminal_caret = std::nullopt;
+    std::optional<punto::AccessibleRange> terminal_range = std::nullopt;
   };
   std::map<GDBusConnection *, Peer> connections_;
   std::size_t pending_forwards_ = 0;
@@ -2106,8 +2107,14 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     if (begin >= 0)
       request.expected_range =
           punto::AccessibleRange{begin, end, sha, identity};
-    if (terminal && found->second.terminal_token == token)
+    if (terminal && found->second.terminal_token == token) {
       request.terminal_max_caret = found->second.terminal_caret;
+      const auto &prior = found->second.terminal_range;
+      if (!terminal_lag_valid && prior && prior->start == begin)
+        request.terminal_prior_range = prior;
+    }
+    auto terminal_range = terminal && begin > 0 ? request.expected_range
+                                                : std::nullopt;
     found->second.inflight = true;
     found->second.observing_editor = true;
     g_object_ref(connection);
@@ -2115,7 +2122,8 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     accessible_->observe(
         std::move(request),
         [this, connection, invocation, deadline, scope, selection_position,
-         typing_span](punto::AccessibleObservation observation) {
+         typing_span, terminal_range = std::move(terminal_range)](
+            punto::AccessibleObservation observation) mutable {
           const auto peer = connections_.find(connection);
           if (peer != connections_.end()) {
             peer->second.inflight = false;
@@ -2133,6 +2141,7 @@ void SessionBridge::handle_method(GDBusConnection *connection,
               observation.status == punto::AccessibleStatus::Observed) {
             peer->second.terminal_token = observation.token;
             peer->second.terminal_caret = observation.caret;
+            peer->second.terminal_range = std::move(terminal_range);
           }
           g_dbus_method_invocation_return_value(
               invocation,

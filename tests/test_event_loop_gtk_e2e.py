@@ -5954,7 +5954,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "Russian TextView focus")
+        self.wait_source_entry("Russian TextView focus", widget=editor)
         document = editor.get_buffer()
         self.harness.type_word("hello")
         self.harness.send_key(KEY_TAB)
@@ -9006,7 +9006,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "TextView transaction focus")
+        self.wait_source_entry("TextView transaction focus", widget=editor)
         document = editor.get_buffer()
 
         self.harness.type_word("hELLo")
@@ -9111,7 +9111,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "text view focus")
+        self.wait_source_entry("text view focus", widget=editor)
         document = editor.get_buffer()
 
         def visible_text():
@@ -9134,7 +9134,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "text view focus")
+        self.wait_source_entry("text view focus", widget=editor)
         document = editor.get_buffer()
 
         def visible_text():
@@ -9155,13 +9155,14 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.harness.type_word("f")
         self.pump_until(lambda: visible_text() == "привет\tа", "automatic Tab retains target layout")
 
-    def wait_source_entry(self, description: str) -> None:
-        self.pump_until(self.entry.has_focus, description)
+    def wait_source_entry(self, description: str, *, widget: "Gtk.Widget | None" = None) -> None:
+        widget = self.entry if widget is None else widget
+        self.pump_until(widget.has_focus, description)
         stderr = self.harness.stderr
         offset = len(stderr)
         warm_marker = b"[punto-e2e] editor_warmed\n"
         # One in-flight read for the previous editor may finish after focus changes.
-        self.pump_until(lambda: self.entry.has_focus() and stderr.count(warm_marker, offset) >= 2,
+        self.pump_until(lambda: widget.has_focus() and stderr.count(warm_marker, offset) >= 2,
                         f"{description} confirmed by AT-SPI")
 
     def test_auto_entry_tab_corrects_before_focus_transfer(self) -> None:
@@ -9221,7 +9222,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "literal Tab keypad field")
+        self.wait_source_entry("literal Tab keypad field", widget=editor)
         if two_level:
             self.install_word_test_map(
                 'key <AC05> { type[Group1]="TWO_LEVEL", type[Group2]="TWO_LEVEL", '
@@ -9254,10 +9255,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "literal Tab source field")
-        warmed = self.harness.diagnostic().count("[punto-e2e] editor_warmed")
-        self.pump_until(lambda: self.harness.diagnostic().count(
-            "[punto-e2e] editor_warmed") > warmed, "replacement TextView visible to AT-SPI")
+        self.wait_source_entry("literal Tab source field", widget=editor)
         return editor.get_buffer()
 
     def test_auto_literal_tab_keeps_punto_undo(self) -> None:
@@ -10540,7 +10538,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "TextView focus")
+        self.wait_source_entry("TextView focus", widget=editor)
         document = editor.get_buffer()
 
         def visible_text():
@@ -12030,8 +12028,11 @@ class EventLoopGtkE2E(unittest.TestCase):
                         == attempts + 1, "exactly one terminal replacement attempt")
         success = not (change_echo or change_boundary or advance_caret) and new_copy is None and len(phases) == 1
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1" if success else "0")
-        expected_erases = 0 if change_echo and phases == ("first-erase",) else 4 if (
-            change_echo or advance_caret) else 6
+        expected_erases = 6
+        if change_echo and phases == ("first-erase",):
+            expected_erases = 0
+        elif (change_echo or advance_caret) and phases != ("before-paste",):
+            expected_erases = 4
         self.assertEqual(keys.count("BackSpace"), expected_erases)
         self.assertEqual(pastes, [True] if success else [])
         self.assertEqual(keys.count("Insert"), int(success))
@@ -12039,6 +12040,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         if success:
             self.harness.type_word("f")
             self.pump_until(lambda: visible_line() == "prompt привета", "regular input after paste")
+        elif lag_echo and "before-paste" in phases:
+            self.pump_until(lambda: visible_line() == "prompt", "delayed erases reached the PTY")
         elif lag_echo:
             terminal.feed_child(b"\x7f" * keys.count("BackSpace"))
         self.harness.send_key(KEY_ENTER)
@@ -12076,6 +12079,9 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_fresh_erase_proof_accepts_legal_lagged_echo(self) -> None:
         self.check_vte_counted_proof("before-paste", lag_echo=True)
+
+    def test_vte_final_paste_wait_refuses_changed_lagged_echo(self) -> None:
+        self.check_vte_counted_proof("before-paste", change_echo=True, lag_echo=True)
 
     def test_vte_fresh_erase_proof_refuses_changed_lagged_echo(self) -> None:
         self.check_vte_counted_proof("before-erase", change_echo=True, lag_echo=True)

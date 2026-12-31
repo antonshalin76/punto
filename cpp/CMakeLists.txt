@@ -41,7 +41,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 
 # Keep distro/toolchain Release flags intact; hardening is layered below rather
 # than replacing CMAKE_CXX_FLAGS_RELEASE (and therefore dpkg-buildflags).
-set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer")
+set(CMAKE_CXX_FLAGS_DEBUG "-g -fsanitize=address,undefined -fno-omit-frame-pointer")
 
 # Предупреждения
 add_compile_options(

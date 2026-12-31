@@ -150,8 +150,8 @@ template <typename T> XcbPtr<T> xcb_ptr(T *pointer) {
   return current + 1;
 }
 
-// A buffered press may outlive the manager that observed it.
-[[nodiscard]] std::uint64_t next_primary_watch() noexcept {
+// Clipboard identities and buffered presses may outlive their manager.
+[[nodiscard]] std::uint64_t next_observer_generation() noexcept {
   static std::atomic<std::uint64_t> next{1};
   return next.fetch_add(1, std::memory_order_relaxed);
 }
@@ -299,7 +299,7 @@ bool ClipboardManager::initialize_connection(
 
   connection_owner_ = std::move(connection);
   connection_ = connection_owner_.get();
-  connection_generation_ = next_generation(connection_generation_);
+  connection_generation_ = next_observer_generation();
   const int screen_number = connection_owner_.screen_number();
   const xcb_setup_t *setup = xcb_get_setup(connection_);
   if (setup == nullptr) {
@@ -397,7 +397,8 @@ bool ClipboardManager::initialize_connection(
       !connection_healthy()) {
     return fail("xfixes_watch");
   }
-  primary_watch_generation_ = next_primary_watch();
+  primary_watch_generation_ = next_observer_generation();
+  primary_first_publication_.reset();
   if (!through)
     return true;
   if (!initialize_selection_baseline(Selection::Primary, deadline)) {
@@ -1792,24 +1793,28 @@ void ClipboardManager::handle_owner_change(
   if (change.selection == atom_clipboard_) {
     state = &clipboard_;
   } else if (change.selection == atom_primary_) {
+    state = &primary_;
+  }
+  if (state == nullptr || event_precedes_publication(*state, event.full_sequence)) {
+    return;
+  }
+  if (state == &primary_) {
     // Ctrl+A can first populate a known-empty PRIMARY just after the press.
-    // A prior owner, a second publication or an unknown baseline is ambiguous.
+    // The first owner in this empty interval may keep the current watch.
     const bool after_empty =
         empty_primary_sequence_ &&
         event.full_sequence - *empty_primary_sequence_ <=
             std::numeric_limits<std::uint32_t>::max() / 2;
-    if ((!primary_.baseline_initialized && !after_empty) ||
-        primary_.last_nonempty_owner != XCB_WINDOW_NONE ||
-        change.owner == XCB_WINDOW_NONE ||
-        change.subtype != XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER)
-      primary_watch_generation_ = next_primary_watch();
-    state = &primary_;
-  }
-  if (state == nullptr) {
-    return;
-  }
-  if (event_precedes_publication(*state, event.full_sequence)) {
-    return;
+    const bool known_empty = primary_.baseline_initialized
+                                 ? primary_.observed_owner == XCB_WINDOW_NONE
+                                 : after_empty;
+    if (known_empty && change.owner != XCB_WINDOW_NONE &&
+        change.subtype == XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER) {
+      primary_first_publication_ = std::chrono::steady_clock::now();
+    } else {
+      primary_watch_generation_ = next_observer_generation();
+      primary_first_publication_.reset();
+    }
   }
   const bool owner_changed = change.owner != state->observed_owner;
   if (owner_changed) {
@@ -2733,6 +2738,13 @@ std::optional<std::uint64_t>
 ClipboardManager::primary_watch_for_select_all() const noexcept {
   // A forwarded Ctrl+A can still be waiting for its first publication.
   return is_open() ? std::optional{primary_watch_generation_} : std::nullopt;
+}
+
+bool ClipboardManager::primary_publication_in_window(
+    std::uint64_t watch, std::chrono::steady_clock::time_point start,
+    std::chrono::steady_clock::time_point end) const noexcept {
+  return primary_watch() == watch && primary_first_publication_ &&
+         *primary_first_publication_ >= start && *primary_first_publication_ < end;
 }
 
 std::optional<SelectionIdentity> ClipboardManager::confirm_primary_selection(

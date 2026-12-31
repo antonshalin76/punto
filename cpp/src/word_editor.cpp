@@ -52,6 +52,8 @@ extern "C" void punto_e2e_after_replay_layout(std::int64_t deadline_ns);
 extern "C" void punto_e2e_after_paste_receipt_arm();
 extern "C" void punto_e2e_before_paste_chord();
 extern "C" void punto_e2e_terminal_proof(std::size_t erased, bool paste);
+extern "C" void punto_e2e_before_terminal_erase_proof(std::size_t erased);
+extern "C" void punto_e2e_before_terminal_activation();
 extern "C" void punto_e2e_before_repair_tap();
 extern "C" std::int64_t punto_e2e_after_paste_delivered(void (*pump)(void *),
                                                         void *owner);
@@ -1952,12 +1954,23 @@ WordEditor::watch_selection_for_select_all() const noexcept {
 
 std::optional<SelectionIdentity>
 WordEditor::confirm_selection(std::uint64_t watch) {
+  return confirm_selection_for_press(watch, std::nullopt);
+}
+
+std::optional<SelectionIdentity>
+WordEditor::confirm_selection_for_press(
+    std::uint64_t watch,
+    std::optional<std::pair<Deadline, Deadline>> select_all_window) {
   const auto lease = session_.acquire_write_lease();
   if (!lease || !clipboard_ || lease->generation() != clipboard_session_)
     return std::nullopt;
   const auto source = clipboard_->confirm_primary_selection(
       watch, Clock::now() + kClipboardBudget);
-  return lease->valid() ? source : std::nullopt;
+  if (!source || !lease->valid() ||
+      (select_all_window && !clipboard_->primary_publication_in_window(
+                                watch, select_all_window->first, select_all_window->second)))
+    return std::nullopt;
+  return source;
 }
 
 std::optional<SelectionIdentity>
@@ -4118,23 +4131,22 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   // A shell expansion or a changed input context can leave a different word
   // at the cursor. Check the visible boundary twice before counted erasure.
   DesktopLayoutClient::TerminalPeer terminal_peer{wait_peer_};
-  const auto terminal_suffix = [&](std::string_view suffix,
-                                   std::size_t length,
-                                   std::optional<gint> boundary = std::nullopt,
-                                   bool *stale_echo = nullptr)
-      -> std::optional<AccessibleObservation> {
-    const auto pid = application_pid(connection, *initial_focus, deadline);
-    if (!pid || length > kAccessibleWordSelectionCharacters ||
-        (terminal_origin && *pid != terminal_origin->provider_pid) ||
-        !context_matches())
-      return std::nullopt;
+  const auto terminal_digest = [](std::string_view suffix) {
     gchar *hash = g_compute_checksum_for_data(
         G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(suffix.data()),
         suffix.size());
-    const AccessibleRange range{boundary.value_or(0),
-                                boundary.value_or(static_cast<gint>(length)),
-                                hash};
+    std::string digest{hash};
     g_free(hash);
+    return digest;
+  };
+  const auto observe_terminal_suffix = [&](const AccessibleRange &range,
+                                           bool *stale_echo = nullptr)
+      -> std::optional<AccessibleObservation> {
+    const auto pid = application_pid(connection, *initial_focus, deadline);
+    if (!pid ||
+        (terminal_origin && *pid != terminal_origin->provider_pid) ||
+        !context_matches())
+      return std::nullopt;
     const auto &expected_token =
         terminal_origin ? terminal_origin->token : request.expected_editor_token;
     auto verified = desktop_layout_->observe_editor(
@@ -4151,9 +4163,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   };
   const auto terminal_matches = [&](bool *stale_echo = nullptr) {
     const auto length = utf8_codepoint_count(request.expected);
-    if (length == 0)
+    if (length == 0 || length > kAccessibleWordSelectionCharacters)
       return false;
-    auto verified = terminal_suffix(request.expected, length, std::nullopt, stale_echo);
+    auto verified = observe_terminal_suffix(
+        {0, static_cast<gint>(length), terminal_digest(request.expected)}, stale_echo);
     if (!verified || (terminal_origin && terminal_origin->caret != verified->caret) ||
         !position_matches(*verified))
       return false;
@@ -5003,35 +5016,53 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     xcb_client_message_event_t dispatch_marker{};
     Deadline dispatch_at{};
     const auto activate_receipt = [&](Deadline limit) {
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+      if (erase_count != 0)
+        punto_e2e_before_terminal_activation();
+#endif
       dispatch_at = Clock::now();
       return clipboard_ && clipboard_->activate_paste_receipt(
                  *receipt, dispatch_at + kPendingPasteNoReceiptBudget,
                  std::min(deadline, limit), &dispatch_marker) &&
              dispatch_marker.window != XCB_WINDOW_NONE;
     };
-    const auto terminal_remainder_observed = [&](std::size_t erased)
+    gint last_terminal_caret = -1;
+    const auto terminal_remainder_observed = [&](std::size_t erased, bool allow_lag)
         -> std::optional<std::uint64_t> {
       if (!terminal_origin)
         return std::nullopt;
-      const auto remaining = erase_count - erased;
       const auto caret = terminal_origin->caret - static_cast<gint>(erased);
-      if (caret <= 0)
+      const auto start = terminal_origin->caret - static_cast<gint>(erase_count);
+      const auto last_caret = last_terminal_caret < 0 ? terminal_origin->caret
+                                                     : last_terminal_caret;
+      if (start <= 0 || caret > last_caret)
         return std::nullopt;
       const std::string_view original = request.expected;
-      const auto *end = g_utf8_offset_to_pointer(original.data(),
-                                                static_cast<glong>(remaining));
-      const auto verified = terminal_suffix(
-          original.substr(0, static_cast<std::size_t>(end - original.data())),
-          remaining, remaining == 0 ? std::optional{caret} : std::nullopt);
-      if (!verified || verified->caret != caret)
+      const auto upper = allow_lag ? last_caret : caret;
+      AccessibleRange range{start, caret, {}};
+      range.sha256.reserve(static_cast<std::size_t>(upper - caret + 1) * 64);
+      auto *end = g_utf8_offset_to_pointer(original.data(), caret - start);
+      for (auto observed_caret = caret;; ++observed_caret) {
+        range.sha256 += terminal_digest(original.substr(
+            0, static_cast<std::size_t>(end - original.data())));
+        if (observed_caret == upper)
+          break;
+        end = g_utf8_next_char(end);
+      }
+      const auto verified = observe_terminal_suffix(range);
+      if (!verified || verified->caret < caret || verified->caret > upper)
         return std::nullopt;
+      last_terminal_caret = verified->caret;
       return verified->observed_us;
     };
     bool terminal_proof_refreshed = false;
     const auto admit_remaining_terminal = [&](std::size_t erased) {
       const bool paste = erased == erase_count;
-      const auto observed_us = paste ? terminal_remainder_observed(erased)
-                                     : terminal_child_observed();
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+      if (!paste)
+        punto_e2e_before_terminal_erase_proof(erased);
+#endif
+      const auto observed_us = terminal_remainder_observed(erased, !paste);
       if (!observed_us)
         return false;
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
@@ -5047,16 +5078,23 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
 #endif
       if (!lease->valid() || (!paste && !erase_receipt_matches()))
         return false;
-      bool fresh = valid_until && Clock::now() < *valid_until;
-      if (fresh && paste) {
-        fresh = keyboard_binding.poll_valid(connection, *valid_until) &&
-                Clock::now() < *valid_until;
-        if (fresh && !activate_receipt(*valid_until))
-          return false;
-      }
-      if (!lease->valid())
-        return false;
-      if (fresh && keyboard_binding.admit_tap(connection, *valid_until))
+      bool activation_failed = false;
+      const auto admit_step = [&](Deadline limit) {
+        if (paste && dispatch_marker.window == XCB_WINDOW_NONE) {
+          if (!keyboard_binding.poll_valid(connection, limit))
+            return false;
+          if (Clock::now() >= limit || !lease->valid())
+            return false;
+          // This prepares the receipt marker locally. The tap still needs
+          // a current proof before sending the marker to the X server.
+          if (!activate_receipt(deadline)) {
+            activation_failed = true;
+            return false;
+          }
+        }
+        return lease->valid() && keyboard_binding.admit_tap(connection, limit);
+      };
+      if (valid_until && Clock::now() < *valid_until && admit_step(*valid_until))
         return true;
       const auto receipt_matches = [&] {
         if (dispatch_marker.window == XCB_WINDOW_NONE)
@@ -5066,7 +5104,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                clipboard_->paste_receipt_status(*receipt) ==
                    PasteReceiptStatus::Pending;
       };
-      if ((!expired && (!valid_until || Clock::now() < *valid_until)) ||
+      if (activation_failed ||
+          (!expired && (!valid_until || Clock::now() < *valid_until)) ||
           terminal_proof_refreshed || Clock::now() >= deadline ||
           (input_idle_ && !input_idle_(deadline)) ||
           !keyboard_binding.admit_tap(connection, deadline) ||
@@ -5074,18 +5113,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         return false;
 
       terminal_proof_refreshed = true;
-      const auto refreshed_us = terminal_remainder_observed(erased);
+      const auto refreshed_us = terminal_remainder_observed(erased, false);
       if (!refreshed_us)
         return false;
       const auto fresh_until =
           observation_valid_until(*refreshed_us, deadline);
       return fresh_until && stroke_map_matches() && owns_pending() &&
              receipt_matches() && (!input_idle_ || input_idle_(deadline)) &&
-             lease->valid() &&
-             (!paste || dispatch_marker.window != XCB_WINDOW_NONE ||
-              activate_receipt(*fresh_until)) &&
-             lease->valid() &&
-             keyboard_binding.admit_tap(connection, *fresh_until);
+             admit_step(*fresh_until);
     };
     if (erase_count != 0) {
       // Admit the UTF-8 transfer before the first destructive key. Paste does
@@ -5834,19 +5869,13 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   // transition as a preflight there. GUI editors select first and revalidate
   // that exact receipt after their desktop transition.
   if (terminal) {
-    // The PTY echo and its accessibility notification follow the key event.
-    const auto last_input = request.last_text_input_at == Deadline{}
-                                ? started
-                                : request.last_text_input_at;
-    const auto settle = last_input + kSelectionClientSettle;
-    // A fresh echo takes the early path. A delayed one may settle only
-    // inside the original window, still bound to the same terminal token.
+    // Check the visible echo first. A delayed one may settle only inside the
+    // original window, still bound to the same terminal token.
     const auto original_settle = started + kSelectionClientSettle;
     bool stale_echo = false;
-    if ((Clock::now() < settle && !wait(settle)) ||
-        (!terminal_matches(&stale_echo) &&
-         !(stale_echo && Clock::now() < original_settle &&
-           wait(original_settle) && terminal_matches()))) {
+    if (!terminal_matches(&stale_echo) &&
+        !(stale_echo && Clock::now() < original_settle &&
+          wait(original_settle) && terminal_matches())) {
       outcome.rejection_stage = "terminal_echo_unverified";
       return outcome;
     }

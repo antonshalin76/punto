@@ -740,9 +740,12 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   const bool selection = selection_position || plain_selection;
   const bool word = scope == AccessibleScope::Word;
   const bool terminal = scope == AccessibleScope::Terminal;
-  const bool terminal_boundary = terminal && expected_range &&
-                                 expected_range->start > 0 &&
-                                 expected_range->start == expected_range->end;
+  const bool terminal_position = terminal && expected_range &&
+                                 expected_range->start > 0;
+  const auto terminal_digests =
+      expected_range && terminal_position && expected_range->end > expected_range->start
+          ? expected_range->sha256.size() / 64 : 0;
+  const bool terminal_lag = terminal_digests > 1;
   const bool inserted_body = scope == AccessibleScope::InsertedBody;
   const bool typing_position = scope == AccessibleScope::TypingPosition;
   if (provider_pid == 0 || started >= hard_deadline ||
@@ -754,10 +757,18 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
        !lower_hex(expected_range->identity, 64)) ||
       ((word || terminal || inserted_body) && expected_token.empty()) ||
       (terminal && (!expected_range ||
-                    (!terminal_boundary &&
-                     (expected_range->start != 0 || expected_range->end <= 0 ||
-                      expected_range->end > kAccessibleWordSelectionCharacters)) ||
-                    !lower_hex(expected_range->sha256, 64))) ||
+                    expected_range->start < 0 || expected_range->end <= 0 ||
+                    expected_range->end < expected_range->start ||
+                    expected_range->end - expected_range->start >
+                        kAccessibleWordSelectionCharacters ||
+                    (terminal_lag &&
+                     (terminal_digests > kAccessibleWordSelectionCharacters ||
+                      terminal_digests - 1 > static_cast<std::size_t>(
+                          kAccessibleWordSelectionCharacters -
+                          (expected_range->end - expected_range->start)) ||
+                      terminal_digests - 1 > static_cast<std::size_t>(
+                          std::numeric_limits<gint>::max() - expected_range->end))) ||
+                    !lower_hex(expected_range->sha256, terminal_lag ? terminal_digests * 64 : 64))) ||
       (inserted_body &&
        (!expected_range || expected_range->start < 0 ||
         expected_range->end <= expected_range->start ||
@@ -918,6 +929,22 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                                     value.character_count,
                                     value.typing_gap_opened, true);
   }();
+  const auto requested_range_matches = [&] {
+    if (!expected_range)
+      return true;
+    if (value.range.start != expected_range->start)
+      return false;
+    if (terminal_lag) {
+      if (value.range.end < expected_range->end)
+        return false;
+      const auto index = static_cast<std::size_t>(value.range.end - expected_range->end);
+      return index < terminal_digests &&
+             value.range.sha256 == std::string_view{expected_range->sha256}.substr(index * 64, 64);
+    }
+    return expected_range->end == value.range.end &&
+           expected_range->sha256 == value.range.sha256 &&
+           (!selection || expected_range->identity == value.range.identity);
+  };
   if (value.provider_pid != provider_pid || value.bus_epoch == 0 ||
       value.focus_generation == 0 ||
       value.observed_us < monotonic_us(started) ||
@@ -929,7 +956,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       (selection_position &&
        !((value.selection_object == "/" && value.selection_start_offset == -1) ||
          (value.selection_object != "/" && value.selection_start_offset >= 0))) ||
-      (terminal && ((terminal_boundary ? value.caret != value.range.end
+      (terminal && ((terminal_position ? value.caret != value.range.end
                                        : value.caret <= value.range.end) ||
                     value.selection_start != value.caret ||
                     value.selection_end != value.caret)) ||
@@ -953,11 +980,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
         value.range.end != -1 || !value.range.sha256.empty())) ||
       !typing_span_valid ||
       (!expected_token.empty() && expected_token != value.token) ||
-      (expected_range &&
-       (expected_range->start != value.range.start ||
-        expected_range->end != value.range.end ||
-        expected_range->sha256 != value.range.sha256 ||
-        (selection && expected_range->identity != value.range.identity))))
+      !requested_range_matches())
     return fail();
   if (scope == AccessibleScope::Child || terminal) {
     const bool terminal_token =

@@ -2659,8 +2659,7 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action,
     return;
   const auto &protected_pause_origin = press.protected_pause_origin;
   const bool pending_select_all =
-      select_all_watch_ && select_all_watch_ == press.selection_watch &&
-      std::chrono::steady_clock::now() < select_all_deadline_;
+      select_all_watch_ && select_all_watch_ == press.selection_watch;
   select_all_watch_.reset();
   using Kind = RawWordCandidate::Kind;
   const auto word = buffer_.get_active_word();
@@ -2741,6 +2740,11 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action,
       candidate.selection_watch = press.selection_watch;
       if (!candidate.selection_watch || (press.primary_empty && !pending_select_all))
         return;
+      if (press.primary_empty) {
+        candidate.select_all_window = std::pair{
+            select_all_deadline_ - kEditorOriginWindow,
+            std::min(press.pause_deadline, select_all_deadline_)};
+      }
     }
   }
   raw_word_candidate_ = std::move(candidate);
@@ -3190,8 +3194,8 @@ void EventLoop::process_word_observation(bool input_idle) {
       }
       candidate.editor_token = std::move(*child);
       if (candidate.selection_watch) {
-        candidate.selection_origin =
-            word_editor_->confirm_selection(*candidate.selection_watch);
+        candidate.selection_origin = word_editor_->confirm_selection_for_press(
+            *candidate.selection_watch, candidate.select_all_window);
         if (!candidate.selection_origin) {
           raw_word_candidate_.reset();
           return;

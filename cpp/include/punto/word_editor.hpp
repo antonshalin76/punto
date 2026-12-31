@@ -181,6 +181,11 @@ public:
 
 private:
   friend class EventLoop;
+  [[nodiscard]] std::optional<SelectionIdentity>
+  confirm_selection_for_press(
+      std::uint64_t watch,
+      std::optional<std::pair<std::chrono::steady_clock::time_point,
+                              std::chrono::steady_clock::time_point>> select_all_window);
   [[nodiscard]] std::optional<std::uint64_t> watch_selection_for_select_all() const noexcept;
   [[nodiscard]] bool ensure_clipboard(std::uint64_t generation);
   void start_selection_watch();

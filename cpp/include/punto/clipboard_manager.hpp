@@ -339,6 +339,9 @@ private:
 
   std::uint64_t prepare_primary_observer(std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] std::optional<std::uint64_t> primary_watch_for_select_all() const noexcept;
+  [[nodiscard]] bool primary_publication_in_window(
+      std::uint64_t watch, std::chrono::steady_clock::time_point start,
+      std::chrono::steady_clock::time_point end) const noexcept;
 
   struct SelectionState {
     SelectionPayload payload;
@@ -656,6 +659,7 @@ private:
   SelectionState clipboard_;
   SelectionState primary_;
   std::uint64_t primary_watch_generation_ = 0;
+  std::optional<std::chrono::steady_clock::time_point> primary_first_publication_;
   std::optional<std::uint32_t> empty_primary_sequence_;
 };
 

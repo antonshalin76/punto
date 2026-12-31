@@ -6534,6 +6534,62 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_empty_selection_cannot_adopt_later_range(self) -> None:
         self.check_selection_at_press(buffered=True, empty=True)
 
+    def test_native_select_all_and_pause_after_primary_release(self) -> None:
+        self.prepare_released_primary()
+        self.send_chord((KEY_LEFTCTRL,), LETTER_CODES["a"])
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "native Ctrl+A publishes PRIMARY")
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "привет",
+                        "immediate Shift+Pause corrects the native selection")
+
+    def test_buffered_select_all_refuses_late_primary(self) -> None:
+        self.prepare_word_editor()
+        original = "first ghbdtn"
+        self.entry.set_text(original)
+        self.entry.set_position(-1)
+        self.assertIsNone(self.selection_text(Gdk.SELECTION_PRIMARY))
+        forwarded = []
+
+        def delay_select_all(_entry, event):
+            if (Gdk.keyval_name(event.keyval) in ("a", "A") and
+                    event.state & Gdk.ModifierType.CONTROL_MASK):
+                forwarded.append(True)
+                return True
+            return False
+
+        self.entry.connect("key-press-event", delay_select_all)
+        self.send_chord((KEY_LEFTCTRL,), LETTER_CODES["a"])
+        self.pump_until(lambda: forwarded == [True], "forwarded Ctrl+A received")
+        self.assertEqual(self.entry.get_selection_bounds(), ())
+        with self.pending_pause(KEY_LEFTSHIFT, buffered=True, stop_daemon=False):
+            self.pump_for(0.150)
+            self.entry.select_region(6, -1)
+            self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                            "first PRIMARY published before SYN")
+        self.harness.send_events([
+            (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_LEFTSHIFT, 0), (EV_SYN, SYN_REPORT, 0),
+        ])
+        self.pump_until(lambda: self.output_count(KEY_LEFTSHIFT, 0) > 0, "Shift released")
+        self.wait_event_loop_idle("expired selection command completed")
+        self.assertEqual(self.entry.get_text(), original)
+        self.assertEqual(self.entry.get_selection_bounds(), (6, len(original)))
+        self.send_chord((KEY_LEFTSHIFT,))
+        self.pump_until(lambda: self.entry.get_text() == "first привет",
+                        "fresh press corrects the selection")
+
+    def prepare_released_primary(self) -> None:
+        self.prepare_word_editor()
+        self.entry.set_text("ghbdtn")
+        self.entry.select_region(0, -1)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
+                        "previous PRIMARY owner")
+        self.entry.set_position(-1)
+        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) is None,
+                        "PRIMARY released")
+        self.wait_event_loop_idle("observer sees the empty PRIMARY interval")
+
     def test_buffered_pause_expiry_preserves_selection(self) -> None:
         self.check_selection_at_press(buffered=True, expire=True)
 
@@ -11837,7 +11893,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
 
     def check_vte_counted_proof(self, *phases: str, change_echo: bool = False,
-                               change_boundary: bool = False,
+                               change_boundary: bool = False, lag_echo: bool = False,
                                new_copy: str | None = None) -> None:
         terminal, received = self.prepare_vte_line_editor()
         terminal.feed(b"prompt ")
@@ -11850,6 +11906,9 @@ class EventLoopGtkE2E(unittest.TestCase):
         keys = []
         terminal.connect("key-press-event", lambda _widget, event:
                          keys.append(Gdk.keyval_name(event.keyval)) or False)
+        if lag_echo:
+            terminal.connect("key-press-event", lambda _widget, event:
+                             event.keyval == Gdk.KEY_BackSpace)
         pastes = []
         terminal.connect("paste-clipboard", lambda _terminal: pastes.append(True))
         markers = []
@@ -11874,23 +11933,32 @@ class EventLoopGtkE2E(unittest.TestCase):
         attempts = self.harness.diagnostic().count("Word edit dispatch status=")
         self.harness.send_key(KEY_PAUSE)
         for phase, held, release in markers:
-            erased = 4 if phase == "erase" else 6
-            left = "prompt gh" if phase == "erase" else "prompt"
+            erasing = phase in ("erase", "before-erase")
+            erased = 4 if erasing else 6
+            left = "prompt ghbdtn" if lag_echo else ("prompt gh" if erasing else "prompt")
             self.pump_until(lambda: held.exists() and visible_line() == left,
                             f"positive terminal proof held before {phase}")
             self.assertEqual(keys.count("BackSpace"), erased)
             self.assertEqual(pastes, [])
             if change_echo:
                 terminal.feed(b"\bx")
-                self.pump_until(lambda: visible_line() == "prompt gx", "changed same-pane echo")
+                changed = "prompt ghbdtx" if lag_echo else "prompt gx"
+                self.pump_until(lambda: visible_line() == changed, "changed same-pane echo")
             if phase == "before-paste":
+                if lag_echo:
+                    def deliver_erases():
+                        self.assertEqual(pastes, [])
+                        terminal.feed_child(b"\x7f" * 6)
+                        return GLib.SOURCE_REMOVE
+
+                    GLib.timeout_add(35, deliver_erases)
                 if change_boundary:
                     terminal.feed(b"\bx")
                     self.pump_until(lambda: visible_line() == "promptx",
                                     "same caret and changed paste boundary")
-            elif new_copy is None:
+            elif new_copy is None and phase != "before-erase":
                 self.pump_for(0.035)
-            else:
+            elif new_copy is not None:
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(new_copy, -1)
                 Gdk.Display.get_default().sync()
             release.touch(mode=0o600)
@@ -11906,6 +11974,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         if success:
             self.harness.type_word("f")
             self.pump_until(lambda: visible_line() == "prompt привета", "regular input after paste")
+        elif lag_echo:
+            terminal.feed_child(b"\x7f" * keys.count("BackSpace"))
         self.harness.send_key(KEY_ENTER)
         expected = "привета\n" if success else "gh\n" if change_echo else "\n"
         self.pump_until(lambda: received.exists() and received.read_bytes() == expected.encode(),
@@ -11926,6 +11996,18 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_expired_erase_proof_refuses_changed_echo(self) -> None:
         self.check_vte_counted_proof("erase", change_echo=True)
+
+    def test_vte_fresh_erase_proof_refuses_changed_echo(self) -> None:
+        self.check_vte_counted_proof("before-erase", change_echo=True)
+
+    def test_vte_fresh_erase_proof_accepts_legal_lagged_echo(self) -> None:
+        self.check_vte_counted_proof("before-paste", lag_echo=True)
+
+    def test_vte_fresh_erase_proof_refuses_changed_lagged_echo(self) -> None:
+        self.check_vte_counted_proof("before-erase", change_echo=True, lag_echo=True)
+
+    def test_vte_expiry_before_receipt_activation_refreshes_once(self) -> None:
+        self.check_vte_counted_proof("activation")
 
     def test_vte_expired_erase_and_paste_proofs_refuse_second_refresh(self) -> None:
         self.check_vte_counted_proof("erase", "paste")
@@ -13117,7 +13199,7 @@ class EventLoopGtkE2E(unittest.TestCase):
                 os.close(peer)
 
     @contextlib.contextmanager
-    def pending_pause(self, modifier: int, *, buffered: bool):
+    def pending_pause(self, modifier: int, *, buffered: bool, stop_daemon: bool = True):
         self.harness.send_events([(EV_KEY, modifier, 1), (EV_SYN, SYN_REPORT, 0)])
         self.pump_until(lambda: self.output_count(modifier) > 0, "modifier delivered")
         if not buffered:
@@ -13133,7 +13215,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         while remaining[0] and time.monotonic() < end:
             fcntl.ioctl(daemon.stdin.fileno(), termios.FIONREAD, remaining)
         self.assertEqual(remaining[0], 0)
-        with self.stopped_fixture(daemon):
+        with self.stopped_fixture(daemon) if stop_daemon else contextlib.nullcontext():
             yield
             self.pump_for(0.02)
             self.harness.send_events([(EV_SYN, SYN_REPORT, 0)])

@@ -194,10 +194,30 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   bool terminal_echo_waiting = false;
   bool terminal_echo_signaled = false;
   std::optional<gint> terminal_pending_caret;
-  bool terminal_boundary() const {
+  bool terminal_position() const {
     return request.scope == AccessibleScope::Terminal && request.expected_range &&
-           request.expected_range->start > 0 &&
-           request.expected_range->start == request.expected_range->end;
+           request.expected_range->start > 0;
+  }
+  std::size_t terminal_digest_count() const {
+    const auto &expected = request.expected_range;
+    return expected && terminal_position() && expected->end > expected->start
+               ? expected->sha256.size() / 64 : 1;
+  }
+  std::string_view terminal_expected_digest(gint caret) const {
+    if (!request.expected_range)
+      return {};
+    const auto &expected = *request.expected_range;
+    if (terminal_digest_count() <= 1)
+      return expected.sha256;
+    const auto index = static_cast<std::size_t>(caret - expected.end);
+    return index < terminal_digest_count()
+               ? std::string_view{expected.sha256}.substr(index * 64, 64)
+               : std::string_view{};
+  }
+  bool terminal_proof_torn() const {
+    return terminal_metadata_pending && terminal_echo_signaled &&
+           range != state->range_generation && epoch == state->epoch &&
+           focus == state->focus_generation && state->ready;
   }
   bool collapsed_typing_meta(const Meta &meta) const {
     return meta.selections == 0 && meta.caret >= 0 && meta.count >= 0 &&
@@ -791,7 +811,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                           self->matches(true);
                           return;
                         }
-                        if (self->terminal_boundary()) {
+                        if (self->terminal_position()) {
                           self->read_terminal_metadata();
                           return;
                         }
@@ -1128,42 +1148,45 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         (request.scope == AccessibleScope::TypingPosition &&
          request.include_typing_span && request.expected_range &&
          request.expected_range->start < request.expected_range->end);
-    const bool boundary = terminal_boundary();
+    const bool terminal_pinned = terminal_position();
     if (terminal &&
         (!request.expected_range ||
-         (!boundary && (request.expected_range->start != 0 ||
-                        request.expected_range->end <= 0 ||
-                        request.expected_range->end > kAccessibleWordSelectionCharacters ||
-                        before.caret <= request.expected_range->end ||
-                        range != state->range_generation)) ||
+         request.expected_range->start < 0 || request.expected_range->end <= 0 ||
+         request.expected_range->end < request.expected_range->start ||
+         request.expected_range->end - request.expected_range->start >
+             kAccessibleWordSelectionCharacters ||
+         (!terminal_pinned && (before.caret <= request.expected_range->end ||
+                               range != state->range_generation)) ||
          before.selections != 0 || epoch != state->epoch ||
          focus != state->focus_generation ||
          !state->ready || request.expected_token != editor_token())) {
       finish(AccessibleStatus::Stale);
       return;
     }
-    if (boundary) {
-      const auto target = request.expected_range->start;
-      if (request.expected_range->sha256 != digest("", 0) ||
+    if (terminal_pinned) {
+      const auto target = request.expected_range->end;
+      const auto count = terminal_digest_count();
+      if ((request.expected_range->start == target &&
+           request.expected_range->sha256 != digest("", 0)) ||
           before.caret < target ||
+          (count > 1 && terminal_expected_digest(before.caret).empty()) ||
           (terminal_pending_caret && before.caret > *terminal_pending_caret)) {
         finish(AccessibleStatus::Stale);
         return;
       }
       if (range != state->range_generation) {
-        if (terminal_echo_signaled)
+        if (terminal_proof_torn())
           read_terminal_metadata();
         else
           finish(AccessibleStatus::Stale);
         return;
       }
-      if (before.caret > target) {
-        // The last PTY erase has not reached the accessible caret yet.
-        terminal_pending_caret = before.caret;
+      terminal_pending_caret = before.caret;
+      if (count == 1 && before.caret > target) {
+        // The queued PTY erase has not reached the accessible caret yet.
         terminal_echo_waiting = true;
         return;
       }
-      terminal_metadata_pending = false;
     }
     if (inserted_body &&
         (!request.expected_range || request.expected_range->start < 0 ||
@@ -1242,7 +1265,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       return;
     }
     const bool include_prefix = terminal || (word && before.start > 0);
-    const gint read_start = boundary ? before.caret - 1
+    const gint read_start = terminal_pinned ? request.expected_range->start - 1
                             : terminal
                                 ? before.caret - request.expected_range->end - 1
                             : inserted_body  ? request.expected_range->start
@@ -1251,8 +1274,12 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     call(
         state->bus, observation.provider, path.c_str(), kText, "GetText",
         g_variant_new("(ii)", read_start, before.end), "(s)",
-        [self, before, word, terminal, inserted_body, include_prefix,
+        [self, before, word, terminal, terminal_pinned, inserted_body, include_prefix,
          read_start](GVariant *value) {
+          if (terminal_pinned && self->terminal_proof_torn()) {
+            self->read_terminal_metadata();
+            return;
+          }
           const gchar *text = nullptr;
           g_variant_get(value, "(&s)", &text);
           const gsize bytes = std::char_traits<char>::length(text);
@@ -1296,11 +1323,13 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
             // Only confirm the caller's bounded suffix. No terminal contents
             // or hashes for mismatched text leave the session helper.
             if (!g_unichar_isspace(g_utf8_get_char(text)) ||
-                hash != self->request.expected_range->sha256) {
+                hash != self->terminal_expected_digest(before.caret)) {
               self->finish(AccessibleStatus::Stale);
               return;
             }
-            self->observation.range = *self->request.expected_range;
+            self->observation.range = {self->request.expected_range->start,
+                                        terminal_pinned ? before.caret : self->request.expected_range->end,
+                                        hash};
           } else if (inserted_body) {
             // Only confirm the caller's bounded body span; never expose
             // mismatched digests or adjacent text.
@@ -1338,6 +1367,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           const auto verify_metadata = [self, before] {
             self->metadata(
               [self, before](Meta after) {
+                if (self->terminal_proof_torn()) {
+                  self->read_terminal_metadata();
+                  return;
+                }
                 if (!(before == after)) {
                   if (self->pinned_meta &&
                       self->accept_typing_transition(before, after)) {
@@ -1791,7 +1824,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     }
     if (request.scope != AccessibleScope::Child &&
         range != state->range_generation) {
-      reobserve_range();
+      if (terminal_proof_torn())
+        read_terminal_metadata();
+      else
+        reobserve_range();
       return;
     }
     if (epoch != state->epoch || focus != state->focus_generation ||
@@ -1822,8 +1858,11 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     if ((!request.expected_token.empty() &&
          request.expected_token != observation.token) ||
         (expected && (expected->start != observation.range.start ||
-                      expected->end != observation.range.end ||
-                      expected->sha256 != observation.range.sha256 ||
+                      (terminal_digest_count() > 1
+                           ? (observation.range.end < expected->end ||
+                              terminal_expected_digest(observation.range.end) != observation.range.sha256)
+                           : (expected->end != observation.range.end ||
+                              expected->sha256 != observation.range.sha256)) ||
                       expected->identity != observation.range.identity))) {
       finish(AccessibleStatus::Stale);
       return;

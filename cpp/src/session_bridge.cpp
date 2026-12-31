@@ -2031,7 +2031,9 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     guint pid = 0;
     guint64 deadline = 0;
     gint begin = -1, end = -1;
-    if (g_variant_get_size(parameters) > kMaxMessageBytes ||
+    const auto request_limit = terminal ? kMaxMessageBytes +
+        (punto::kAccessibleWordSelectionCharacters - 1) * 64 : kMaxMessageBytes;
+    if (g_variant_get_size(parameters) > request_limit ||
         !g_variant_is_of_type(parameters,
                               G_VARIANT_TYPE(origin_only ? "(suts)"
                                              : selection ? "(sutsiiss)"
@@ -2055,18 +2057,27 @@ void SessionBridge::handle_method(GDBusConnection *connection,
           invocation, "org.punto.Switcher.Error.Busy", "call already active");
       return;
     }
+    const auto terminal_digests = terminal && begin > 0 && end > begin
+                                      ? std::strlen(sha) / 64 : 0;
+    const bool terminal_lag_valid =
+        terminal_digests > 1 &&
+        end - begin <= punto::kAccessibleWordSelectionCharacters &&
+        terminal_digests - 1 <= static_cast<std::size_t>(
+            punto::kAccessibleWordSelectionCharacters - (end - begin)) &&
+        terminal_digests - 1 <= static_cast<std::size_t>(
+            std::numeric_limits<gint>::max() - end) &&
+        is_lower_hex(sha, terminal_digests * 64);
     const bool range_valid =
         (begin == -1 && end == -1 && sha[0] == '\0') ||
         (begin >= 0 && end >= begin &&
          end - begin <= punto::kAccessibleRangeCharacters &&
-         is_lower_hex(sha, 64));
+         (is_lower_hex(sha, 64) || terminal_lag_valid));
     const bool current =
         !stopping_ && helper_id_ == helper && pid > 0 &&
         (token[0] == '\0' || is_lower_hex(token, 64)) &&
         (!(word || terminal || inserted_body) || token[0] != '\0') &&
-        (!terminal || (begin > 0 && end == begin) ||
-         (begin == 0 && end > 0 &&
-          end <= punto::kAccessibleWordSelectionCharacters)) &&
+        (!terminal || (begin >= 0 && end > 0 && end >= begin &&
+                       end - begin <= punto::kAccessibleWordSelectionCharacters)) &&
         (!inserted_body ||
          (begin >= 0 && end > begin &&
           end - begin <= punto::kAccessibleWordSelectionCharacters &&

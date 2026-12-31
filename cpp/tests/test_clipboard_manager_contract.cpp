@@ -830,22 +830,40 @@ struct ClipboardManagerTestAccess {
 
   static bool first_primary_after_empty(ClipboardManager &manager,
                                         std::uint32_t reply,
-                                        std::uint32_t event, bool twice) {
+                                        std::uint32_t event, bool twice,
+                                        bool after_release = false) {
     manager.primary_ = {};
-    const auto watch = manager.primary_watch_for_select_all();
-    manager.empty_primary_sequence_ = reply;
     xcb_xfixes_selection_notify_event_t change{};
     change.selection = manager.atom_primary_;
-    change.owner = manager.window_;
     change.subtype = XCB_XFIXES_SELECTION_EVENT_SET_SELECTION_OWNER;
     xcb_generic_event_t notification{};
+    if (after_release) {
+      manager.primary_.observed_owner = manager.window_;
+      manager.primary_.observe_owner_generation(manager.window_);
+      std::memcpy(&notification, &change, sizeof(change));
+      notification.full_sequence = reply;
+      manager.handle_owner_change(notification);
+    }
+    const auto earlier_run = manager.primary_.nonempty_owner_since;
+    const auto watch = manager.primary_watch_for_select_all();
+    manager.empty_primary_sequence_ = reply;
+    change.owner = manager.window_;
     std::memcpy(&notification, &change, sizeof(change));
     notification.full_sequence = event;
+    const auto before_publication = std::chrono::steady_clock::now();
     manager.handle_owner_change(notification);
+    const auto after_publication = std::chrono::steady_clock::now() +
+                                   std::chrono::nanoseconds{1};
     if (twice)
       manager.handle_owner_change(notification);
     manager.empty_primary_sequence_.reset();
-    return watch && manager.primary_watch() == watch;
+    return watch && manager.primary_watch() == watch &&
+           manager.primary_publication_in_window(*watch, before_publication,
+                                                 after_publication) &&
+           !manager.primary_publication_in_window(*watch, before_publication -
+                                                 std::chrono::milliseconds{100},
+                                                 before_publication) &&
+           (!after_release || manager.primary_.nonempty_owner_since == earlier_run);
   }
 
   static bool clipboard_ready(const ClipboardManager &manager) {
@@ -2664,6 +2682,35 @@ void test_selection_identity_does_not_survive_reconnect() {
       xcb_set_selection_owner_checked(source.value, source_window,
                                       XCB_ATOM_PRIMARY, XCB_CURRENT_TIME)));
   expect(!error && xcb_flush(source.value) > 0, "publish reconnect fixture");
+  {
+    const auto timestamp = server_timestamp(source.value, source_window);
+    error = xcb_ptr(xcb_request_check(
+        source.value, xcb_set_selection_owner_checked(
+                          source.value, source_window, XCB_ATOM_PRIMARY, timestamp)));
+    expect(!error, "publish identity with a stable timestamp");
+    std::jthread serve_old{[&] {
+      serve_timestamp_and_text(source.value, timestamp, "selected");
+    }};
+    Connection old = connect_to();
+    auto old_manager = punto::ClipboardManagerTestAccess::make(old.value, old.screen);
+    const auto old_read = old_manager->get_text_with_owner(punto::Selection::Primary);
+    serve_old.join();
+    expect(old_read.has_value(), "old observer reads PRIMARY");
+    old_manager.reset();
+
+    std::jthread serve_new{[&] {
+      serve_timestamp_and_text(source.value, timestamp, "selected");
+    }};
+    Connection next = connect_to();
+    auto new_manager = punto::ClipboardManagerTestAccess::make(next.value, next.screen);
+    const auto new_read = new_manager->get_text_with_owner(punto::Selection::Primary);
+    serve_new.join();
+    expect(new_read && new_read->owner == old_read->owner &&
+               new_read->selection_timestamp == old_read->selection_timestamp &&
+               new_manager->selection_identity_matches(punto::Selection::Primary, *new_read) &&
+               !new_manager->selection_identity_matches(punto::Selection::Primary, *old_read),
+           "replacement observer accepts only its own read of unchanged PRIMARY");
+  }
   std::thread first_server{
       [&] { serve_one_text_request(source.value, "selected"); }};
   const auto selected = manager->get_text_with_owner(punto::Selection::Primary);
@@ -3124,6 +3171,9 @@ void test_publication_rejects_obsolete_authority() {
                "admit only the first PRIMARY publication after observed empty");
       }
     }
+    expect(Access::first_primary_after_empty(*probe, 22, 23, false, true) &&
+               !Access::first_primary_after_empty(*probe, 22, 23, true, true),
+           "first publication after release preserves the watch and same owner history");
   }
   Connection owner = connect_to();
   auto manager =

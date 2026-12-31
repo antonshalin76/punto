@@ -299,6 +299,20 @@ extern "C" void punto_e2e_terminal_proof(std::size_t erased, bool paste) {
   }
 }
 
+extern "C" void punto_e2e_before_terminal_erase_proof(std::size_t erased) {
+  if (erased == 4) {
+    hold_private_paste_boundary("/run/punto-e2e-arm-terminal-before-erase-proof",
+                                "/run/punto-e2e-terminal-before-erase-proof-held",
+                                "/run/punto-e2e-release-terminal-before-erase-proof");
+  }
+}
+
+extern "C" void punto_e2e_before_terminal_activation() {
+  hold_private_paste_boundary("/run/punto-e2e-arm-terminal-activation-proof",
+                              "/run/punto-e2e-terminal-activation-proof-held",
+                              "/run/punto-e2e-release-terminal-activation-proof");
+}
+
 extern "C" void punto_e2e_before_repair_tap() {
   (void)hold_private_paste_boundary(
       "/run/punto-e2e-arm-before-repair-tap",

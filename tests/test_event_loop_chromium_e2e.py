@@ -387,6 +387,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
                 'a.addEventListener("keydown",e=>{if(e.key==="ArrowRight")rightDown++});'
                 'a.addEventListener("keyup",e=>{if(e.key==="ArrowRight")rightUp++});')
             cleanup_state = "[rightDown,rightUp],"
+        if self._testMethodName in {
+            "test_post_cleanup_right_same_text_selection_rejects_receipt",
+            "test_same_text_control_fails_when_identity_check_is_bypassed",
+        }:
+            # Republish PRIMARY without adding input to the cleanup Right pair.
+            cleanup_script += (
+                'a.addEventListener("keyup",e=>{if(e.key==="ArrowRight"){'
+                'b.focus();b.select()}});')
         if rollback_mode or self._testMethodName in {
             "test_current_word_long_plain_layout_immediate_undo",
             "test_current_word_long_plain_layout_same_group_undo",
@@ -4997,6 +5005,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assert_post_dispatch_deadline_preserves_new_receipt(
             "punto-e2e-expire-in-post-dispatch-wait")
 
+    def test_post_dispatch_deadline_in_event_poll_preserves_new_receipt(self):
+        self.assert_post_dispatch_deadline_preserves_new_receipt(
+            "punto-e2e-expire-post-dispatch-poll")
+
     def assert_post_dispatch_context_change_invalidates_new_receipt(
             self, *, after_retained, change, restore):
         authority = (self.harness.process.pid,
@@ -5048,12 +5060,18 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def post_dispatch_focus_change(self, after_retained):
         gtk_window = self.window.get_window().get_xid()
+
+        def restore_focus():
+            self.xdo("windowfocus", "--sync", str(self.browser_window))
+            self.publish_active_window(self.browser_window)
+            warmed = self.full_diagnostic().count("[punto-e2e] editor_warmed")
+            self.pump_until(lambda: self.full_diagnostic().count(
+                "[punto-e2e] editor_warmed") > warmed, "restored editor visible to AT-SPI")
+
         self.assert_post_dispatch_context_change_invalidates_new_receipt(
             after_retained=after_retained,
             change=lambda: self.xdo("windowfocus", "--sync", str(gtk_window)),
-            restore=lambda: (self.xdo("windowfocus", "--sync",
-                                      str(self.browser_window)),
-                             self.publish_active_window(self.browser_window)),
+            restore=restore_focus,
         )
 
     def post_dispatch_lock_change(self, after_retained):
@@ -5999,22 +6017,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             ),
         )
 
+    def assert_same_text_primary_after_cleanup_right(self):
+        self.assertEqual(self.browser_state()[:7],
+                         ["ghbdtn", 6, 6, "ghbdtn", 0, 6, "b"])
+        self.assertEqual(self.external_selection_text("primary"), "ghbdtn")
+
     def test_post_cleanup_right_same_text_selection_rejects_receipt(self):
-        original_pointer = self.pointer_position()
-
-        def select_same_text_without_context_drift():
-            self.select_field_b_word(delay=1)
-            self.xdo("mousemove", str(original_pointer[0]),
-                     str(original_pointer[1]))
-
-        def restore_browser_field():
-            left, top, decoration = self.browser_state()[8]
-            self.xdo("mousemove", "--window", str(self.browser_window),
-                     str(int(left + 30)), str(int(top + decoration - 40)))
-            self.xdo("click", "1")
-
         self.assert_post_cleanup_right_change_rejects_receipt(
-            select_same_text_without_context_drift, restore_browser_field,
+            self.assert_same_text_primary_after_cleanup_right, lambda: None,
             expected_stage="layout_cleanup_selection_identity",
             expected_authority_reason="selection-identity", typed_rejection=True)
 
@@ -6025,20 +6035,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         bypass.unlink(missing_ok=True)
         bypass.touch(mode=0o600)
         self.addCleanup(bypass.unlink, missing_ok=True)
-        original_pointer = self.pointer_position()
         clipboard = self.plain_clipboard_snapshot()
         daemon_pid = self.harness.process.pid
         daemon_start = process_start_time(daemon_pid)
 
-        def select_same_text_without_context_drift():
-            self.select_field_b_word(delay=1)
-            self.xdo("mousemove", str(original_pointer[0]),
-                     str(original_pointer[1]))
-
         with self.assertRaisesRegex(AssertionError,
                                     "target authority reason"):
             self.assert_post_cleanup_right_change_rejects_receipt(
-                select_same_text_without_context_drift, lambda: None,
+                self.assert_same_text_primary_after_cleanup_right, lambda: None,
                 expected_authority_reason="selection-identity", typed_rejection=True)
         self.assertFalse(bypass.exists(), "only the identity guard was bypassed")
         self.assertTrue(
@@ -6536,7 +6540,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         markers["release-after-replay-layout"].touch(mode=0o600)
         self.pump_until(lambda: self.full_diagnostic().count("Word edit dispatch status=0") > rejected,
                         "stale selected range refuses before first write")
-        self.assertIn("rejection_stage=selection_source_range", self.full_diagnostic())
+        self.assertIn("rejection_stage=selection_source_input", self.full_diagnostic())
         self.wait_for_fresh_dom(self.browser_state()[-1], "fresh DOM after collapsed-range refusal")
         self.assertEqual(self.browser_state()[:3], ["ghbdtn", 6, 6])
         self.assertEqual(self.dispatches(), 0)

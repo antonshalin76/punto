@@ -2738,8 +2738,12 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action,
     candidate.origin_deadline = press.pause_deadline;
     if (selection_action) {
       candidate.selection_watch = press.selection_watch;
-      if (!candidate.selection_watch || (press.primary_empty && !pending_select_all))
+      if (!candidate.selection_watch)
         return;
+      if (press.primary_empty && !pending_select_all) {
+        std::cerr << "[punto] Word edit admission rejection_stage=selection_range_empty\n";
+        return;
+      }
       if (press.primary_empty) {
         candidate.select_all_window = std::pair{
             select_all_deadline_ - kEditorOriginWindow,
@@ -3190,6 +3194,7 @@ void EventLoop::process_word_observation(bool input_idle) {
       candidate.origin_deadline.reset();
       auto child = press_observation_.get();
       if (!child || child->empty() || !word_editor_) {
+        std::cerr << "[punto] Word edit admission rejection_stage=editor_origin_unavailable\n";
         raw_word_candidate_.reset();
         return;
       }

@@ -8610,7 +8610,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             with self.subTest(source=source, caret=caret):
                 self.assert_whitespace_current_word(source, expected, case=True, caret=caret)
 
-    def test_current_word_boundary_slow_native_reads_share_snapshot(self) -> None:
+    def test_current_word_boundary_slow_native_reads_recheck_before_extension(self) -> None:
         import gi
         gi.require_version("Atk", "1.0")
         from gi.repository import Atk
@@ -8667,8 +8667,8 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "slow native reads still permit complete compound replacement")
         self.wait_word_dispatches(1, "slow native token dispatched completely")
         self.assertGreaterEqual(self.entry.native_delay_calls, 6, "real provider reads exercised the delay")
-        self.assertEqual(self.entry.native_reads.get((source.index("-"), len(source))), 1,
-                         "one intermediate exact PRIMARY snapshot needs one native text read")
+        self.assertEqual(self.entry.native_reads.get((source.index("-"), len(source))), 2,
+                         "one word boundary proof and one fresh range proof before Shift+Left")
         self.assertNotIn("Word edit dispatch status=3", self.harness.diagnostic())
         self.assertEqual(self.entry.get_selection_bounds(), ())
         self.assertEqual(self.entry.get_position(), len(expected))
@@ -9229,15 +9229,21 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.wait_word_dispatches(2, "keypad roundtrip preserving literal Tab")
         self.assertEqual(text(), "П,\t" if capitalize else initial)
 
-    def test_auto_literal_tab_keeps_punto_undo(self) -> None:
+    def prepare_literal_tab_editor(self):
         self.prepare_word_editor()
         self.window.remove(self.entry)
         editor = Gtk.TextView()
         self.window.add(editor)
         self.window.show_all()
         editor.grab_focus()
-        self.pump_until(editor.has_focus, "literal Tab undo source field")
-        document = editor.get_buffer()
+        self.pump_until(editor.has_focus, "literal Tab source field")
+        warmed = self.harness.diagnostic().count("[punto-e2e] editor_warmed")
+        self.pump_until(lambda: self.harness.diagnostic().count(
+            "[punto-e2e] editor_warmed") > warmed, "replacement TextView visible to AT-SPI")
+        return editor.get_buffer()
+
+    def test_auto_literal_tab_keeps_punto_undo(self) -> None:
+        document = self.prepare_literal_tab_editor()
         text = lambda: document.get_text(*document.get_bounds(), True)
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_TAB)
@@ -9255,14 +9261,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.stats_fields()[1]["exclusions"], "0")
 
     def test_auto_literal_tab_explicit_gesture_learns_once(self) -> None:
-        self.prepare_word_editor()
-        self.window.remove(self.entry)
-        editor = Gtk.TextView()
-        self.window.add(editor)
-        self.window.show_all()
-        editor.grab_focus()
-        self.pump_until(editor.has_focus, "literal Tab explicit learning source")
-        document = editor.get_buffer()
+        document = self.prepare_literal_tab_editor()
         text = lambda: document.get_text(*document.get_bounds(), True)
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_TAB)
@@ -9278,14 +9277,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.output_count(KEY_BACKSPACE, 0), 0)
 
     def test_auto_literal_tab_three_backspaces_do_not_learn(self) -> None:
-        self.prepare_word_editor()
-        self.window.remove(self.entry)
-        editor = Gtk.TextView()
-        self.window.add(editor)
-        self.window.show_all()
-        editor.grab_focus()
-        self.pump_until(editor.has_focus, "literal Tab learning source field")
-        document = editor.get_buffer()
+        document = self.prepare_literal_tab_editor()
         text = lambda: document.get_text(*document.get_bounds(), True)
         self.harness.type_word("ghbdtn")
         self.harness.send_key(KEY_TAB)

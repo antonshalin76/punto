@@ -478,6 +478,10 @@ extern "C" void punto_e2e_after_word_dispatch() {
   }
 }
 
+extern "C" bool punto_e2e_expire_post_dispatch_poll() {
+  return consume_private_fault_marker("/run/punto-e2e-expire-post-dispatch-poll");
+}
+
 extern "C" void punto_e2e_before_post_dispatch_wait() {
   if (consume_private_fault_marker(
           "/run/punto-e2e-expire-in-post-dispatch-wait")) {
@@ -737,19 +741,13 @@ punto_e2e_selection_observed_deadline(std::int64_t deadline_ns) {
       .count();
 }
 
-extern "C" decltype(xcb_intern_atom) __real_xcb_intern_atom;
-extern "C" xcb_intern_atom_cookie_t
-__wrap_xcb_intern_atom(xcb_connection_t *connection,
-                       std::uint8_t only_if_exists, std::uint16_t length,
-                       const char *name) {
-  if (std::string_view{name, length} == "CLIPBOARD" &&
-      consume_private_fault_marker("/run/punto-e2e-slow-clipboard-init")) {
+extern "C" void punto_e2e_before_clipboard_open() {
+  if (consume_private_fault_marker("/run/punto-e2e-slow-clipboard-init")) {
     // A test-only scheduling delay, not proof of interruptible I/O expiry.
     std::cerr << "[fixture] Clipboard initialization delay reached\n";
     std::this_thread::sleep_for(std::chrono::milliseconds{20});
   }
-  if (std::string_view{name, length} == "CLIPBOARD" &&
-      consume_private_fault_marker("/run/punto-e2e-hold-macro-ipc")) {
+  if (consume_private_fault_marker("/run/punto-e2e-hold-macro-ipc")) {
     macro_ipc_admitted.store(false, std::memory_order_relaxed);
     macro_ipc_hold.store(true, std::memory_order_release);
     mark_private_macro_event("/run/punto-e2e-macro-ipc-held");
@@ -764,6 +762,13 @@ __wrap_xcb_intern_atom(xcb_connection_t *connection,
     }
     macro_ipc_hold.store(false, std::memory_order_release);
   }
+}
+
+extern "C" decltype(xcb_intern_atom) __real_xcb_intern_atom;
+extern "C" xcb_intern_atom_cookie_t
+__wrap_xcb_intern_atom(xcb_connection_t *connection,
+                       std::uint8_t only_if_exists, std::uint16_t length,
+                       const char *name) {
   const auto cookie =
       __real_xcb_intern_atom(connection, only_if_exists, length, name);
   if (std::string_view{name, length} == "PUNTO_SERVER_TIME") {

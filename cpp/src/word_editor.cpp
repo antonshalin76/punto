@@ -58,6 +58,8 @@ extern "C" void punto_e2e_before_repair_tap();
 extern "C" std::int64_t punto_e2e_after_paste_delivered(void (*pump)(void *),
                                                         void *owner);
 extern "C" void punto_e2e_after_word_dispatch();
+extern "C" bool punto_e2e_expire_post_dispatch_poll();
+extern "C" void punto_e2e_before_clipboard_open();
 extern "C" void punto_e2e_before_post_dispatch_wait();
 extern "C" void punto_e2e_before_raw_key_observation();
 extern "C" void punto_e2e_after_raw_key_observation();
@@ -1305,8 +1307,9 @@ public:
   }
 
   bool poll_valid(BoundedXcbConnection &connection,
-                  Deadline limit = Deadline::max()) {
-    return poll_events(connection, limit, false);
+                  Deadline limit = Deadline::max(),
+                  bool *limit_reached = nullptr) {
+    return poll_events(connection, limit, false, limit_reached);
   }
 
   RawKeyHistoryResult observe_raw_keys(
@@ -1444,7 +1447,9 @@ private:
   }
 
   bool poll_events(BoundedXcbConnection &connection, Deadline limit,
-                   bool ignore_focus_out) {
+                   bool ignore_focus_out, bool *limit_reached = nullptr) {
+    if (limit_reached)
+      *limit_reached = false;
     if (invalidated_ || !subscribed_ || !connection.is_open() ||
         connection.get() != connection_) {
       invalidated_ = true;
@@ -1466,6 +1471,8 @@ private:
         return false;
       }
       if (now >= limit) {
+        if (limit_reached)
+          *limit_reached = true;
         return false;
       }
       auto *event = xcb_poll_for_event(connection.get());
@@ -2658,6 +2665,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     return outcome;
   }
   outcome.rejection_stage = "clipboard_open";
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+  // The background observer can already have interned the clipboard atoms.
+  punto_e2e_before_clipboard_open();
+#endif
   if (!ensure_clipboard(lease->generation()) || !clipboard_->open(deadline)) {
     return outcome;
   }
@@ -3493,6 +3504,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       stable_context_failure = StableContextFailure::FocusChanged;
       return false;
     }
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    if (current_receipt_active && punto_e2e_expire_post_dispatch_poll())
+      deadline = Clock::now();
+#endif
+    bool poll_expired = false;
     if (allow_focus_transition) {
       if (!keyboard_binding.confirm_focus_at(connection, focus_sequence,
                                              deadline)) {
@@ -3507,7 +3523,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         }
         return false;
       }
-    } else if (!keyboard_binding.poll_valid(connection, deadline)) {
+    } else if (!keyboard_binding.poll_valid(connection, deadline, &poll_expired)) {
+      // During post-dispatch settling a deadline ends observation. It is
+      // not evidence of a focus change. The next edit revalidates the receipt.
+      if (poll_expired && current_receipt_active && interrupted_wait_is_safe &&
+          lease->valid() && !focus_return_pending)
+        return false;
       stable_context_failure = (!connection.is_open() || !lease->valid())
                                    ? StableContextFailure::Session
                                : keyboard_binding.focus_lost()
@@ -3888,6 +3909,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     std::optional<int> stable_group;
     while (Clock::now() + kClipboardBudget < deadline) {
       if (!stable_context_matches(true, true, true)) {
+        if (keyboard_binding.intervening_input_rejected())
+          return cleanup_raw_history_matches(RawKeyHistoryResult::Foreign);
         if (stable_context_failure == StableContextFailure::FocusChanged) {
           if (wait(Clock::now() + std::chrono::milliseconds{1})) {
             continue;
@@ -5763,6 +5786,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         replayed = false;
       }
       if (!replayed) {
+        if (!replacement_started && keyboard_binding.intervening_input_rejected())
+          outcome.rejection_stage = "selection_source_input";
         if (replacement_started) {
           outcome.replacement_position.reset();
           outcome.allow_native_undo_fallback = false;

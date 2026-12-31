@@ -13,8 +13,13 @@ concurrency:
 
 jobs:
   release:
+    name: ${{ matrix.suite == 'chromium' && 'release-chromium' || 'release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [native, chromium]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install deps
@@ -67,8 +72,10 @@ jobs:
       - name: Verify native browser for editor regressions
         run: google-chrome --version
       - name: Maintainer Python contracts
+        if: ${{ matrix.suite == 'native' }}
         run: /usr/bin/python3 tests/test_packaging_contract.py
       - name: Recovery Python contracts
+        if: ${{ matrix.suite == 'native' }}
         run: /usr/bin/python3 -m unittest discover -s tests/recovery -p 'test_*.py'
       - name: Configure
         run: >-
@@ -78,18 +85,34 @@ jobs:
       - name: Build
         run: cmake --build cpp/build -j"$(nproc)"
       - name: Test
+        if: ${{ matrix.suite == 'native' }}
         env:
           PUNTO_REQUIRE_EVENT_LOOP_E2E: "1"
         run: >-
           ctest --test-dir cpp/build --output-on-failure --no-tests=error
+          -E '^punto-event-loop-chromium-'
+      - name: Test Chromium
+        if: ${{ matrix.suite == 'chromium' }}
+        env:
+          PUNTO_REQUIRE_EVENT_LOOP_E2E: "1"
+        run: >-
+          ctest --test-dir cpp/build --output-on-failure --no-tests=error
+          -R '^punto-event-loop-chromium-'
       - name: CLI contract
+        if: ${{ matrix.suite == 'native' }}
         run: bash tests/test_cli_contract.sh
       - name: Shell safety
+        if: ${{ matrix.suite == 'native' }}
         run: shellcheck punto-cli.sh build-deb.sh DEBIAN/postinst DEBIAN/prerm DEBIAN/postrm tests/*.sh
 
   sanitizers:
+    name: ${{ matrix.suite == 'chromium' && 'sanitizers-chromium' || 'sanitizers' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [native, chromium]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install deps
@@ -148,14 +171,25 @@ jobs:
       - name: Build
         run: cmake --build cpp/build-debug -j"$(nproc)"
       - name: Test with ASan, UBSan, and LeakSanitizer
+        if: ${{ matrix.suite == 'native' }}
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           PUNTO_REQUIRE_EVENT_LOOP_E2E: "1"
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: >-
           ctest --test-dir cpp/build-debug --output-on-failure --no-tests=error
-          -E '^punto-clipboard-gtk-contract$'
+          -E '^punto-clipboard-gtk-contract$|^punto-event-loop-chromium-'
+      - name: Test Chromium with ASan, UBSan, and LeakSanitizer
+        if: ${{ matrix.suite == 'chromium' }}
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          PUNTO_REQUIRE_EVENT_LOOP_E2E: "1"
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: >-
+          ctest --test-dir cpp/build-debug --output-on-failure --no-tests=error
+          -R '^punto-event-loop-chromium-'
       - name: Test GTK clipboard with ASan and UBSan
+        if: ${{ matrix.suite == 'native' }}
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1

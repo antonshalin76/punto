@@ -4281,6 +4281,14 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assert_layout_cleanup_automatic_recovery(
             renew_primary=True, timeout_primary=True)
 
+    def test_layout_cleanup_poll_deadline_recovers_next_automatic_word(self) -> None:
+        marker = pathlib.Path("/run/punto-e2e-expire-layout-poll")
+        marker.unlink(missing_ok=True)
+        self.addCleanup(marker.unlink, missing_ok=True)
+        marker.touch(mode=0o600)
+        self.assert_layout_cleanup_automatic_recovery(renew_primary=True)
+        self.assertFalse(marker.exists(), "layout poll deadline consumed")
+
     def arm_keyboard_observation(self, hold: bool = False) -> tuple[pathlib.Path, pathlib.Path]:
         for name in ("arm-keyboard-observation", "hold-keyboard-observation",
                      "keyboard-observed", "release-keyboard-observation"):

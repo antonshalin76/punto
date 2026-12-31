@@ -59,6 +59,7 @@ extern "C" std::int64_t punto_e2e_after_paste_delivered(void (*pump)(void *),
                                                         void *owner);
 extern "C" void punto_e2e_after_word_dispatch(bool before_state);
 extern "C" bool punto_e2e_expire_post_dispatch_poll();
+extern "C" bool punto_e2e_expire_layout_poll();
 extern "C" void punto_e2e_before_clipboard_open();
 extern "C" void punto_e2e_before_post_dispatch_wait();
 extern "C" void punto_e2e_before_raw_key_observation();
@@ -1289,13 +1290,15 @@ public:
     layout_raw_key_window_ = active;
   }
   bool drain_focus_transition(BoundedXcbConnection &connection,
-                              Deadline limit = Deadline::max()) {
-    return poll_events(connection, limit, true);
+                              Deadline limit = Deadline::max(),
+                              bool *observation_expired = nullptr) {
+    return poll_events(connection, limit, true, nullptr, observation_expired);
   }
 
   bool confirm_focus_at(BoundedXcbConnection &connection,
                         std::uint32_t focus_sequence,
-                        Deadline limit = Deadline::max()) {
+                        Deadline limit = Deadline::max(),
+                        bool *observation_expired = nullptr) {
     if (invalidated_ || !subscribed_ || !connection.is_open() ||
         connection.get() != connection_) {
       invalidated_ = true;
@@ -1303,13 +1306,15 @@ public:
     }
     focus_fence_sequence_ = focus_sequence;
     focus_lost_ = false;
-    return poll_valid(connection, limit);
+    return poll_valid(connection, limit, nullptr, observation_expired);
   }
 
   bool poll_valid(BoundedXcbConnection &connection,
                   Deadline limit = Deadline::max(),
-                  bool *settlement_expired = nullptr) {
-    return poll_events(connection, limit, false, settlement_expired);
+                  bool *settlement_expired = nullptr,
+                  bool *observation_expired = nullptr) {
+    return poll_events(connection, limit, false, settlement_expired,
+                       observation_expired);
   }
 
   RawKeyHistoryResult observe_raw_keys(
@@ -1447,9 +1452,12 @@ private:
   }
 
   bool poll_events(BoundedXcbConnection &connection, Deadline limit,
-                   bool ignore_focus_out, bool *settlement_expired = nullptr) {
+                   bool ignore_focus_out, bool *settlement_expired,
+                   bool *observation_expired) {
     if (settlement_expired)
       *settlement_expired = false;
+    if (observation_expired)
+      *observation_expired = false;
     if (invalidated_ || !subscribed_ || !connection.is_open() ||
         connection.get() != connection_) {
       invalidated_ = true;
@@ -1471,10 +1479,10 @@ private:
         return false;
       }
       const bool expired = now >= limit;
-      if (expired && !settlement_expired) {
+      if (expired && !settlement_expired && !observation_expired) {
         return false;
       }
-      // Settling can still use events already read alongside a reply.
+      // Check events already read alongside a reply without extending the poll.
       auto *event = expired ? xcb_poll_for_queued_event(connection.get())
                             : xcb_poll_for_event(connection.get());
       if (event == nullptr) {
@@ -1487,6 +1495,8 @@ private:
             return false;
           *settlement_expired = expired;
         }
+        if (observation_expired)
+          *observation_expired = expired;
         return !expired;
       }
       const bool button = reject_raw_button(event);
@@ -3432,6 +3442,24 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                                           bool retain_on_timeout = false) {
     const bool settling_receipt = current_receipt_active &&
                                   outcome.status == WordEditStatus::Dispatched;
+    bool observation_expired = false;
+    auto *const report_observation_expiry =
+        retain_on_timeout &&
+                outcome.status == WordEditStatus::PreparedNotReplayed
+            ? &observation_expired
+            : nullptr;
+    const auto handle_stable_poll_failure = [&] {
+      if (observation_expired &&
+          stable_context_failure == StableContextFailure::FocusObservation &&
+          !cancelled && !focus_return_pending) {
+        constexpr auto timed_out = x11_detail::XcbOperationResult::TimedOut;
+        stable_context_observation_result = timed_out;
+        handle_stable_observation_failure(timed_out, interrupted_wait_is_safe,
+                                          retain_on_timeout);
+      } else {
+        invalidate_retained_context();
+      }
+    };
     stable_context_failure = StableContextFailure::None;
     stable_context_observation_result.reset();
     diagnostic_focus_result.reset();
@@ -3449,11 +3477,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return false;
     }
     if (allow_focus_transition &&
-        !keyboard_binding.drain_focus_transition(connection, deadline)) {
+        !keyboard_binding.drain_focus_transition(connection, deadline,
+                                                 report_observation_expiry)) {
       stable_context_failure = (!connection.is_open() || !lease->valid())
                                    ? StableContextFailure::Session
                                    : StableContextFailure::FocusObservation;
-      invalidate_retained_context();
+      handle_stable_poll_failure();
       return false;
     }
     x11_detail::XcbOperationResult focus_result{};
@@ -3527,9 +3556,18 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       invalidate_retained_context();
       return false;
     }
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    if (allow_focus_transition && retain_on_timeout &&
+        !interrupted_wait_is_safe &&
+        outcome.status == WordEditStatus::PreparedNotReplayed &&
+        Clock::now() < deadline && punto_e2e_expire_layout_poll()) {
+      std::this_thread::sleep_until(deadline);
+    }
+#endif
     if (allow_focus_transition) {
       if (!keyboard_binding.confirm_focus_at(connection, focus_sequence,
-                                             deadline)) {
+                                             deadline,
+                                             report_observation_expiry)) {
         if (keyboard_binding.focus_lost()) {
           focus_return_pending = true;
           stable_context_failure = StableContextFailure::FocusChanged;
@@ -3537,13 +3575,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           stable_context_failure = (!connection.is_open() || !lease->valid())
                                        ? StableContextFailure::Session
                                        : StableContextFailure::FocusObservation;
-          invalidate_retained_context();
+          handle_stable_poll_failure();
         }
         return false;
       }
     } else if (!keyboard_binding.poll_valid(
                    connection, deadline,
-                   settling_receipt ? &settlement_poll_expired : nullptr)) {
+                   settling_receipt ? &settlement_poll_expired : nullptr,
+                   report_observation_expiry)) {
       if (settlement_poll_expired && lease->valid() && !focus_return_pending)
         return false;
       stable_context_failure = (!connection.is_open() || !lease->valid())
@@ -3551,7 +3590,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                                : keyboard_binding.focus_lost()
                                    ? StableContextFailure::FocusChanged
                                    : StableContextFailure::FocusObservation;
-      invalidate_retained_context();
+      handle_stable_poll_failure();
       return false;
     }
     focus_return_pending = false;

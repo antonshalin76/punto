@@ -484,6 +484,10 @@ extern "C" bool punto_e2e_expire_post_dispatch_poll() {
   return consume_private_fault_marker("/run/punto-e2e-expire-post-dispatch-poll");
 }
 
+extern "C" bool punto_e2e_expire_layout_poll() {
+  return consume_private_fault_marker("/run/punto-e2e-expire-layout-poll");
+}
+
 extern "C" void punto_e2e_before_post_dispatch_wait() {
   if (consume_private_fault_marker(
           "/run/punto-e2e-expire-in-post-dispatch-wait")) {

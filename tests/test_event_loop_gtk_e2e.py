@@ -6545,22 +6545,25 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_buffered_select_all_refuses_late_primary(self) -> None:
         self.check_pending_select_all_publication("first ghbdtn", (6, 12), 0.150,
-                                                  buffered=True)
+                                                  accepted=False, buffered=True)
 
     def test_pending_select_all_accepts_delayed_full_primary(self) -> None:
-        self.check_pending_select_all_publication("ghbdtn", (0, 6), 0.040)
+        self.check_pending_select_all_publication("ghbdtn", (0, 6), 0.040, accepted=True)
+
+    def test_pending_select_all_refuses_late_full_primary(self) -> None:
+        self.check_pending_select_all_publication("ghbdtn", (0, 6), 0.150, accepted=False)
 
     def test_pending_select_all_refuses_leading_partial_primary(self) -> None:
-        self.check_pending_select_all_publication("ghbdtn after", (0, 6), 0.020)
+        self.check_pending_select_all_publication("ghbdtn after", (0, 6), 0.020, accepted=False)
 
     def test_delayed_select_all_refuses_renewal_of_previous_primary(self) -> None:
         self.check_pending_select_all_publication("ghbdtn", (0, 6), 0.040,
-                                                  previous_selection=True)
+                                                  accepted=False, previous_selection=True)
 
     def check_pending_select_all_publication(self, original: str, bounds: tuple[int, int],
-                                             delay: float, *, buffered: bool = False,
+                                             delay: float, *, accepted: bool,
+                                             buffered: bool = False,
                                              previous_selection: bool = False) -> None:
-        accepted = bounds == (0, len(original)) and not previous_selection
         if previous_selection:
             self.prepare_released_primary()
         else:
@@ -6608,13 +6611,14 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.pump_until(lambda: self.entry.get_text() == "привет",
                             "pending Pause corrects the first full select-all publication")
             return
-        if not buffered and not previous_selection:
+        if not buffered and not previous_selection and bounds != (0, len(original)):
             self.pump_until(lambda: "selection_source_full_range" in self.harness.diagnostic(),
                             "authoritative full-field proof rejected the partial publication")
         if previous_selection:
             self.pump_until(lambda: "Word edit dispatch status=0" in self.harness.diagnostic(),
                             "the earlier selection identity cannot authorize its renewal")
         self.wait_event_loop_idle("selection command completed without a replacement")
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
         self.assertEqual(self.entry.get_text(), original)
         self.assertEqual(self.entry.get_selection_bounds(), bounds)
         self.send_chord((KEY_LEFTSHIFT,))
@@ -12065,6 +12069,13 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_fresh_erase_proof_refuses_changed_lagged_echo(self) -> None:
         self.check_vte_counted_proof("before-erase", change_echo=True, lag_echo=True)
+
+    def test_vte_torn_after_metadata_preserves_reduced_caret(self) -> None:
+        marker = pathlib.Path("/run/punto-e2e-torn-terminal-caret")
+        self.addCleanup(marker.unlink, missing_ok=True)
+        marker.touch(mode=0o600)
+        self.check_vte_counted_proof("before-erase", advance_caret=True, lag_echo=True)
+        self.assertFalse(marker.exists(), "bridge injected the reduced after-caret")
 
     def test_vte_expiry_before_receipt_activation_refreshes_once(self) -> None:
         self.check_vte_counted_proof("activation")

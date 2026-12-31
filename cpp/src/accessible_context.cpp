@@ -6,6 +6,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(PUNTO_SESSION_BRIDGE_APP_E2E)
+#include <unistd.h>
+#endif
 
 namespace punto {
 namespace {
@@ -213,6 +216,16 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     return index < terminal_digest_count()
                ? std::string_view{expected.sha256}.substr(index * 64, 64)
                : std::string_view{};
+  }
+  bool accept_terminal_caret(const Meta &sample) {
+    if (!request.expected_range || sample.selections != 0 ||
+        sample.caret < request.expected_range->end ||
+        (request.terminal_max_caret && sample.caret > *request.terminal_max_caret) ||
+        (terminal_pending_caret && sample.caret > *terminal_pending_caret) ||
+        (terminal_digest_count() > 1 && terminal_expected_digest(sample.caret).empty()))
+      return false;
+    terminal_pending_caret = sample.caret;
+    return true;
   }
   bool terminal_proof_torn() const {
     return terminal_metadata_pending && terminal_echo_signaled &&
@@ -953,8 +966,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   void text_position(const std::string &path,
                      const std::function<void(gint, gint)> &callback) {
     auto self = shared_from_this();
-    if (request.scope == AccessibleScope::TypingPosition &&
-        request.include_typing_span && !request.expected_range) {
+    if (request.scope == AccessibleScope::Terminal ||
+        (request.scope == AccessibleScope::TypingPosition &&
+         request.include_typing_span && !request.expected_range)) {
       // Qt 5 cannot handle Properties.GetAll on Text. Queue both Get calls
       // together so rendering can progress without an extra round trip.
       struct Position {
@@ -967,7 +981,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           return;
         const gint caret = *position->caret;
         const gint count = *position->count;
-        if (count >= 0 && caret > count &&
+        if (self->request.scope == AccessibleScope::TypingPosition &&
+            count >= 0 && caret > count &&
             self->state->range_generation != generation &&
             self->epoch == self->state->epoch &&
             self->focus == self->state->focus_generation &&
@@ -1022,6 +1037,18 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
               [self, path, meta, callback](GVariant *value) mutable {
                 g_variant_get(value, "(i)", &meta.selections);
                 if (meta.selections == 0) {
+#if defined(PUNTO_SESSION_BRIDGE_APP_E2E)
+                  if (self->terminal_position() && self->terminal_digest_count() == 5 &&
+                      self->terminal_pending_caret == meta.caret &&
+                      meta.caret - self->request.expected_range->end == 4 &&
+                      self->range == self->state->range_generation &&
+                      ::unlink("/run/punto-e2e-torn-terminal-caret") == 0) {
+                    // Deliver a reduced after-caret followed by a real lagged read.
+                    meta.caret -= 2;
+                    ++self->state->range_generation;
+                    self->terminal_range_event(false);
+                  }
+#endif
                   meta.start = meta.end = meta.caret;
                   callback(meta);
                   return;
@@ -1155,10 +1182,11 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
          request.expected_range->end < request.expected_range->start ||
          request.expected_range->end - request.expected_range->start >
              kAccessibleWordSelectionCharacters ||
-         (!terminal_pinned && (before.caret <= request.expected_range->end ||
-                               range != state->range_generation)) ||
-         (request.terminal_max_caret && before.caret > *request.terminal_max_caret) ||
-         before.selections != 0 || epoch != state->epoch ||
+         (!terminal_pinned &&
+          (before.caret <= request.expected_range->end || before.selections != 0 ||
+           range != state->range_generation ||
+           (request.terminal_max_caret && before.caret > *request.terminal_max_caret))) ||
+         epoch != state->epoch ||
          focus != state->focus_generation ||
          !state->ready || request.expected_token != editor_token())) {
       finish(AccessibleStatus::Stale);
@@ -1169,13 +1197,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       const auto count = terminal_digest_count();
       if ((request.expected_range->start == target &&
            request.expected_range->sha256 != digest("", 0)) ||
-          before.caret < target ||
-          (count > 1 && terminal_expected_digest(before.caret).empty()) ||
-          (terminal_pending_caret && before.caret > *terminal_pending_caret)) {
+          !accept_terminal_caret(before)) {
         finish(AccessibleStatus::Stale);
         return;
       }
-      terminal_pending_caret = before.caret;
       if (range != state->range_generation) {
         if (terminal_proof_torn())
           read_terminal_metadata();
@@ -1364,8 +1389,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           const auto verify_metadata = [self, before] {
             self->metadata(
               [self, before](Meta after) {
-                if (self->terminal_pending_caret &&
-                    after.caret > *self->terminal_pending_caret) {
+                if (self->terminal_position() && !self->accept_terminal_caret(after)) {
                   self->finish(AccessibleStatus::Stale);
                   return;
                 }

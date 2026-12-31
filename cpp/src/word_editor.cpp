@@ -36,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -50,6 +51,7 @@ extern "C" void punto_e2e_before_paste_retry();
 extern "C" void punto_e2e_after_replay_layout(std::int64_t deadline_ns);
 extern "C" void punto_e2e_after_paste_receipt_arm();
 extern "C" void punto_e2e_before_paste_chord();
+extern "C" void punto_e2e_terminal_proof(std::size_t erased, bool paste);
 extern "C" void punto_e2e_before_repair_tap();
 extern "C" std::int64_t punto_e2e_after_paste_delivered(void (*pump)(void *),
                                                         void *owner);
@@ -1646,7 +1648,8 @@ bool tap(BoundedXcbConnection &connection, KeyboardBinding &keyboard_binding,
          std::array<std::uint32_t, 6> *sequences = nullptr,
          std::size_t *sequence_count = nullptr,
          const xcb_client_message_event_t *dispatch_marker = nullptr,
-         Deadline admit_until = Deadline::max(), bool replay_stroke = false) {
+         Deadline admit_until = Deadline::max(), bool replay_stroke = false,
+         const WordEditor::InputIdleFunction *admit_terminal = nullptr) {
   if (queued != nullptr) {
     *queued = false;
   }
@@ -1654,7 +1657,7 @@ bool tap(BoundedXcbConnection &connection, KeyboardBinding &keyboard_binding,
     *sequence_count = 0;
   }
   if (!connection.is_open() ||
-      (dispatch_marker != nullptr &&
+      (!admit_terminal && dispatch_marker != nullptr &&
        dispatch_marker->window == XCB_WINDOW_NONE)) {
     return false;
   }
@@ -1667,7 +1670,9 @@ bool tap(BoundedXcbConnection &connection, KeyboardBinding &keyboard_binding,
 #endif
   const auto admit_deadline = std::min(deadline, admit_until);
   if (!connection.is_open() ||
-      !keyboard_binding.admit_tap(connection, admit_deadline)) {
+      !(admit_terminal ? (*admit_terminal)(admit_deadline)
+                       : keyboard_binding.admit_tap(connection, admit_deadline)) ||
+      (dispatch_marker != nullptr && dispatch_marker->window == XCB_WINDOW_NONE)) {
     return false;
   }
   std::array<xcb_void_cookie_t, 6> cookies{};
@@ -1925,6 +1930,8 @@ bool WordEditor::has_pending_paste() const noexcept {
 }
 
 bool WordEditor::ensure_clipboard(std::uint64_t generation) {
+  if (!clipboard_ || !clipboard_->is_open())
+    watch_ready_ = false;
   if (!clipboard_) {
     clipboard_ = std::make_unique<ClipboardManager>(session_, kClipboardBudget);
     clipboard_session_ = generation;
@@ -1932,8 +1939,15 @@ bool WordEditor::ensure_clipboard(std::uint64_t generation) {
   return clipboard_session_ == generation;
 }
 
-std::optional<std::uint64_t> WordEditor::watch_selection() const noexcept {
-  return clipboard_ ? clipboard_->primary_watch() : std::nullopt;
+std::optional<std::uint64_t>
+WordEditor::watch_selection() const noexcept {
+  return watch_ready_ && clipboard_ ? clipboard_->primary_watch() : std::nullopt;
+}
+
+std::optional<std::uint64_t>
+WordEditor::watch_selection_for_select_all() const noexcept {
+  return watch_ready_ && clipboard_ ? clipboard_->primary_watch_for_select_all()
+                                    : std::nullopt;
 }
 
 std::optional<SelectionIdentity>
@@ -2010,21 +2024,51 @@ WordEditor::editor_context(Deadline deadline, std::string_view expected_token,
   return std::move(observed.token);
 }
 
-void WordEditor::pump(bool input_idle) {
-  // Subscribe before capture. Never reconnect a pending publisher or open
-  // a new connection from a nested input wait.
-  if (input_idle && !pending_ && (!clipboard_ || !clipboard_->is_open()) &&
-      Clock::now() >= next_watch_attempt_) {
-    const auto now = Clock::now();
-    next_watch_attempt_ = now + std::chrono::milliseconds{100};
-    const auto lease = session_.acquire_write_lease();
-    if (lease && lease->valid() && lease->info().wayland_display.empty() &&
-        ensure_clipboard(lease->generation()))
-      clipboard_->prepare_primary_watch(now + kClipboardBudget);
+void WordEditor::start_selection_watch() {
+  const auto now = Clock::now();
+  if (now < next_watch_attempt_ || !session_.is_valid() ||
+      session_.is_wayland_session())
+    return;
+  next_watch_attempt_ = now + std::chrono::milliseconds{100};
+  try {
+    preparing_watch_ = std::async(
+        std::launch::async, [session = &session_, now]() -> PreparedWatch {
+          auto observer =
+              std::make_unique<ClipboardManager>(*session, kClipboardBudget);
+          const auto generation =
+              observer->prepare_primary_observer(now + kClipboardBudget);
+          return {generation, std::move(observer)};
+        });
+  } catch (const std::system_error &) {
+    // Leave selection shortcuts unarmed until the next idle attempt.
   }
-  if (!clipboard_) {
+}
+
+void WordEditor::pump(bool input_idle) {
+  if (input_idle && preparing_watch_.valid() &&
+      preparing_watch_.wait_for(std::chrono::milliseconds{0}) ==
+          std::future_status::ready) {
+    auto [generation, observer] = preparing_watch_.get();
+    // A regular edit may have opened its own connection in the meantime.
+    if (!pending_ && (!clipboard_ || !clipboard_->is_open()) &&
+        observer->is_open()) {
+      const auto lease = session_.acquire_write_lease();
+      if (lease && lease->generation() == generation) {
+        clipboard_ = std::move(observer);
+        clipboard_session_ = generation;
+        watch_ready_ = false;
+        return;
+      }
+    }
+  }
+  if (!pending_ && (!clipboard_ || !clipboard_->is_open())) {
+    watch_ready_ = false;
+    if (input_idle && !preparing_watch_.valid())
+      start_selection_watch();
     return;
   }
+  if (!clipboard_)
+    return;
   const auto lease = session_.acquire_write_lease();
   if (!lease || lease->generation() != clipboard_session_) {
     std::fprintf(
@@ -2044,6 +2088,10 @@ void WordEditor::pump(bool input_idle) {
     return;
   }
   (void)clipboard_->pump_events();
+  // A press can arrive between an idle poll and adoption. Require a new
+  // empty input poll after adoption, with no partial frame, before arming.
+  if (input_idle && clipboard_->is_open())
+    watch_ready_ = true;
   if (!pending_) {
     return;
   }
@@ -4070,37 +4118,48 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   // A shell expansion or a changed input context can leave a different word
   // at the cursor. Check the visible boundary twice before counted erasure.
   DesktopLayoutClient::TerminalPeer terminal_peer{wait_peer_};
-  const auto terminal_matches = [&](bool *stale_echo = nullptr) {
+  const auto terminal_suffix = [&](std::string_view suffix,
+                                   std::size_t length,
+                                   std::optional<gint> boundary = std::nullopt,
+                                   bool *stale_echo = nullptr)
+      -> std::optional<AccessibleObservation> {
     const auto pid = application_pid(connection, *initial_focus, deadline);
-    const auto length = utf8_codepoint_count(request.expected);
-    if (!pid || length == 0 || length > kAccessibleWordSelectionCharacters ||
+    if (!pid || length > kAccessibleWordSelectionCharacters ||
         (terminal_origin && *pid != terminal_origin->provider_pid) ||
         !context_matches())
-      return false;
+      return std::nullopt;
     gchar *hash = g_compute_checksum_for_data(
-        G_CHECKSUM_SHA256,
-        reinterpret_cast<const guchar *>(request.expected.data()),
-        request.expected.size());
-    const AccessibleRange suffix{0, static_cast<gint>(length), hash};
+        G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(suffix.data()),
+        suffix.size());
+    const AccessibleRange range{boundary.value_or(0),
+                                boundary.value_or(static_cast<gint>(length)),
+                                hash};
     g_free(hash);
     const auto &expected_token =
         terminal_origin ? terminal_origin->token : request.expected_editor_token;
     auto verified = desktop_layout_->observe_editor(
-        lease->info(), *pid, deadline, wait_, expected_token, suffix,
+        lease->info(), *pid, deadline, wait_, expected_token, range,
         AccessibleScope::Terminal, false, &terminal_peer);
     if (stale_echo)
       *stale_echo = verified.status == AccessibleStatus::Stale &&
                     !expected_token.empty();
     if (verified.status != AccessibleStatus::Observed ||
         verified.token.empty() || !lease->valid() ||
-        !keyboard_binding.poll_valid(connection, deadline) ||
-        (terminal_origin && terminal_origin->caret != verified.caret))
+        !keyboard_binding.poll_valid(connection, deadline))
+      return std::nullopt;
+    return verified;
+  };
+  const auto terminal_matches = [&](bool *stale_echo = nullptr) {
+    const auto length = utf8_codepoint_count(request.expected);
+    if (length == 0)
       return false;
-    if (!position_matches(verified))
+    auto verified = terminal_suffix(request.expected, length, std::nullopt, stale_echo);
+    if (!verified || (terminal_origin && terminal_origin->caret != verified->caret) ||
+        !position_matches(*verified))
       return false;
-    outcome.editor_token = verified.token;
-    remember_position(verified);
-    terminal_origin = std::move(verified);
+    outcome.editor_token = verified->token;
+    remember_position(*verified);
+    terminal_origin = std::move(*verified);
     if (active_editor_token_.empty()) {
       active_editor_token_ = terminal_origin->token;
     }
@@ -4119,14 +4178,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage = "terminal_echo_changed";
     return false;
   };
-  const auto terminal_child_matches = [&](Deadline *admit_until = nullptr,
-                                          bool *expired = nullptr) {
-    if (admit_until != nullptr)
-      *admit_until = {};
-    if (expired != nullptr)
-      *expired = false;
+  const auto terminal_child_observed = [&]() -> std::optional<std::uint64_t> {
     if (!terminal_origin || !lease->valid() || !context_matches())
-      return false;
+      return std::nullopt;
     const auto observed = desktop_layout_->observe_editor(
         lease->info(), terminal_origin->provider_pid, deadline, wait_,
         terminal_origin->token, std::nullopt, AccessibleScope::Child, false,
@@ -4136,10 +4190,21 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         observed.provider_pid != terminal_origin->provider_pid ||
         observed.token != terminal_origin->token ||
         !keyboard_binding.poll_valid(connection, deadline))
+      return std::nullopt;
+    return observed.observed_us;
+  };
+  const auto terminal_child_matches = [&](Deadline *admit_until = nullptr,
+                                          bool *expired = nullptr) {
+    if (admit_until != nullptr)
+      *admit_until = {};
+    if (expired != nullptr)
+      *expired = false;
+    const auto observed_us = terminal_child_observed();
+    if (!observed_us)
       return false;
     if (admit_until != nullptr) {
       const auto valid_until = observation_valid_until(
-          observed.observed_us, deadline, kSelectionClientSettle, expired);
+          *observed_us, deadline, kSelectionClientSettle, expired);
       if (!valid_until ||
           !keyboard_binding.poll_valid(connection, *valid_until))
         return false;
@@ -4926,36 +4991,131 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (!context_ready) {
       return;
     }
+    const auto pending_generation_matches = [&] {
+      return clipboard_ && pending_ && pending_->generation == generation &&
+             clipboard_->locally_owns_generation(Selection::Clipboard,
+                                                 generation);
+    };
+    const auto erase_receipt_matches = [&] {
+      return pending_generation_matches() &&
+             clipboard_->check_pending_paste(*receipt, deadline);
+    };
+    xcb_client_message_event_t dispatch_marker{};
+    Deadline dispatch_at{};
+    const auto activate_receipt = [&](Deadline limit) {
+      dispatch_at = Clock::now();
+      return clipboard_ && clipboard_->activate_paste_receipt(
+                 *receipt, dispatch_at + kPendingPasteNoReceiptBudget,
+                 std::min(deadline, limit), &dispatch_marker) &&
+             dispatch_marker.window != XCB_WINDOW_NONE;
+    };
+    const auto terminal_remainder_observed = [&](std::size_t erased)
+        -> std::optional<std::uint64_t> {
+      if (!terminal_origin)
+        return std::nullopt;
+      const auto remaining = erase_count - erased;
+      const auto caret = terminal_origin->caret - static_cast<gint>(erased);
+      if (caret <= 0)
+        return std::nullopt;
+      const std::string_view original = request.expected;
+      const auto *end = g_utf8_offset_to_pointer(original.data(),
+                                                static_cast<glong>(remaining));
+      const auto verified = terminal_suffix(
+          original.substr(0, static_cast<std::size_t>(end - original.data())),
+          remaining, remaining == 0 ? std::optional{caret} : std::nullopt);
+      if (!verified || verified->caret != caret)
+        return std::nullopt;
+      return verified->observed_us;
+    };
+    bool terminal_proof_refreshed = false;
+    const auto admit_remaining_terminal = [&](std::size_t erased) {
+      const bool paste = erased == erase_count;
+      const auto observed_us = paste ? terminal_remainder_observed(erased)
+                                     : terminal_child_observed();
+      if (!observed_us)
+        return false;
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+      if (!paste)
+        punto_e2e_terminal_proof(erased, false);
+#endif
+      bool expired = false;
+      const auto valid_until = observation_valid_until(
+          *observed_us, deadline, kSelectionClientSettle, &expired);
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+      if (paste && valid_until)
+        punto_e2e_terminal_proof(erased, true);
+#endif
+      if (!lease->valid() || (!paste && !erase_receipt_matches()))
+        return false;
+      bool fresh = valid_until && Clock::now() < *valid_until;
+      if (fresh && paste) {
+        fresh = keyboard_binding.poll_valid(connection, *valid_until) &&
+                Clock::now() < *valid_until;
+        if (fresh && !activate_receipt(*valid_until))
+          return false;
+      }
+      if (!lease->valid())
+        return false;
+      if (fresh && keyboard_binding.admit_tap(connection, *valid_until))
+        return true;
+      const auto receipt_matches = [&] {
+        if (dispatch_marker.window == XCB_WINDOW_NONE)
+          return erase_receipt_matches();
+        // An already activated receipt keeps its marker across the read.
+        return pending_generation_matches() &&
+               clipboard_->paste_receipt_status(*receipt) ==
+                   PasteReceiptStatus::Pending;
+      };
+      if ((!expired && (!valid_until || Clock::now() < *valid_until)) ||
+          terminal_proof_refreshed || Clock::now() >= deadline ||
+          (input_idle_ && !input_idle_(deadline)) ||
+          !keyboard_binding.admit_tap(connection, deadline) ||
+          !stroke_map_matches() || !owns_pending() || !receipt_matches())
+        return false;
+
+      terminal_proof_refreshed = true;
+      const auto refreshed_us = terminal_remainder_observed(erased);
+      if (!refreshed_us)
+        return false;
+      const auto fresh_until =
+          observation_valid_until(*refreshed_us, deadline);
+      return fresh_until && stroke_map_matches() && owns_pending() &&
+             receipt_matches() && (!input_idle_ || input_idle_(deadline)) &&
+             lease->valid() &&
+             (!paste || dispatch_marker.window != XCB_WINDOW_NONE ||
+              activate_receipt(*fresh_until)) &&
+             lease->valid() &&
+             keyboard_binding.admit_tap(connection, *fresh_until);
+    };
     if (erase_count != 0) {
       // Admit the UTF-8 transfer before the first destructive key. Paste does
       // not encode replacement characters through the client's input method.
-      if (!begin_phase_budget(kTotalMacroBudget,
+      if (erase_count != utf8_codepoint_count(request.expected) ||
+          !begin_phase_budget(kTotalMacroBudget,
                               hard_deadline - kDesktopLayoutCleanupBudget)) {
         return;
       }
       outcome.rejection_stage = "terminal_erase";
       for (std::size_t i = 0; i < erase_count; ++i) {
-        Deadline erase_admit_until{};
-        const bool pane_admitted =
-            stroke_map_matches() && owns_pending() &&
-            (i == 0 ? admit_terminal_erase(erase_admit_until)
-                    : terminal_child_matches(&erase_admit_until));
-        if (!pane_admitted || erase_admit_until == Deadline{} ||
-            !clipboard_ || !pending_ || pending_->generation != generation ||
-            !clipboard_->locally_owns_generation(Selection::Clipboard,
-                                                 generation) ||
-            !clipboard_->check_pending_paste(*receipt, deadline) ||
-            (i == 0 && input_idle_ && !input_idle_(erase_admit_until)) ||
-            !lease->valid() ||
-            !keyboard_binding.poll_valid(connection, erase_admit_until) ||
-            Clock::now() >= erase_admit_until) {
+        if (!stroke_map_matches() || !owns_pending()) {
           return;
         }
+        auto erase_admit_until = Deadline::max();
+        if (i == 0 &&
+            (!admit_terminal_erase(erase_admit_until) ||
+             !erase_receipt_matches() ||
+             (input_idle_ && !input_idle_(erase_admit_until)) ||
+             !lease->valid()))
+          return;
+        const InputIdleFunction admit_erase = [&](Deadline) {
+          return admit_remaining_terminal(i);
+        };
         outcome.retry_policy = WordEditRetryPolicy::Never;
         bool erase_queued = false;
         const bool accepted = tap(connection, keyboard_binding, kBackspace,
                                   false, deadline, false, &erase_queued,
-                                  nullptr, nullptr, nullptr, erase_admit_until);
+                                  nullptr, nullptr, nullptr, erase_admit_until,
+                                  false, i == 0 ? nullptr : &admit_erase);
         if (erase_queued) {
           terminal_mutated = true;
           outcome.status = WordEditStatus::PartialFailure;
@@ -4982,13 +5142,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       mark_clean_refusal();
       return;
     }
-    Deadline paste_admit_until{};
-    if (erase_count != 0) {
-      if (!terminal_child_matches(&paste_admit_until) ||
-          paste_admit_until == Deadline{}) {
-        return;
-      }
-    } else {
+    auto paste_admit_until = Deadline::max();
+    if (erase_count == 0) {
       bool paste_source_expired = false;
       if (!source_matches(&paste_admit_until, &paste_source_expired) ||
           paste_admit_until == Deadline{}) {
@@ -4997,46 +5152,38 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         }
         return;
       }
-    }
-    if (erase_count == 0 && input_idle_ && !input_idle_(paste_admit_until)) {
-      mark_clean_refusal();
-      return;
-    }
-    if (!lease->valid() ||
-        !keyboard_binding.poll_valid(connection, paste_admit_until) ||
-        Clock::now() >= paste_admit_until) {
-      if (erase_count == 0) {
-        mark_clean_refusal(primary_still_matches());
+      if (input_idle_ && !input_idle_(paste_admit_until)) {
+        mark_clean_refusal();
+        return;
       }
-      return;
-    }
-    xcb_client_message_event_t dispatch_marker{};
-    const auto dispatch_at = Clock::now();
-    if (!clipboard_->activate_paste_receipt(
-            *receipt, dispatch_at + kPendingPasteNoReceiptBudget,
-            std::min(deadline, paste_admit_until), &dispatch_marker) ||
-        dispatch_marker.window == XCB_WINDOW_NONE) {
-      mark_clean_refusal(primary_still_matches());
-      return;
-    }
-    if (erase_count == 0 && input_idle_ && !input_idle_(paste_admit_until)) {
-      mark_clean_refusal();
-      return;
-    }
-    if (!lease->valid() ||
-        !keyboard_binding.poll_valid(connection, paste_admit_until) ||
-        Clock::now() >= paste_admit_until) {
-      if (erase_count == 0) {
+      const auto paste_guard_valid = [&] {
+        return lease->valid() &&
+               keyboard_binding.poll_valid(connection, paste_admit_until) &&
+               Clock::now() < paste_admit_until;
+      };
+      if (!paste_guard_valid() || !activate_receipt(paste_admit_until)) {
         mark_clean_refusal(primary_still_matches());
+        return;
       }
-      return;
+      if (input_idle_ && !input_idle_(paste_admit_until)) {
+        mark_clean_refusal();
+        return;
+      }
+      if (!paste_guard_valid()) {
+        mark_clean_refusal(primary_still_matches());
+        return;
+      }
     }
     // VTE's Ctrl+Shift+Insert requests CLIPBOARD without a layout-dependent
     // letter accelerator. Shift+Insert alone would request PRIMARY instead.
+    const InputIdleFunction admit_paste = [&](Deadline) {
+      return admit_remaining_terminal(erase_count);
+    };
     const bool paste_accepted = tap(
         connection, keyboard_binding, terminal ? kTerminalPaste : kPaste,
         terminal, deadline, true, &paste_queued, nullptr,
-        nullptr, &dispatch_marker, paste_admit_until);
+        nullptr, &dispatch_marker, paste_admit_until, false,
+        erase_count != 0 ? &admit_paste : nullptr);
     if (!paste_queued) {
       mark_clean_refusal();
       return;

@@ -122,10 +122,7 @@ struct AccessibleContext::State : std::enable_shared_from_this<State> {
   guint cache_subscription = 0, owner_subscription = 0;
   guint64 epoch = 0, focus_generation = 1, range_generation = 1;
   guint64 focus_known_since_us = 0;
-  void focus_changed() {
-    ++focus_generation;
-    focus_known_since_us = now();
-  }
+  void focus_changed();
   bool ready = false;
   std::unordered_map<std::string, guint> provider_pids;
   guint prepared_pid = 0;
@@ -193,6 +190,15 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   std::vector<Meta> pinned_native_part_meta;
   gint native_begin = 0, native_end = 0;
   std::size_t native_bytes = 0;
+  bool terminal_metadata_pending = false;
+  bool terminal_echo_waiting = false;
+  bool terminal_echo_signaled = false;
+  std::optional<gint> terminal_pending_caret;
+  bool terminal_boundary() const {
+    return request.scope == AccessibleScope::Terminal && request.expected_range &&
+           request.expected_range->start > 0 &&
+           request.expected_range->start == request.expected_range->end;
+  }
   bool collapsed_typing_meta(const Meta &meta) const {
     return meta.selections == 0 && meta.caret >= 0 && meta.count >= 0 &&
            meta.caret <= meta.count && meta.start == meta.caret &&
@@ -785,6 +791,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                           self->matches(true);
                           return;
                         }
+                        if (self->terminal_boundary()) {
+                          self->read_terminal_metadata();
+                          return;
+                        }
                         self->metadata([self, role](Meta meta) {
                           // Chromium exposes rich editors as ENTRY (79) or
                           // editable COMBO_BOX (11) when suggestions are enabled.
@@ -1118,16 +1128,42 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         (request.scope == AccessibleScope::TypingPosition &&
          request.include_typing_span && request.expected_range &&
          request.expected_range->start < request.expected_range->end);
+    const bool boundary = terminal_boundary();
     if (terminal &&
-        (!request.expected_range || request.expected_range->start != 0 ||
-         request.expected_range->end <= 0 ||
-         request.expected_range->end > kAccessibleWordSelectionCharacters ||
-         before.selections != 0 ||
-         before.caret <= request.expected_range->end || epoch != state->epoch ||
-         focus != state->focus_generation || range != state->range_generation ||
+        (!request.expected_range ||
+         (!boundary && (request.expected_range->start != 0 ||
+                        request.expected_range->end <= 0 ||
+                        request.expected_range->end > kAccessibleWordSelectionCharacters ||
+                        before.caret <= request.expected_range->end ||
+                        range != state->range_generation)) ||
+         before.selections != 0 || epoch != state->epoch ||
+         focus != state->focus_generation ||
          !state->ready || request.expected_token != editor_token())) {
       finish(AccessibleStatus::Stale);
       return;
+    }
+    if (boundary) {
+      const auto target = request.expected_range->start;
+      if (request.expected_range->sha256 != digest("", 0) ||
+          before.caret < target ||
+          (terminal_pending_caret && before.caret > *terminal_pending_caret)) {
+        finish(AccessibleStatus::Stale);
+        return;
+      }
+      if (range != state->range_generation) {
+        if (terminal_echo_signaled)
+          read_terminal_metadata();
+        else
+          finish(AccessibleStatus::Stale);
+        return;
+      }
+      if (before.caret > target) {
+        // The last PTY erase has not reached the accessible caret yet.
+        terminal_pending_caret = before.caret;
+        terminal_echo_waiting = true;
+        return;
+      }
+      terminal_metadata_pending = false;
     }
     if (inserted_body &&
         (!request.expected_range || request.expected_range->start < 0 ||
@@ -1206,7 +1242,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
       return;
     }
     const bool include_prefix = terminal || (word && before.start > 0);
-    const gint read_start = terminal
+    const gint read_start = boundary ? before.caret - 1
+                            : terminal
                                 ? before.caret - request.expected_range->end - 1
                             : inserted_body  ? request.expected_range->start
                             : include_prefix ? before.start - 1
@@ -1673,6 +1710,24 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                });
          });
   }
+  void read_terminal_metadata() {
+    terminal_metadata_pending = true;
+    terminal_echo_waiting = false;
+    terminal_echo_signaled = false;
+    range = state->range_generation;
+    auto self = shared_from_this();
+    metadata([self](Meta value) { self->read_range(value); });
+  }
+  void terminal_range_event(bool selection_changed) {
+    if (!terminal_metadata_pending)
+      return;
+    if (selection_changed)
+      finish(AccessibleStatus::Stale);
+    else if (terminal_echo_waiting)
+      read_terminal_metadata();
+    else
+      terminal_echo_signaled = true;
+  }
   void reobserve_range() {
     // A rich editor may deliver the typed character's caret signal while
     // reading the paragraph. Keep the original parent, child and roster.
@@ -1786,6 +1841,12 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
 void AccessibleContext::State::reset() {
   drop_bus();
   invalidate_editor();
+}
+void AccessibleContext::State::focus_changed() {
+  ++focus_generation;
+  focus_known_since_us = now();
+  if (auto job = active.lock(); job && job->terminal_metadata_pending)
+    job->finish(AccessibleStatus::Stale);
 }
 void AccessibleContext::State::invalidate_editor() {
   clear_prepared();
@@ -1909,8 +1970,13 @@ void AccessibleContext::State::event(GDBusConnection *connection,
                         path) != state->range_objects.end()) &&
              (g_str_equal(member, "TextChanged") ||
               g_str_equal(member, "TextSelectionChanged") ||
-              g_str_equal(member, "TextCaretMoved")))
+              g_str_equal(member, "TextCaretMoved"))) {
     ++state->range_generation;
+    if (state->watched_object == path) {
+      if (auto job = state->active.lock())
+        job->terminal_range_event(g_str_equal(member, "TextSelectionChanged"));
+    }
+  }
 }
 void AccessibleContext::State::watch() {
   auto subscribe = [this](const char *interface, const char *member) {

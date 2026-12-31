@@ -832,7 +832,7 @@ struct ClipboardManagerTestAccess {
                                         std::uint32_t reply,
                                         std::uint32_t event, bool twice) {
     manager.primary_ = {};
-    const auto watch = manager.primary_watch();
+    const auto watch = manager.primary_watch_for_select_all();
     manager.empty_primary_sequence_ = reply;
     xcb_xfixes_selection_notify_event_t change{};
     change.selection = manager.atom_primary_;
@@ -850,6 +850,10 @@ struct ClipboardManagerTestAccess {
 
   static bool clipboard_ready(const ClipboardManager &manager) {
     return manager.clipboard_.baseline_initialized;
+  }
+
+  static auto primary_watch_for_select_all(const ClipboardManager &manager) {
+    return manager.primary_watch_for_select_all();
   }
 
   static xcb_atom_t read_property(const ClipboardManager &manager) {
@@ -7871,7 +7875,9 @@ void test_prewrite_timeout_retry_contract() {
     expect(!manager.primary_watch() && !manager.is_open(),
            "a cold press cannot start observation or target a later selection");
     manager.prepare_primary_watch(Clock::now() + 200ms);
-    const auto watch = manager.primary_watch();
+    expect(!manager.primary_watch(),
+           "a shortcut without a selection cannot use a future publication");
+    const auto watch = Access::primary_watch_for_select_all(manager);
     expect(watch && manager.is_open() && !Access::clipboard_ready(manager),
            "arm selection without waiting for an owner");
     expect(watch &&

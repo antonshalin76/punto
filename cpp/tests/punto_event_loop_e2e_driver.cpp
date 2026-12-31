@@ -287,6 +287,18 @@ extern "C" void punto_e2e_before_paste_chord() {
   }
 }
 
+extern "C" void punto_e2e_terminal_proof(std::size_t erased, bool paste) {
+  if (paste) {
+    hold_private_paste_boundary("/run/punto-e2e-arm-terminal-paste-proof",
+                                "/run/punto-e2e-terminal-paste-proof-held",
+                                "/run/punto-e2e-release-terminal-paste-proof");
+  } else if (erased == 4) {
+    hold_private_paste_boundary("/run/punto-e2e-arm-terminal-erase-proof",
+                                "/run/punto-e2e-terminal-erase-proof-held",
+                                "/run/punto-e2e-release-terminal-erase-proof");
+  }
+}
+
 extern "C" void punto_e2e_before_repair_tap() {
   (void)hold_private_paste_boundary(
       "/run/punto-e2e-arm-before-repair-tap",

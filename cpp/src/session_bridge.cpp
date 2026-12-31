@@ -2064,8 +2064,9 @@ void SessionBridge::handle_method(GDBusConnection *connection,
         !stopping_ && helper_id_ == helper && pid > 0 &&
         (token[0] == '\0' || is_lower_hex(token, 64)) &&
         (!(word || terminal || inserted_body) || token[0] != '\0') &&
-        (!terminal || (begin == 0 && end > 0 &&
-                       end <= punto::kAccessibleWordSelectionCharacters)) &&
+        (!terminal || (begin > 0 && end == begin) ||
+         (begin == 0 && end > 0 &&
+          end <= punto::kAccessibleWordSelectionCharacters)) &&
         (!inserted_body ||
          (begin >= 0 && end > begin &&
           end - begin <= punto::kAccessibleWordSelectionCharacters &&

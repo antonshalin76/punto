@@ -551,8 +551,11 @@ EventLoop::CapturedEvent EventLoop::capture_event(
           origin.selection = word_editor_->selection_origin(deadline);
       }
     } else if (word_editor_ && !ingress_transport_) {
-      // No X11 work here. Dispatch resolves modifiers in frame order.
-      captured.selection_watch = word_editor_->watch_selection();
+      // The preceding Ctrl+A can still be queued. Preserve the original
+      // observation here and resolve the forwarded chord in dispatch order.
+      captured.selection_watch = word_editor_->watch_selection_for_select_all();
+      captured.primary_empty =
+          captured.selection_watch && !word_editor_->watch_selection();
     }
   }
   if (next_capture_source_index_ == UINT32_MAX) {
@@ -913,7 +916,6 @@ int EventLoop::run() {
         [this](auto deadline, int peer_fd, short peer_events) {
           return wait_and_buffer(deadline, peer_fd, peer_events);
         });
-    word_editor_->pump(true);
     sound_manager_ =
         std::make_unique<SoundManager>(*x11_session_, config_->sound);
     // A GUI-session change may alter the authorized ~/.config source. Keep a
@@ -1102,7 +1104,8 @@ int EventLoop::run() {
     int ret = poll(pfds.data(), nfds, 1); // 1ms тик
     if (word_editor_ && ret >= 0) {
       const bool input_idle = ret == 0 && !held_tab_ && pending_events_.empty() &&
-                              input_frame_size_ == 0 && input_frame_accepts_.empty();
+                              read_frame_events_.empty() && input_frame_size_ == 0 &&
+                              input_frame_accepts_.empty();
       word_editor_->pump(input_idle);
     }
 
@@ -1573,6 +1576,8 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
   const bool is_release = ev.value == 0;
   const bool is_repeat = ev.value == 2;
   last_key_event_at_ = std::chrono::steady_clock::now();
+  if (!is_release && code != KEY_PAUSE && !is_modifier(code))
+    select_all_watch_.reset();
   if (code < held_keys_.size()) {
     held_keys_.set(code, !is_release);
   }
@@ -1770,6 +1775,10 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
     reset_async_state();
     buffer_.reset_all();
     emit_passthrough_event(ev);
+    if (code == KEY_A && !is_repeat && plain_ctrl(modifiers_) && word_editor_) {
+      select_all_watch_ = word_editor_->watch_selection_for_select_all();
+      select_all_deadline_ = last_key_event_at_ + kEditorOriginWindow;
+    }
     return;
   }
 
@@ -1999,6 +2008,7 @@ void EventLoop::handle_event(const CapturedEvent &ev) {
   emit_passthrough_event(ev);
 }
 void EventLoop::reset_async_state(bool bump_task_barrier) {
+  select_all_watch_.reset();
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
   if (!input_history_editor_token_.empty() || !buffer_.current_word().empty()) {
     std::cerr << "[punto-e2e] origin_reset sequence=" << user_input_sequence_
@@ -2648,6 +2658,10 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action,
   if (ingress_transport_)
     return;
   const auto &protected_pause_origin = press.protected_pause_origin;
+  const bool pending_select_all =
+      select_all_watch_ && select_all_watch_ == press.selection_watch &&
+      std::chrono::steady_clock::now() < select_all_deadline_;
+  select_all_watch_.reset();
   using Kind = RawWordCandidate::Kind;
   const auto word = buffer_.get_active_word();
   const bool word_action = action == HotkeyAction::InvertLayoutWord ||
@@ -2725,7 +2739,7 @@ void EventLoop::queue_manual_word_edit(HotkeyAction action,
     candidate.origin_deadline = press.pause_deadline;
     if (selection_action) {
       candidate.selection_watch = press.selection_watch;
-      if (!candidate.selection_watch)
+      if (!candidate.selection_watch || (press.primary_empty && !pending_select_all))
         return;
     }
   }

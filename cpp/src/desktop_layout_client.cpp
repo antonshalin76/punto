@@ -740,6 +740,9 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   const bool selection = selection_position || plain_selection;
   const bool word = scope == AccessibleScope::Word;
   const bool terminal = scope == AccessibleScope::Terminal;
+  const bool terminal_boundary = terminal && expected_range &&
+                                 expected_range->start > 0 &&
+                                 expected_range->start == expected_range->end;
   const bool inserted_body = scope == AccessibleScope::InsertedBody;
   const bool typing_position = scope == AccessibleScope::TypingPosition;
   if (provider_pid == 0 || started >= hard_deadline ||
@@ -750,9 +753,10 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       (selection && expected_range &&
        !lower_hex(expected_range->identity, 64)) ||
       ((word || terminal || inserted_body) && expected_token.empty()) ||
-      (terminal && (!expected_range || expected_range->start != 0 ||
-                    expected_range->end <= 0 ||
-                    expected_range->end > kAccessibleWordSelectionCharacters ||
+      (terminal && (!expected_range ||
+                    (!terminal_boundary &&
+                     (expected_range->start != 0 || expected_range->end <= 0 ||
+                      expected_range->end > kAccessibleWordSelectionCharacters)) ||
                     !lower_hex(expected_range->sha256, 64))) ||
       (inserted_body &&
        (!expected_range || expected_range->start < 0 ||
@@ -925,7 +929,8 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
       (selection_position &&
        !((value.selection_object == "/" && value.selection_start_offset == -1) ||
          (value.selection_object != "/" && value.selection_start_offset >= 0))) ||
-      (terminal && (value.caret <= value.range.end ||
+      (terminal && ((terminal_boundary ? value.caret != value.range.end
+                                       : value.caret <= value.range.end) ||
                     value.selection_start != value.caret ||
                     value.selection_end != value.caret)) ||
       (inserted_body &&

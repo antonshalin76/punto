@@ -6531,18 +6531,27 @@ class EventLoopGtkE2E(unittest.TestCase):
     def test_selection_change_before_pause_frame_end(self) -> None:
         self.check_selection_at_press(buffered=True)
 
+    def test_empty_selection_cannot_adopt_later_range(self) -> None:
+        self.check_selection_at_press(buffered=True, empty=True)
+
     def test_buffered_pause_expiry_preserves_selection(self) -> None:
         self.check_selection_at_press(buffered=True, expire=True)
 
-    def check_selection_at_press(self, *, buffered: bool, expire: bool = False) -> None:
+    def check_selection_at_press(self, *, buffered: bool, expire: bool = False,
+                                 empty: bool = False) -> None:
         self.prepare_word_editor()
         original = "first ghbdtn"
         self.entry.set_text(original)
-        first = (6, len(original)) if expire else (0, 5)
-        self.entry.select_region(*first)
-        self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY)
-                        == original[slice(*first)],
-                        "first selection published")
+        if empty:
+            self.entry.set_position(-1)
+            self.assertIsNone(self.selection_text(Gdk.SELECTION_PRIMARY))
+            self.assertEqual(self.entry.get_selection_bounds(), ())
+        else:
+            first = (6, len(original)) if expire else (0, 5)
+            self.entry.select_region(*first)
+            self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY)
+                            == original[slice(*first)],
+                            "first selection published")
         with self.pending_pause(KEY_LEFTSHIFT, buffered=buffered):
             if expire:
                 self.pump_for(0.12)
@@ -11827,6 +11836,112 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "exact corrected canonical PTY input")
         self.assertEqual(self.selection_text(Gdk.SELECTION_CLIPBOARD), "startup clipboard baseline")
 
+    def check_vte_counted_proof(self, *phases: str, change_echo: bool = False,
+                               change_boundary: bool = False,
+                               new_copy: str | None = None) -> None:
+        terminal, received = self.prepare_vte_line_editor()
+        terminal.feed(b"prompt ")
+        self.harness.type_word("ghbdtn")
+
+        def visible_line() -> str:
+            return terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-1]
+
+        self.pump_until(lambda: visible_line() == "prompt ghbdtn", "source at the PTY prompt")
+        keys = []
+        terminal.connect("key-press-event", lambda _widget, event:
+                         keys.append(Gdk.keyval_name(event.keyval)) or False)
+        pastes = []
+        terminal.connect("paste-clipboard", lambda _terminal: pastes.append(True))
+        markers = []
+        for phase in phases:
+            name = f"terminal-{phase}-proof"
+            reached = f"{name}-held"
+            if phase == "before-paste":
+                name = reached = "before-paste-chord"
+                no_expiry = pathlib.Path("/run/punto-e2e-paste-chord-without-expiry")
+                self.addCleanup(no_expiry.unlink, missing_ok=True)
+                no_expiry.touch(mode=0o600, exist_ok=True)
+            arm, held, release = (pathlib.Path("/run", marker) for marker in (
+                f"punto-e2e-arm-{name}", f"punto-e2e-{reached}",
+                f"punto-e2e-release-{name}"))
+            for marker in (arm, held, release):
+                marker.unlink(missing_ok=True)
+                self.addCleanup(marker.unlink, missing_ok=True)
+            self.addCleanup(release.touch, mode=0o600, exist_ok=True)
+            arm.touch(mode=0o600)
+            markers.append((phase, held, release))
+
+        attempts = self.harness.diagnostic().count("Word edit dispatch status=")
+        self.harness.send_key(KEY_PAUSE)
+        for phase, held, release in markers:
+            erased = 4 if phase == "erase" else 6
+            left = "prompt gh" if phase == "erase" else "prompt"
+            self.pump_until(lambda: held.exists() and visible_line() == left,
+                            f"positive terminal proof held before {phase}")
+            self.assertEqual(keys.count("BackSpace"), erased)
+            self.assertEqual(pastes, [])
+            if change_echo:
+                terminal.feed(b"\bx")
+                self.pump_until(lambda: visible_line() == "prompt gx", "changed same-pane echo")
+            if phase == "before-paste":
+                if change_boundary:
+                    terminal.feed(b"\bx")
+                    self.pump_until(lambda: visible_line() == "promptx",
+                                    "same caret and changed paste boundary")
+            elif new_copy is None:
+                self.pump_for(0.035)
+            else:
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(new_copy, -1)
+                Gdk.Display.get_default().sync()
+            release.touch(mode=0o600)
+
+        self.pump_until(lambda: self.harness.diagnostic().count("Word edit dispatch status=")
+                        == attempts + 1, "exactly one terminal replacement attempt")
+        success = not (change_echo or change_boundary) and new_copy is None and len(phases) == 1
+        self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1" if success else "0")
+        self.assertEqual(keys.count("BackSpace"), 4 if change_echo else 6)
+        self.assertEqual(pastes, [True] if success else [])
+        self.assertEqual(keys.count("Insert"), int(success))
+        self.assertFalse(received.exists())
+        if success:
+            self.harness.type_word("f")
+            self.pump_until(lambda: visible_line() == "prompt привета", "regular input after paste")
+        self.harness.send_key(KEY_ENTER)
+        expected = "привета\n" if success else "gh\n" if change_echo else "\n"
+        self.pump_until(lambda: received.exists() and received.read_bytes() == expected.encode(),
+                        "exact canonical PTY input")
+        if new_copy is None:
+            self.pump_until(lambda: self.selection_text(Gdk.SELECTION_CLIPBOARD)
+                            == "startup clipboard baseline", "terminal attempt restores clipboard")
+        else:
+            self.wait_event_loop_idle("terminal refusal and clipboard cleanup")
+            self.assertEqual(self.external_selection_text(), new_copy)
+        self.assertEqual(self.harness.diagnostic().count("Word edit dispatch status="), attempts + 1)
+
+    def test_vte_expired_erase_proof_refreshes_once(self) -> None:
+        self.check_vte_counted_proof("erase")
+
+    def test_vte_expired_paste_proof_refreshes_once(self) -> None:
+        self.check_vte_counted_proof("paste")
+
+    def test_vte_expired_erase_proof_refuses_changed_echo(self) -> None:
+        self.check_vte_counted_proof("erase", change_echo=True)
+
+    def test_vte_expired_erase_and_paste_proofs_refuse_second_refresh(self) -> None:
+        self.check_vte_counted_proof("erase", "paste")
+
+    def test_vte_paste_refuses_clipboard_owner_change_after_panel_proof(self) -> None:
+        self.check_vte_counted_proof("paste", new_copy="new user copy")
+
+    def test_vte_fresh_paste_proof_accepts_unchanged_boundary(self) -> None:
+        self.check_vte_counted_proof("before-paste")
+
+    def test_vte_fresh_paste_proof_refuses_changed_boundary(self) -> None:
+        self.check_vte_counted_proof("before-paste", change_boundary=True)
+
+    def test_vte_paste_proof_after_refresh_refuses_changed_boundary(self) -> None:
+        self.check_vte_counted_proof("erase", "before-paste", change_boundary=True)
+
     def test_vte_input_flows_while_clipboard_restore_timestamp_is_lost(self) -> None:
         terminal, received = self.prepare_vte_line_editor()
         drop = pathlib.Path("/run/punto-e2e-drop-rollback-timestamp")
@@ -14284,10 +14399,11 @@ class AccessibleContextGtkE2E(EventLoopGtkE2E):
         self.assertEqual(origin[0], 0)
         self.assertEqual(origin[9:15], (-1, -1, -1, -1, -1, ""))
         self.assertNotEqual(self.observe_editor(origin[15])[0], 0)
-        def confirm(token: str):
+        def confirm(token: str, suffix: bytes = b"ghbdtn", caret: int = 0):
             return self.accessible_call("ConfirmTerminalWord", GLib.Variant("(sutsiis)", (
                 helper.bound_helper, os.getpid(), GLib.get_monotonic_time() + 300_000,
-                token, 0, 6, hashlib.sha256(b"ghbdtn").hexdigest())),
+                token, caret, caret if not suffix else len(suffix),
+                hashlib.sha256(suffix).hexdigest())),
                 "(ustssottuiiiiiss)")
 
         self.assertNotEqual(confirm("")[0], 0)
@@ -14295,6 +14411,27 @@ class AccessibleContextGtkE2E(EventLoopGtkE2E):
         proof = confirm(origin[15])
         self.assertEqual(proof[0], 0)
         self.assertEqual(proof[15], origin[15])
+        self.assertNotEqual(confirm(origin[15], b"")[0], 0)
+        self.assertNotEqual(confirm(origin[15], b"", self.entry.get_position())[0], 0)
+        self.assertEqual(self.entry.get_text(), "prompt ghbdtn")
+
+        def finish_echo():
+            self.entry.set_text("prompt ")
+            self.entry.set_position(-1)
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(35, finish_echo)
+        caret = len("prompt ")
+        boundary = confirm(origin[15], b"", caret)
+        self.assertEqual(boundary[0], 0)
+        self.assertEqual(boundary[9:14], (caret,) * 5)
+        self.assertEqual(boundary[15], origin[15])
+        self.assertEqual(self.entry.get_text(), "prompt ")
+        wrong_digest = self.accessible_call("ConfirmTerminalWord", GLib.Variant("(sutsiis)", (
+            helper.bound_helper, os.getpid(), GLib.get_monotonic_time() + 300_000,
+            origin[15], caret, caret, hashlib.sha256(b"other").hexdigest())),
+            "(ustssottuiiiiiss)")
+        self.assertNotEqual(wrong_digest[0], 0)
 
     def test_accessible_origin_has_no_range_authority(self):
         self.entry.set_text("before ghbdtn after")

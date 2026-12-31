@@ -7,10 +7,12 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "punto/clipboard_manager.hpp"
@@ -178,7 +180,10 @@ public:
                  bool preparation = false);
 
 private:
+  friend class EventLoop;
+  [[nodiscard]] std::optional<std::uint64_t> watch_selection_for_select_all() const noexcept;
   [[nodiscard]] bool ensure_clipboard(std::uint64_t generation);
+  void start_selection_watch();
   struct PendingPaste;
   struct RetainedWordSelection;
   struct RevokedWordContext;
@@ -199,6 +204,10 @@ private:
   std::string active_editor_token_;
   std::uint64_t clipboard_session_ = 0;
   std::chrono::steady_clock::time_point next_watch_attempt_{};
+  using PreparedWatch =
+      std::pair<std::uint64_t, std::unique_ptr<ClipboardManager>>;
+  std::future<PreparedWatch> preparing_watch_;
+  bool watch_ready_ = false;
 };
 
 } // namespace punto

@@ -255,18 +255,11 @@ bool ClipboardManager::open() {
 }
 
 bool ClipboardManager::open(std::chrono::steady_clock::time_point deadline) {
-  return open_for(Selection::Clipboard, deadline);
-}
-
-bool ClipboardManager::open_for(
-    std::optional<Selection> through,
-    std::chrono::steady_clock::time_point deadline) {
   if (is_open()) {
-    if (!through ||
-        ((primary_.baseline_initialized ||
-          initialize_selection_baseline(Selection::Primary, deadline)) &&
-         (clipboard_.baseline_initialized ||
-          initialize_selection_baseline(Selection::Clipboard, deadline))))
+    if ((primary_.baseline_initialized ||
+         initialize_selection_baseline(Selection::Primary, deadline)) &&
+        (clipboard_.baseline_initialized ||
+         initialize_selection_baseline(Selection::Clipboard, deadline)))
       return true;
     fail_closed();
     return false;
@@ -283,7 +276,7 @@ bool ClipboardManager::open_for(
     return false;
   }
   const bool initialized = initialize_connection(
-      lease->open_bounded_connection(deadline), deadline, through);
+      lease->open_bounded_connection(deadline), deadline);
   if (initialized)
     connection_session_generation_ = lease->generation();
   return initialized;
@@ -2705,20 +2698,46 @@ ClipboardManager::get_selection_identity(Selection sel) {
 
 void ClipboardManager::prepare_primary_watch(
     std::chrono::steady_clock::time_point deadline) {
-  if (!is_open() && open_for(std::nullopt, deadline) &&
-      !initialize_selection_baseline(Selection::Primary, deadline, true))
-    fail_closed();
+  prepare_primary_observer(deadline);
 }
 
-std::optional<std::uint64_t> ClipboardManager::primary_watch() const noexcept {
-  if (!is_open())
+std::uint64_t ClipboardManager::prepare_primary_observer(
+    std::chrono::steady_clock::time_point deadline) {
+  if (is_open() || !session_)
+    return connection_session_generation_;
+  auto lease = session_->acquire_write_lease();
+  if (!lease || !lease->valid() || !lease->info().wayland_display.empty())
+    return 0;
+  const auto generation = lease->generation();
+  const auto snapshot = lease->info();
+  lease.reset();
+  if (!initialize_connection(
+          X11Session::open_bounded_connection_for(snapshot, deadline), deadline,
+          std::nullopt) ||
+      !initialize_selection_baseline(Selection::Primary, deadline, true)) {
+    fail_closed();
+    return 0;
+  }
+  connection_session_generation_ = generation;
+  return generation;
+}
+
+std::optional<std::uint64_t>
+ClipboardManager::primary_watch() const noexcept {
+  if (primary_.baseline_initialized && primary_.observed_owner == XCB_WINDOW_NONE)
     return std::nullopt;
-  return primary_watch_generation_;
+  return primary_watch_for_select_all();
+}
+
+std::optional<std::uint64_t>
+ClipboardManager::primary_watch_for_select_all() const noexcept {
+  // A forwarded Ctrl+A can still be waiting for its first publication.
+  return is_open() ? std::optional{primary_watch_generation_} : std::nullopt;
 }
 
 std::optional<SelectionIdentity> ClipboardManager::confirm_primary_selection(
     std::uint64_t watch, std::chrono::steady_clock::time_point deadline) {
-  if (primary_watch() != watch)
+  if (primary_watch_for_select_all() != watch)
     return std::nullopt;
   if (!primary_.baseline_initialized &&
       !initialize_selection_baseline(Selection::Primary, deadline)) {

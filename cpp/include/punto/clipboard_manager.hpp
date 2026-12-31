@@ -335,6 +335,10 @@ public:
 
 private:
   friend struct ClipboardManagerTestAccess;
+  friend class WordEditor;
+
+  std::uint64_t prepare_primary_observer(std::chrono::steady_clock::time_point deadline);
+  [[nodiscard]] std::optional<std::uint64_t> primary_watch_for_select_all() const noexcept;
 
   struct SelectionState {
     SelectionPayload payload;
@@ -428,8 +432,6 @@ private:
   ClipboardManager(xcb_connection_t *connection, int screen_number,
                    std::chrono::milliseconds timeout);
 
-  [[nodiscard]] bool open_for(std::optional<Selection> through,
-                              std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool
   initialize_connection(BoundedXcbConnection connection,
                         std::chrono::steady_clock::time_point deadline,

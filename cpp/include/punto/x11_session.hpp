@@ -243,6 +243,9 @@ public:
   [[nodiscard]] int get_current_keyboard_layout() const;
 
 private:
+  // PRIMARY observation opens from the same immutable snapshot as keyboard
+  // observation. Neither may hold the session write lock across setup I/O.
+  friend class ClipboardManager;
   struct BackgroundState {
     enum class Kind { Discovery, Keyboard };
     Kind kind = Kind::Discovery;

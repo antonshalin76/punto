@@ -122,6 +122,7 @@ private:
     bool captured_during_protected_undo = false;
     std::chrono::steady_clock::time_point pause_deadline{};
     std::optional<std::uint64_t> selection_watch;
+    bool primary_empty = false;
     // Presence marks a protected press even when its proof is incomplete.
     std::optional<PauseOrigin> protected_pause_origin;
   };
@@ -349,6 +350,10 @@ private:
   LearningGesture learning_gesture_ = LearningGesture::None;
   bool swallow_backspace_until_release_ = false;
   bool swallow_z_until_release_ = false;
+  std::optional<std::uint64_t> select_all_watch_;
+  std::chrono::steady_clock::time_point select_all_deadline_{};
+  // The editor joins its background PRIMARY preparation before session teardown.
+  std::unique_ptr<X11Session> x11_session_;
   std::unique_ptr<WordEditor> word_editor_;
   std::unique_ptr<SoundManager> sound_manager_;
   std::unique_ptr<UndoDetector> undo_detector_;
@@ -425,7 +430,6 @@ private:
     std::atomic<std::size_t> ready_results{0};
   } lifetime_telemetry_;
 
-  std::unique_ptr<X11Session> x11_session_;
   // Outlives cancelled candidates, but joins before the session is destroyed.
   std::future<std::optional<std::string>> press_observation_;
   std::uint64_t press_request_id_ = 0;

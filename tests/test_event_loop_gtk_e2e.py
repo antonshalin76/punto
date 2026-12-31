@@ -1560,11 +1560,16 @@ class EventLoopGtkE2E(unittest.TestCase):
         while Gtk.events_pending():
             Gtk.main_iteration_do(False)
 
+    def pump_interval(self) -> None:
+        loop = GLib.MainLoop()
+        GLib.timeout_add(2, loop.quit)
+        loop.run()
+
     def pump_for(self, duration: float) -> None:
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             self.pump_once()
-            time.sleep(0.002)
+            self.pump_interval()
 
     def pump_until(
         self, predicate, description: str, timeout: float = EVENT_TIMEOUT
@@ -1582,10 +1587,10 @@ class EventLoopGtkE2E(unittest.TestCase):
             if (self.real_layout_bridge is not None and
                     self.real_layout_bridge.error is not None):
                 raise self.real_layout_bridge.error
-            time.sleep(0.002)
+            self.pump_interval()
         diagnostic = ""
         if hasattr(self, "harness"):
-            diagnostic = self.harness.diagnostic()
+            diagnostic = self.harness.stderr[-32000:].decode("utf-8", errors="replace")
             diagnostic += f"\nprocess={self.harness.process.poll()}"
             diagnostic += f"\nrelay={self.harness.relay.snapshot()[-40:]}"
         if hasattr(self, "browser_state"):
@@ -6456,6 +6461,7 @@ class EventLoopGtkE2E(unittest.TestCase):
                                     modifiers: tuple[int, ...], *,
                                     paste: bool = False) -> None:
         self.prepare_word_editor()
+        self.wait_source_entry("selection source Entry focus")
         clipboard_owner = self.selection_owner("CLIPBOARD")
         pastes = []
         handler = self.entry.connect("paste-clipboard", lambda _editor: pastes.append(True))
@@ -6675,6 +6681,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_selection_layout_long_plain_paste_and_immediate_inverse(self) -> None:
         self.prepare_word_editor()
+        self.wait_source_entry("long selection source Entry focus")
         source = "a" * 147
         self.entry.set_text("before " + source + " after")
         self.entry.select_region(7, 7 + len(source))
@@ -7302,6 +7309,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
+        self.wait_source_entry("mixed replay source Entry focus")
         self.entry.set_text("helloпривет")
         self.entry.set_position(-1)
         activations = self.desktop_activation_count()
@@ -7841,6 +7849,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def prepare_selected_case_paste(self) -> None:
         self.prepare_word_editor()
+        self.wait_source_entry("selected paste source Entry focus")
         self.entry.set_text(PASTE_CASE_ORIGINAL)
         self.entry.select_region(*PASTE_CASE_BOUNDS)
         self.pump_until(
@@ -9146,6 +9155,15 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.harness.type_word("f")
         self.pump_until(lambda: visible_text() == "привет\tа", "automatic Tab retains target layout")
 
+    def wait_source_entry(self, description: str) -> None:
+        self.pump_until(self.entry.has_focus, description)
+        stderr = self.harness.stderr
+        offset = len(stderr)
+        warm_marker = b"[punto-e2e] editor_warmed\n"
+        # One in-flight read for the previous editor may finish after focus changes.
+        self.pump_until(lambda: self.entry.has_focus() and stderr.count(warm_marker, offset) >= 2,
+                        f"{description} confirmed by AT-SPI")
+
     def test_auto_entry_tab_corrects_before_focus_transfer(self) -> None:
         self.prepare_word_editor()
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -9156,7 +9174,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus before Tab")
+        self.wait_source_entry("source Entry focus before Tab")
 
         self.harness.type_word("ghbdtn")
         self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "source word")
@@ -9466,7 +9484,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus")
+        self.wait_source_entry("source Entry focus")
         observations: list[tuple[str, bool, str, int]] = []
         deletions: list[tuple[int, int]] = []
         insertions: list[str] = []
@@ -9640,7 +9658,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus")
+        self.wait_source_entry("source Entry focus")
         daemon_pid = self.harness.process.pid
 
         rich_document = Gtk.TextBuffer()
@@ -9686,7 +9704,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
         self.set_selection(Gdk.SELECTION_CLIPBOARD, "startup clipboard baseline")
         self.entry.grab_focus_without_selecting()
-        self.pump_until(self.entry.has_focus, "fresh source focus without restart")
+        self.wait_source_entry("fresh source focus without restart")
         self.assertEqual(self.entry.get_selection_bounds(), ())
         self.assertEqual(self.entry.get_position(), len("ghbdtn"))
         if renew_primary:
@@ -9748,7 +9766,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus")
+        self.wait_source_entry("source Entry focus")
         daemon_pid = self.harness.process.pid
         daemon_start = process_start_time(daemon_pid)
         activations = self.desktop_activation_count()
@@ -9794,7 +9812,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
         self.set_desktop_layout(0)
         self.entry.grab_focus_without_selecting()
-        self.pump_until(self.entry.has_focus, "fresh source focus without restart")
+        self.wait_source_entry("fresh source focus without restart")
         self.assertEqual(self.entry.get_selection_bounds(), ())
         self.assertEqual(self.entry.get_position(), len("ghbdtn"))
         self.harness.send_key(KEY_SPACE)
@@ -9891,7 +9909,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus")
+        self.wait_source_entry("source Entry focus")
         snapshots: list[tuple[float, float, bool]] = []
         armed = {"value": True}
         delete_entered = threading.Event()
@@ -10003,7 +10021,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus")
+        self.wait_source_entry("source Entry focus")
         writer_done = threading.Event()
         writer_errors: list[BaseException] = []
         cycles = 1200
@@ -10310,7 +10328,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus")
+        self.wait_source_entry("source Entry focus")
 
         def completed_tab_releases() -> int:
             events = [(kind, code, value) for _, kind, code, value
@@ -10336,7 +10354,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.entry.set_position(0)
         self.set_desktop_layout(0)
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "fresh source focus")
+        self.wait_source_entry("fresh source focus")
         self.harness.type_word("ghbdtn")
         self.pump_until(lambda: self.entry.get_text() == "ghbdtn", "fresh word")
         self.harness.send_key(KEY_TAB)
@@ -10498,7 +10516,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.add(box)
         self.window.show_all()
         self.entry.grab_focus()
-        self.pump_until(self.entry.has_focus, "source Entry focus")
+        self.wait_source_entry("source Entry focus")
         self.set_desktop_layout(1)
         self.harness.type_word("hello")
         self.pump_until(lambda: self.entry.get_text() == "руддщ", "RU wrong-layout source")
@@ -12428,6 +12446,11 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.pump_until(lambda: received.exists() and received.read_bytes() == b"ghbdtn\n",
                         "user submits unchanged word after rejected correction")
         self.harness.type_word("ghbdtn")
+        self.pump_until(
+            lambda: terminal.get_text_format(Vte.Format.TEXT).strip().splitlines()[-2:]
+            == ["ghbdtn", "ghbdtn"],
+            "fresh PTY echo after submitted word",
+        )
         self.harness.send_key(KEY_PAUSE)
         self.wait_vte_word_dispatch(terminal, 1, "привет",
                                     "fresh terminal operation recovers after layout refusal")

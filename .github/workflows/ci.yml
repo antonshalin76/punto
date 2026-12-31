@@ -166,7 +166,7 @@ jobs:
           cmake -S cpp -B cpp/build-debug
           -DCMAKE_BUILD_TYPE=Debug
           -DBUILD_TESTING=ON
-          -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer'
+          -DCMAKE_CXX_FLAGS='-Og -fsanitize=address,undefined -fno-omit-frame-pointer'
           -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=address,undefined'
       - name: Build
         run: cmake --build cpp/build-debug -j"$(nproc)"

@@ -4178,19 +4178,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }
     return true;
   };
-  const auto admit_terminal_erase = [&](Deadline &admit_until) {
-    admit_until = {};
-    if (terminal_matches()) {
-      const auto valid_until =
-          observation_valid_until(terminal_origin->observed_us, deadline);
-      if (valid_until && keyboard_binding.poll_valid(connection, *valid_until)) {
-        admit_until = *valid_until;
-        return true;
-      }
-    }
-    outcome.rejection_stage = "terminal_echo_changed";
-    return false;
-  };
   const auto terminal_child_observed = [&]() -> std::optional<std::uint64_t> {
     if (!terminal_origin || !lease->valid() || !context_matches())
       return std::nullopt;
@@ -5062,9 +5049,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       if (!paste)
         punto_e2e_before_terminal_erase_proof(erased);
 #endif
-      const auto observed_us = terminal_remainder_observed(erased, !paste);
-      if (!observed_us)
+      const auto observed_us = terminal_remainder_observed(erased, erased != 0 && !paste);
+      if (!observed_us) {
+        if (erased == 0)
+          outcome.rejection_stage = "terminal_echo_changed";
         return false;
+      }
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
       if (!paste)
         punto_e2e_terminal_proof(erased, false);
@@ -5076,7 +5066,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       if (paste && valid_until)
         punto_e2e_terminal_proof(erased, true);
 #endif
-      if (!lease->valid() || (!paste && !erase_receipt_matches()))
+      if (!lease->valid() || (!paste && !erase_receipt_matches()) ||
+          (erased == 0 && input_idle_ && !input_idle_(deadline)))
         return false;
       bool activation_failed = false;
       const auto admit_step = [&](Deadline limit) {
@@ -5135,13 +5126,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         if (!stroke_map_matches() || !owns_pending()) {
           return;
         }
-        auto erase_admit_until = Deadline::max();
-        if (i == 0 &&
-            (!admit_terminal_erase(erase_admit_until) ||
-             !erase_receipt_matches() ||
-             (input_idle_ && !input_idle_(erase_admit_until)) ||
-             !lease->valid()))
-          return;
         const InputIdleFunction admit_erase = [&](Deadline) {
           return admit_remaining_terminal(i);
         };
@@ -5149,8 +5133,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         bool erase_queued = false;
         const bool accepted = tap(connection, keyboard_binding, kBackspace,
                                   false, deadline, false, &erase_queued,
-                                  nullptr, nullptr, nullptr, erase_admit_until,
-                                  false, i == 0 ? nullptr : &admit_erase);
+                                  nullptr, nullptr, nullptr, Deadline::max(),
+                                  false, &admit_erase);
         if (erase_queued) {
           terminal_mutated = true;
           outcome.status = WordEditStatus::PartialFailure;
@@ -5468,6 +5452,17 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   if (selection) {
     if (!begin_phase_budget(kTotalMacroBudget,
                             hard_deadline - kDesktopLayoutCleanupBudget)) {
+      return outcome;
+    }
+    if (request.require_full_selection &&
+        (!initial_editor || initial_editor->range.start != 0 ||
+         initial_editor->range.end <= 0 ||
+         initial_editor->selection_object != initial_editor->object ||
+         initial_editor->range.identity != accessible_flat_selection_identity(
+             initial_editor->provider, initial_editor->object, 0,
+             initial_editor->range.end, initial_editor->range.end,
+             initial_editor->range.sha256))) {
+      outcome.rejection_stage = "selection_source_full_range";
       return outcome;
     }
     auto selection_origin_pin = request.expected_selection_origin;

@@ -47,6 +47,20 @@ struct AccessibleRange {
   bool at_word_start = false;
 };
 
+inline std::string accessible_flat_selection_identity(
+    const std::string &provider, const std::string &object,
+    gint start, gint end, gint count, const std::string &hash) {
+  auto *proof = g_variant_ref_sink(g_variant_new(
+      "(soiiis)", provider.c_str(), object.c_str(), start, end, count, hash.c_str()));
+  auto *checksum = g_compute_checksum_for_data(
+      G_CHECKSUM_SHA256, static_cast<const guchar *>(g_variant_get_data(proof)),
+      g_variant_get_size(proof));
+  std::string identity{checksum};
+  g_free(checksum);
+  g_variant_unref(proof);
+  return identity;
+}
+
 struct AccessibleRequest {
   std::uint32_t provider_pid =
       0; // Caller proves the active application/session.
@@ -57,6 +71,7 @@ struct AccessibleRequest {
   bool preparation = false;
   bool include_selection_position = false;
   bool include_typing_span = false;
+  std::optional<gint> terminal_max_caret = std::nullopt;
 };
 
 struct TypingTrajectory {

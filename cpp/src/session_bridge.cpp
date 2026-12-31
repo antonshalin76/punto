@@ -764,6 +764,8 @@ private:
     bool observing_editor = false;
     GCancellable *forward_cancel = nullptr;
     std::unique_ptr<HeldState> held_state;
+    std::string terminal_token{};
+    std::optional<gint> terminal_caret = std::nullopt;
   };
   std::map<GDBusConnection *, Peer> connections_;
   std::size_t pending_forwards_ = 0;
@@ -2104,6 +2106,8 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     if (begin >= 0)
       request.expected_range =
           punto::AccessibleRange{begin, end, sha, identity};
+    if (terminal && found->second.terminal_token == token)
+      request.terminal_max_caret = found->second.terminal_caret;
     found->second.inflight = true;
     found->second.observing_editor = true;
     g_object_ref(connection);
@@ -2125,6 +2129,11 @@ void SessionBridge::handle_method(GDBusConnection *connection,
           if (now_us() >= deadline)
             observation =
                 punto::AccessibleObservation{punto::AccessibleStatus::Expired};
+          if (scope == AccessibleScope::Terminal && peer != connections_.end() &&
+              observation.status == punto::AccessibleStatus::Observed) {
+            peer->second.terminal_token = observation.token;
+            peer->second.terminal_caret = observation.caret;
+          }
           g_dbus_method_invocation_return_value(
               invocation,
               observation.wire(helper_id_, scope, selection_position,

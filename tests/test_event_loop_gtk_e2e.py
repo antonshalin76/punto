@@ -6544,10 +6544,29 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "immediate Shift+Pause corrects the native selection")
 
     def test_buffered_select_all_refuses_late_primary(self) -> None:
-        self.prepare_word_editor()
-        original = "first ghbdtn"
-        self.entry.set_text(original)
-        self.entry.set_position(-1)
+        self.check_pending_select_all_publication("first ghbdtn", (6, 12), 0.150,
+                                                  buffered=True)
+
+    def test_pending_select_all_accepts_delayed_full_primary(self) -> None:
+        self.check_pending_select_all_publication("ghbdtn", (0, 6), 0.040)
+
+    def test_pending_select_all_refuses_leading_partial_primary(self) -> None:
+        self.check_pending_select_all_publication("ghbdtn after", (0, 6), 0.020)
+
+    def test_delayed_select_all_refuses_renewal_of_previous_primary(self) -> None:
+        self.check_pending_select_all_publication("ghbdtn", (0, 6), 0.040,
+                                                  previous_selection=True)
+
+    def check_pending_select_all_publication(self, original: str, bounds: tuple[int, int],
+                                             delay: float, *, buffered: bool = False,
+                                             previous_selection: bool = False) -> None:
+        accepted = bounds == (0, len(original)) and not previous_selection
+        if previous_selection:
+            self.prepare_released_primary()
+        else:
+            self.prepare_word_editor()
+            self.entry.set_text(original)
+            self.entry.set_position(-1)
         self.assertIsNone(self.selection_text(Gdk.SELECTION_PRIMARY))
         forwarded = []
 
@@ -6562,21 +6581,44 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.send_chord((KEY_LEFTCTRL,), LETTER_CODES["a"])
         self.pump_until(lambda: forwarded == [True], "forwarded Ctrl+A received")
         self.assertEqual(self.entry.get_selection_bounds(), ())
-        with self.pending_pause(KEY_LEFTSHIFT, buffered=True, stop_daemon=False):
-            self.pump_for(0.150)
-            self.entry.select_region(6, -1)
+        self.assertEqual(self.selection_owner() != 0, previous_selection,
+                         "X11 PRIMARY owner before Pause")
+        def publish():
+            self.pump_for(delay)
+            self.entry.select_region(*bounds)
             self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
-                            "first PRIMARY published before SYN")
-        self.harness.send_events([
-            (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
-            (EV_KEY, KEY_LEFTSHIFT, 0), (EV_SYN, SYN_REPORT, 0),
-        ])
-        self.pump_until(lambda: self.output_count(KEY_LEFTSHIFT, 0) > 0, "Shift released")
-        self.wait_event_loop_idle("expired selection command completed")
+                            "first PRIMARY published")
+
+        if buffered:
+            with self.pending_pause(KEY_LEFTSHIFT, buffered=True, stop_daemon=False):
+                publish()
+            self.harness.send_events([
+                (EV_KEY, KEY_PAUSE, 0), (EV_SYN, SYN_REPORT, 0),
+                (EV_KEY, KEY_LEFTSHIFT, 0), (EV_SYN, SYN_REPORT, 0),
+            ])
+            self.pump_until(lambda: self.output_count(KEY_LEFTSHIFT, 0) > 0, "Shift released")
+        else:
+            self.send_chord((KEY_LEFTSHIFT,))
+            publish()
+        if accepted:
+            self.pump_until(lambda: "Word edit dispatch status=" in self.harness.diagnostic(),
+                            "pending Pause completes admission")
+            self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1",
+                             self.harness.diagnostic())
+            self.pump_until(lambda: self.entry.get_text() == "привет",
+                            "pending Pause corrects the first full select-all publication")
+            return
+        if not buffered and not previous_selection:
+            self.pump_until(lambda: "selection_source_full_range" in self.harness.diagnostic(),
+                            "authoritative full-field proof rejected the partial publication")
+        if previous_selection:
+            self.pump_until(lambda: "Word edit dispatch status=0" in self.harness.diagnostic(),
+                            "the earlier selection identity cannot authorize its renewal")
+        self.wait_event_loop_idle("selection command completed without a replacement")
         self.assertEqual(self.entry.get_text(), original)
-        self.assertEqual(self.entry.get_selection_bounds(), (6, len(original)))
+        self.assertEqual(self.entry.get_selection_bounds(), bounds)
         self.send_chord((KEY_LEFTSHIFT,))
-        self.pump_until(lambda: self.entry.get_text() == "first привет",
+        self.pump_until(lambda: self.entry.get_text() == original.replace("ghbdtn", "привет"),
                         "fresh press corrects the selection")
 
     def prepare_released_primary(self) -> None:
@@ -11894,6 +11936,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def check_vte_counted_proof(self, *phases: str, change_echo: bool = False,
                                change_boundary: bool = False, lag_echo: bool = False,
+                               advance_caret: bool = False,
                                new_copy: str | None = None) -> None:
         terminal, received = self.prepare_vte_line_editor()
         terminal.feed(b"prompt ")
@@ -11934,15 +11977,16 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.harness.send_key(KEY_PAUSE)
         for phase, held, release in markers:
             erasing = phase in ("erase", "before-erase")
-            erased = 4 if erasing else 6
-            left = "prompt ghbdtn" if lag_echo else ("prompt gh" if erasing else "prompt")
+            first_erase = phase == "first-erase"
+            erased = 0 if first_erase else 4 if erasing else 6
+            left = "prompt ghbdtn" if lag_echo or first_erase else ("prompt gh" if erasing else "prompt")
             self.pump_until(lambda: held.exists() and visible_line() == left,
                             f"positive terminal proof held before {phase}")
             self.assertEqual(keys.count("BackSpace"), erased)
             self.assertEqual(pastes, [])
             if change_echo:
                 terminal.feed(b"\bx")
-                changed = "prompt ghbdtx" if lag_echo else "prompt gx"
+                changed = "prompt ghbdtx" if lag_echo or first_erase else "prompt gx"
                 self.pump_until(lambda: visible_line() == changed, "changed same-pane echo")
             if phase == "before-paste":
                 if lag_echo:
@@ -11958,6 +12002,11 @@ class EventLoopGtkE2E(unittest.TestCase):
                                     "same caret and changed paste boundary")
             elif new_copy is None and phase != "before-erase":
                 self.pump_for(0.035)
+                if advance_caret:
+                    terminal.feed(b"x")
+                    self.pump_until(lambda: visible_line() == "prompt ghx",
+                                    "caret advances beyond the last positive proof")
+                    GLib.timeout_add(20, lambda: terminal.feed(b"\b") or GLib.SOURCE_REMOVE)
             elif new_copy is not None:
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(new_copy, -1)
                 Gdk.Display.get_default().sync()
@@ -11965,9 +12014,11 @@ class EventLoopGtkE2E(unittest.TestCase):
 
         self.pump_until(lambda: self.harness.diagnostic().count("Word edit dispatch status=")
                         == attempts + 1, "exactly one terminal replacement attempt")
-        success = not (change_echo or change_boundary) and new_copy is None and len(phases) == 1
+        success = not (change_echo or change_boundary or advance_caret) and new_copy is None and len(phases) == 1
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1" if success else "0")
-        self.assertEqual(keys.count("BackSpace"), 4 if change_echo else 6)
+        expected_erases = 0 if change_echo and phases == ("first-erase",) else 4 if (
+            change_echo or advance_caret) else 6
+        self.assertEqual(keys.count("BackSpace"), expected_erases)
         self.assertEqual(pastes, [True] if success else [])
         self.assertEqual(keys.count("Insert"), int(success))
         self.assertFalse(received.exists())
@@ -11977,7 +12028,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         elif lag_echo:
             terminal.feed_child(b"\x7f" * keys.count("BackSpace"))
         self.harness.send_key(KEY_ENTER)
-        expected = "привета\n" if success else "gh\n" if change_echo else "\n"
+        expected = "привета\n" if success else "ghbdtn"[:6 - expected_erases] + "\n"
         self.pump_until(lambda: received.exists() and received.read_bytes() == expected.encode(),
                         "exact canonical PTY input")
         if new_copy is None:
@@ -11990,6 +12041,15 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_vte_expired_erase_proof_refreshes_once(self) -> None:
         self.check_vte_counted_proof("erase")
+
+    def test_vte_expired_first_erase_proof_refreshes_once(self) -> None:
+        self.check_vte_counted_proof("first-erase")
+
+    def test_vte_expired_first_erase_proof_refuses_changed_echo(self) -> None:
+        self.check_vte_counted_proof("first-erase", change_echo=True)
+
+    def test_vte_expired_erase_proof_refuses_observed_caret_reversal(self) -> None:
+        self.check_vte_counted_proof("erase", advance_caret=True)
 
     def test_vte_expired_paste_proof_refreshes_once(self) -> None:
         self.check_vte_counted_proof("paste")

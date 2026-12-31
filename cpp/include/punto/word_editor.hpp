@@ -81,6 +81,7 @@ struct WordEditRequest {
   // True only when a confirmed trimEnd paste skipped separate trailing Space.
   bool trimmed_space_unrepaired = false;
   std::optional<SelectionIdentity> expected_selection_origin = {};
+  bool require_full_selection = false;
 
   [[nodiscard]] bool protected_space_inverse() const noexcept {
     return repaired_trimmed_space || trimmed_space_unrepaired;

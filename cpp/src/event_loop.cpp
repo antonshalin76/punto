@@ -2825,6 +2825,7 @@ void EventLoop::finish_word_candidate(
           std::move(candidate.editor_token);
       pending_word_edit_->expected_selection_origin =
           candidate.selection_origin;
+      pending_word_edit_->require_full_selection = candidate.select_all_window.has_value();
       return;
     }
     const auto source =
@@ -3193,13 +3194,24 @@ void EventLoop::process_word_observation(bool input_idle) {
         return;
       }
       candidate.editor_token = std::move(*child);
-      if (candidate.selection_watch) {
-        candidate.selection_origin = word_editor_->confirm_selection_for_press(
-            *candidate.selection_watch, candidate.select_all_window);
-        if (!candidate.selection_origin) {
+    }
+    if (candidate.selection_watch && !candidate.selection_origin) {
+      if (!word_editor_ || candidate.input_sequence != user_input_sequence_) {
+        raw_word_candidate_.reset();
+        return;
+      }
+      if (candidate.select_all_window &&
+          word_editor_->watch_selection_for_select_all() == candidate.selection_watch &&
+          !word_editor_->watch_selection()) {
+        if (std::chrono::steady_clock::now() >= candidate.select_all_window->second)
           raw_word_candidate_.reset();
-          return;
-        }
+        return;
+      }
+      candidate.selection_origin = word_editor_->confirm_selection_for_press(
+          *candidate.selection_watch, candidate.select_all_window);
+      if (!candidate.selection_origin) {
+        raw_word_candidate_.reset();
+        return;
       }
     }
     raw_word_candidate_->observing =

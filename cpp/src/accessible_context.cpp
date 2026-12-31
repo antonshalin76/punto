@@ -1157,6 +1157,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
              kAccessibleWordSelectionCharacters ||
          (!terminal_pinned && (before.caret <= request.expected_range->end ||
                                range != state->range_generation)) ||
+         (request.terminal_max_caret && before.caret > *request.terminal_max_caret) ||
          before.selections != 0 || epoch != state->epoch ||
          focus != state->focus_generation ||
          !state->ready || request.expected_token != editor_token())) {
@@ -1174,6 +1175,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         finish(AccessibleStatus::Stale);
         return;
       }
+      terminal_pending_caret = before.caret;
       if (range != state->range_generation) {
         if (terminal_proof_torn())
           read_terminal_metadata();
@@ -1181,7 +1183,6 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           finish(AccessibleStatus::Stale);
         return;
       }
-      terminal_pending_caret = before.caret;
       if (count == 1 && before.caret > target) {
         // The queued PTY erase has not reached the accessible caret yet.
         terminal_echo_waiting = true;
@@ -1350,13 +1351,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
               self->finish(AccessibleStatus::Stale);
               return;
             }
-            auto *proof = g_variant_ref_sink(g_variant_new(
-                "(soiiis)", self->observation.provider.c_str(),
-                self->observation.object.c_str(), before.start, before.end,
-                before.count, self->observation.range.sha256.c_str()));
-            self->observation.range.identity =
-                digest(g_variant_get_data(proof), g_variant_get_size(proof));
-            g_variant_unref(proof);
+            self->observation.range.identity = accessible_flat_selection_identity(
+                self->observation.provider, self->observation.object, before.start,
+                before.end, before.count, self->observation.range.sha256);
             if (before.start >= 0 && before.end > before.start &&
                 !self->observation.object.empty() &&
                 self->observation.object != "/") {
@@ -1367,6 +1364,11 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
           const auto verify_metadata = [self, before] {
             self->metadata(
               [self, before](Meta after) {
+                if (self->terminal_pending_caret &&
+                    after.caret > *self->terminal_pending_caret) {
+                  self->finish(AccessibleStatus::Stale);
+                  return;
+                }
                 if (self->terminal_proof_torn()) {
                   self->read_terminal_metadata();
                   return;

@@ -399,6 +399,13 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "test_current_word_long_plain_layout_immediate_undo",
             "test_current_word_long_plain_layout_same_group_undo",
             "test_current_word_long_plain_layout_space_undo",
+            "test_extensionless_maximum_word_remains_eligible",
+            "test_extensionless_selection_case_long_replay",
+            "test_extensionless_word_case_at_replay_limit",
+            "test_extensionless_selection_case_at_replay_limit",
+            "test_extensionless_word_case_paste_undo",
+            "test_extensionless_selection_case_paste_undo",
+            "test_extensionless_long_case_snapshot_refusal",
         }:
             rollback_script = (
                 'let pasteEvents=0,pasteChords=0;'
@@ -4415,7 +4422,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assert_oversized_native_word_refuses_and_recovers("a" * 128 + ".")
 
     def test_extensionless_maximum_word_remains_eligible(self):
-        self.assert_native_current_word_case("a" * 128, "A" * 128)
+        self.check_plain_case_delivery(128, selected=False, paste=True)
 
     def check_extensionless_case_reselects_after_first_stroke(self, *, selected):
         modifiers = (gtk.KEY_LEFTALT,) if selected else (gtk.KEY_LEFTCTRL,)
@@ -4497,28 +4504,84 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.assertEqual(self.plain_clipboard_snapshot(), clipboard)
 
     def test_extensionless_selection_case_long_replay(self):
-        source, expected = "a" * 128, "A" * 128
+        self.check_plain_case_delivery(128, selected=True, paste=True)
+
+    def test_extensionless_word_case_at_replay_limit(self):
+        self.check_plain_case_delivery(60, selected=False, paste=False)
+
+    def test_extensionless_selection_case_at_replay_limit(self):
+        self.check_plain_case_delivery(60, selected=True, paste=False)
+
+    def test_extensionless_word_case_paste_undo(self):
+        self.check_plain_case_delivery(61, selected=False, paste=True, undo=True)
+
+    def test_extensionless_selection_case_paste_undo(self):
+        self.check_plain_case_delivery(61, selected=True, paste=True, undo=True)
+
+    def check_plain_case_delivery(self, length, *, selected, paste, undo=False):
+        source, expected = "a" * length, "A" * length
         self.xdo("type", "--clearmodifiers", "--delay", "0", source)
-        self.pump_until(lambda: self.browser_state()[:3] == [source, 128, 128],
+        self.pump_until(lambda: self.browser_state()[:3] == [source, length, length],
                         "pre-existing long application text")
-        self.xdo("key", "ctrl+a")
-        self.pump_until(lambda: self.browser_state()[:3] == [source, 0, 128],
-                        "exact long user selection")
+        if selected:
+            self.xdo("key", "ctrl+a")
+            self.pump_until(lambda: self.browser_state()[:3] == [source, 0, length],
+                            "exact long user selection")
+        group = self.keyboard_group()
+        owner = self.clipboard_owner()
         started = time.monotonic()
-        self.send_chord((gtk.KEY_LEFTALT,))
-        self.pump_until(lambda: self.browser_state()[:3] == [expected, 128, 128],
-                        "complete long selection case replay")
-        self.wait_word_dispatches(1, "selection dispatched")
+        self.send_chord((gtk.KEY_LEFTALT if selected else gtk.KEY_LEFTCTRL,))
+        self.pump_until(lambda: self.browser_state()[:3] == [expected, length, length],
+                        "complete case change")
+        self.wait_word_dispatches(1, "case change dispatched")
         self.assertLess(time.monotonic() - started, 4.0)
+        self.assertEqual(self.browser_state()[-2], [int(paste)] * 2)
+        if not paste:
+            self.assertEqual(self.clipboard_owner(), owner)
+            self.assertNotIn("[punto-e2e] clipboard_publish", self.full_diagnostic())
+        if undo:
+            self.send_chord((gtk.KEY_LEFTCTRL,), key=gtk.KEY_Z)
+            self.wait_word_dispatches(2, "case change undone")
+            self.pump_until(lambda: self.browser_state()[:3] == [source, length, length],
+                            "complete inverse in the same field")
+            self.assertEqual(self.browser_state()[-2], [2, 2])
+            self.assertEqual(self.output_count(gtk.KEY_Z), 0)
+            expected = source
+        self.assertEqual(self.keyboard_group(), group)
         self.harness.type_word("f")
         self.pump_until(lambda: self.browser_state()[:3] ==
-                        [expected + "f", 129, 129], "next unselected key")
-        self.assertEqual(self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD),
-                         "startup clipboard baseline")
-        self.assertNotIn("[punto-e2e] clipboard_publish", self.full_diagnostic())
+                        [expected + "f", length + 1, length + 1], "next unselected key")
+        self.pump_until(lambda: self.selection_text(gtk.Gdk.SELECTION_CLIPBOARD)
+                        == "startup clipboard baseline", "case clipboard restored")
         self.assertEqual(self.output_count(gtk.KEY_PAUSE), 0)
         for key in (gtk.KEY_LEFTALT, gtk.KEY_LEFTCTRL, gtk.KEY_LEFTSHIFT):
             self.assertFalse(self.key_is_down(key))
+
+    def test_extensionless_long_case_snapshot_refusal(self):
+        source = "a" * 61
+        self.xdo("type", "--clearmodifiers", "--delay", "0", source)
+        self.xdo("key", "ctrl+a")
+        self.pump_until(lambda: self.browser_state()[:3] == [source, 0, 61],
+                        "long selection before clipboard refusal")
+        document = gtk.Gtk.TextBuffer()
+        document.set_text("formatted clipboard sentinel")
+        document.apply_tag(document.create_tag("bold", weight=700), *document.get_bounds())
+        document.select_range(*document.get_bounds())
+        clipboard = gtk.Gtk.Clipboard.get(gtk.Gdk.SELECTION_CLIPBOARD)
+        document.copy_clipboard(clipboard)
+        gtk.Gdk.flush()
+        before = self.plain_clipboard_snapshot()
+        self.assertTrue(any("rich-text" in target for target in before[1]))
+        attempts = self.word_edit_attempts()
+        self.send_chord((gtk.KEY_LEFTALT,))
+        self.pump_until(lambda: self.word_edit_attempts() > attempts,
+                        "rejected unsavable clipboard")
+        self.assertIn("rejection_stage=clipboard_snapshot_targets", self.full_diagnostic())
+        self.wait_for_fresh_dom(self.browser_state()[-1], "refused case change")
+        self.assertEqual(self.browser_state()[:3], [source, 0, 61])
+        self.assertEqual(self.browser_state()[-2], [0, 0])
+        self.assertEqual(self.dispatches(), 0)
+        self.assertEqual(self.plain_clipboard_snapshot(), before)
 
     def assert_delimiter_refusal_recovers(self, mode):
         self.xdo("key", "End")

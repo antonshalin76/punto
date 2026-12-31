@@ -536,10 +536,13 @@ int editor_callback(sd_bus_message *message, void *userdata, sd_bus_error *) {
       (read > 0 && identity_read &&
        sd_bus_message_read(message, "oi", &selection_object,
                            &selection_start_offset) > 0);
+  const bool word_position = call.scope == AccessibleScope::WordPosition;
   const bool word_start_read =
-      call.scope != AccessibleScope::Word ||
+      (!word_position && call.scope != AccessibleScope::Word) ||
       (read > 0 && sd_bus_message_read(message, "y", &at_word_start) > 0 &&
-       at_word_start <= 1);
+       at_word_start <= 1 &&
+       (!word_position ||
+        sd_bus_message_read(message, "i", &value.character_count) > 0));
   const bool typing_position_read =
       call.scope != AccessibleScope::TypingPosition ||
       (read > 0 &&
@@ -738,7 +741,8 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
   const bool selection_position = scope == AccessibleScope::Selection;
   const bool plain_selection = scope == AccessibleScope::PlainSelection;
   const bool selection = selection_position || plain_selection;
-  const bool word = scope == AccessibleScope::Word;
+  const bool word_position = scope == AccessibleScope::WordPosition;
+  const bool word = word_position || scope == AccessibleScope::Word;
   const bool terminal = scope == AccessibleScope::Terminal;
   const bool terminal_position = terminal && expected_range &&
                                  expected_range->start > 0;
@@ -839,6 +843,7 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                        : scope == AccessibleScope::Child ? "ObserveEditorOrigin"
                        : selection_position              ? "ObserveSelectionPosition"
                        : selection                       ? "ObserveSelection"
+                       : word_position                   ? "ObserveWordPosition"
                        : word                            ? "ObserveWord"
                        : terminal                        ? "ConfirmTerminalWord"
                        : inserted_body                   ? "ConfirmInsertedBody"
@@ -974,6 +979,9 @@ AccessibleObservation DesktopLayoutClient::observe_editor(
                 value.selection_start != value.range.start ||
                 value.selection_end != value.range.end ||
                 (value.range.start == 0 && !value.range.at_word_start))) ||
+      (word_position &&
+       (value.character_count < value.range.end ||
+        (value.caret != value.range.start && value.caret != value.range.end))) ||
       (scope == AccessibleScope::Child &&
        (value.caret != -1 || value.selection_start != -1 ||
         value.selection_end != -1 || value.range.start != -1 ||

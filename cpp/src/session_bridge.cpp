@@ -2014,7 +2014,8 @@ void SessionBridge::handle_method(GDBusConnection *connection,
       g_strcmp0(method, "ObserveSelectionPosition") == 0;
   const bool selection =
       selection_position || g_strcmp0(method, "ObserveSelection") == 0;
-  const bool word = g_strcmp0(method, "ObserveWord") == 0;
+  const bool word_position = g_strcmp0(method, "ObserveWordPosition") == 0;
+  const bool word = word_position || g_strcmp0(method, "ObserveWord") == 0;
   const bool terminal = g_strcmp0(method, "ConfirmTerminalWord") == 0;
   const bool inserted_body = g_strcmp0(method, "ConfirmInsertedBody") == 0;
   const bool typing_span = g_strcmp0(method, "ObserveTypingSpan") == 0;
@@ -2025,6 +2026,7 @@ void SessionBridge::handle_method(GDBusConnection *connection,
     using punto::AccessibleScope;
     const auto scope = origin_only       ? AccessibleScope::Child
                        : selection       ? AccessibleScope::Selection
+                       : word_position   ? AccessibleScope::WordPosition
                        : word            ? AccessibleScope::Word
                        : terminal        ? AccessibleScope::Terminal
                        : inserted_body   ? AccessibleScope::InsertedBody

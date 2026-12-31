@@ -7822,6 +7822,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.entry.grab_focus()
         self.pump_until(self.entry.has_focus, "original entry focused")
         self.prepare_word_editor()
+        self.wait_source_entry("original entry ready for queued replay")
         self.entry.set_text("before AB after")
         self.entry.select_region(7, 9)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "AB",
@@ -8995,6 +8996,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def test_inverse_after_explicit_selection_rejects_active_selection_on_xinput_outage(self) -> None:
         self.prepare_word_editor()
+        self.wait_source_entry("entry ready for explicit selection and undo")
         self.entry.set_text("ghbdtn other")
         self.entry.select_region(0, 6)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
@@ -14590,10 +14592,11 @@ class AccessibleContextGtkE2E(EventLoopGtkE2E):
 
     def test_accessible_word_start_is_bounded_to_a_verified_selection(self):
         helper = self.real_layout_bridge or self.helper_layout_bridge
-        def observe(token):
-            return self.accessible_call("ObserveWord", GLib.Variant("(sutsiis)", (
+        def observe(token, *, position=False):
+            method = "ObserveWordPosition" if position else "ObserveWord"
+            return self.accessible_call(method, GLib.Variant("(sutsiis)", (
                 helper.bound_helper, os.getpid(), GLib.get_monotonic_time() + 300_000,
-                token, -1, -1, "")), "(ustssottuiiiiissy)")
+                token, -1, -1, "")), "(ustssottuiiiiissyi)" if position else "(ustssottuiiiiissy)")
         word = "тест"
         for prefix, expected in (("", 1), ("a ", 1), ("я\t", 1), ("\u00a0", 1),
                                  ("🙂", 0), ("a-", 0), ("пре", 0)):
@@ -14605,10 +14608,15 @@ class AccessibleContextGtkE2E(EventLoopGtkE2E):
                 self.assertEqual(reply[0], 0)
                 self.assertEqual(reply[12:], (len(prefix), len(prefix) + len(word),
                                  hashlib.sha256(word.encode()).hexdigest(), token, expected))
+                span = observe(token, position=True)
+                self.assertEqual(span[0], 0)
+                self.assertEqual(span[9:], reply[9:] + (len(prefix + word),))
         for invalid in ("", "wrong-token"):
             self.assertNotEqual(observe(invalid)[0], 0)
+            self.assertNotEqual(observe(invalid, position=True)[0], 0)
         self.entry.set_position(-1)
         self.assertNotEqual(observe(token)[0], 0)
+        self.assertNotEqual(observe(token, position=True)[0], 0)
 
     def test_accessible_editable_terminal_origin_only_allows_echo_proof(self):
         from gi.repository import Atk

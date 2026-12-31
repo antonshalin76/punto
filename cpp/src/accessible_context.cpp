@@ -84,6 +84,13 @@ GVariant *AccessibleObservation::wire(std::string_view helper,
         selection_end, range.start, range.end, range.sha256.c_str(),
         token.c_str(), range.identity.c_str());
   }
+  if (scope == AccessibleScope::WordPosition)
+    return g_variant_new(
+        "(ustssottuiiiiissyi)", static_cast<guint>(status), identity.c_str(),
+        bus_epoch, registry_owner.c_str(), provider.c_str(), object.c_str(),
+        focus_generation, observed_us, provider_pid, caret, selection_start,
+        selection_end, range.start, range.end, range.sha256.c_str(),
+        token.c_str(), static_cast<guchar>(range.at_word_start), character_count);
   if (scope == AccessibleScope::Word)
     return g_variant_new(
         "(ustssottuiiiiissy)", static_cast<guint>(status), identity.c_str(),
@@ -197,6 +204,10 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
   bool terminal_echo_waiting = false;
   bool terminal_echo_signaled = false;
   std::optional<gint> terminal_pending_caret;
+  bool word_proof() const {
+    return request.scope == AccessibleScope::Word ||
+           request.scope == AccessibleScope::WordPosition;
+  }
   bool terminal_position() const {
     return request.scope == AccessibleScope::Terminal && request.expected_range &&
            request.expected_range->start > 0;
@@ -838,7 +849,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
                           // Chromium exposes rich editors as ENTRY (79) or
                           // editable COMBO_BOX (11) when suggestions are enabled.
                           if ((role == 79 || role == 11) && meta.count > 0 &&
-                              (self->request.scope == AccessibleScope::Word ||
+                              (self->word_proof() ||
                                self->request.scope == AccessibleScope::Range ||
                                self->request.scope ==
                                    AccessibleScope::TypingPosition ||
@@ -1172,7 +1183,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         }
       }
     }
-    const bool word = request.scope == AccessibleScope::Word;
+    const bool word = word_proof();
+    const bool word_position = request.scope == AccessibleScope::WordPosition;
     const bool terminal = request.scope == AccessibleScope::Terminal;
     const bool legacy_inserted_body =
         request.scope == AccessibleScope::InsertedBody;
@@ -1250,6 +1262,8 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     if (word &&
         (before.selections != 1 || before.start == before.end ||
          before.end - before.start > kAccessibleWordSelectionCharacters ||
+         (word_position && before.caret != before.start &&
+          before.caret != before.end) ||
          epoch != state->epoch || focus != state->focus_generation ||
          range != state->range_generation || !state->ready ||
          request.expected_token != editor_token())) {
@@ -1275,7 +1289,9 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
     observation.selection_start = before.start;
     observation.selection_end = before.end;
     observation.character_count =
-        request.scope == AccessibleScope::TypingPosition ? before.count : -1;
+        (word_position || request.scope == AccessibleScope::TypingPosition)
+            ? before.count
+            : -1;
     observation.initial_caret =
         request.scope == AccessibleScope::TypingPosition && pinned_meta
             ? pinned_meta->caret
@@ -1825,7 +1841,7 @@ struct AccessibleContext::State::Job : std::enable_shared_from_this<Job> {
         (request.scope != AccessibleScope::TypingPosition ||
          !request.expected_range);
     if ((flat_retry || same_block) &&
-        request.scope != AccessibleScope::Word &&
+        !word_proof() &&
         request.scope != AccessibleScope::Terminal &&
         request.scope != AccessibleScope::InsertedBody &&
         epoch == state->epoch && focus == state->focus_generation &&

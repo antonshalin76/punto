@@ -4097,7 +4097,8 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertIsNone(self.harness.process.poll())
 
     def assert_layout_cleanup_automatic_recovery(
-            self, renew_primary: bool = False, timeout_primary: bool = False) -> None:
+            self, renew_primary: bool = False, timeout_primary: bool = False,
+            paste_word: bool = False) -> None:
         self.prepare_word_editor()
         self.assertEqual(ipc_request(b"SET_STATUS 1\n"), b"OK ENABLED\n")
         daemon_pid = self.harness.process.pid
@@ -4136,8 +4137,19 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.layout_shortcut.arm_blocked_activation()
             self.addCleanup(self.layout_shortcut.permit_activation.set)
 
-        self.harness.type_word("ghbdtn")
-        self.harness.send_key(KEY_SPACE)
+        if paste_word:
+            self.entry.set_text("ghbdtn—")
+            self.entry.set_position(-1)
+            self.wait_source_entry("literal prefix ready")
+            self.harness.type_word("ghbdtn")
+            self.pump_until(
+                lambda: self.entry.get_text() == "ghbdtn—ghbdtn",
+                "complete literal word",
+            )
+            self.harness.send_key(KEY_PAUSE)
+        else:
+            self.harness.type_word("ghbdtn")
+            self.harness.send_key(KEY_SPACE)
         if self.real_layout_bridge is not None:
             fixture = self.real_layout_bridge
             self.pump_until(fixture.switch_committed.is_set,
@@ -4163,11 +4175,12 @@ class EventLoopGtkE2E(unittest.TestCase):
             "GTK automatic activation completed during cleanup",
         )
         release.touch(mode=0o600)
-        self.pump_until(lambda: self.entry.get_text() == "ghbdtn ",
+        unchanged = "ghbdtn—ghbdtn" if paste_word else "ghbdtn "
+        self.pump_until(lambda: self.entry.get_text() == unchanged,
                         "GTK failed automatic text remains collapsed")
         self.pump_until(
             lambda: self.entry.get_selection_bounds() == () and
-            self.entry.get_position() == 7,
+            self.entry.get_position() == len(unchanged),
             "GTK failed automatic caret restored after source text",
         )
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
@@ -4199,6 +4212,9 @@ class EventLoopGtkE2E(unittest.TestCase):
             )
             self.assertEqual(self.selection_owner(), owner)
             self.assertIsNone(self.selection_text(Gdk.SELECTION_PRIMARY))
+            if paste_word:
+                self.harness.send_key(KEY_SPACE)
+        if renew_primary and not paste_word:
             lefts = sum(phase == "press" and name == "Left"
                         for phase, name, _time in self.key_events)
             attempts = self.harness.diagnostic().count("Word edit dispatch status=")
@@ -4256,7 +4272,8 @@ class EventLoopGtkE2E(unittest.TestCase):
             for key in (KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT):
                 self.assertFalse(self.key_is_down(key))
             return
-        self.pump_until(lambda: self.entry.get_text() == "ghbdtn hello ",
+        recovered = unchanged + (" hello " if paste_word else "hello ")
+        self.pump_until(lambda: self.entry.get_text() == recovered,
                         "GTK automatic recovery needs no manual toggle")
         self.assertEqual(self.desktop_activation_count(), activations + 2)
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
@@ -4281,13 +4298,20 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assert_layout_cleanup_automatic_recovery(
             renew_primary=True, timeout_primary=True)
 
-    def test_layout_cleanup_poll_deadline_recovers_next_automatic_word(self) -> None:
+    def assert_layout_poll_deadline_recovery(self, *, paste_word: bool) -> None:
         marker = pathlib.Path("/run/punto-e2e-expire-layout-poll")
         marker.unlink(missing_ok=True)
         self.addCleanup(marker.unlink, missing_ok=True)
         marker.touch(mode=0o600)
-        self.assert_layout_cleanup_automatic_recovery(renew_primary=True)
+        self.assert_layout_cleanup_automatic_recovery(
+            renew_primary=True, paste_word=paste_word)
         self.assertFalse(marker.exists(), "layout poll deadline consumed")
+
+    def test_layout_cleanup_poll_deadline_recovers_next_automatic_word(self) -> None:
+        self.assert_layout_poll_deadline_recovery(paste_word=False)
+
+    def test_layout_cleanup_paste_deadline_recovers_next_automatic_word(self) -> None:
+        self.assert_layout_poll_deadline_recovery(paste_word=True)
 
     def arm_keyboard_observation(self, hold: bool = False) -> tuple[pathlib.Path, pathlib.Path]:
         for name in ("arm-keyboard-observation", "hold-keyboard-observation",

@@ -4698,17 +4698,18 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           }
         }
       };
+  enum class PasteRefusal { None, Clean, LayoutPreflight };
   const auto paste_replacement = [&](const SelectionRead *source, bool terminal,
                                      std::size_t erase_count = 0,
-                                     bool *clean_refusal_eligible = nullptr,
+                                     PasteRefusal *refusal = nullptr,
                                      std::optional<std::int32_t> selection_count =
                                          std::nullopt) {
-    if (clean_refusal_eligible != nullptr) {
-      *clean_refusal_eligible = false;
+    if (refusal != nullptr) {
+      *refusal = PasteRefusal::None;
     }
     const auto mark_clean_refusal = [&](bool eligible = true) {
-      if (clean_refusal_eligible != nullptr) {
-        *clean_refusal_eligible = eligible;
+      if (refusal != nullptr) {
+        *refusal = eligible ? PasteRefusal::Clean : PasteRefusal::None;
       }
     };
     const bool nested_rich_selection =
@@ -4952,7 +4953,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     }};
     outcome.rejection_stage = "paste_layout_preflight";
     if (!finish_layout()) {
-      mark_clean_refusal();
+      if (refusal != nullptr) {
+        *refusal = PasteRefusal::LayoutPreflight;
+      }
       return;
     }
     if (!renew_budget(kMacroBudget)) {
@@ -5979,6 +5982,87 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   xcb_window_t prepared_owner = XCB_WINDOW_NONE;
   std::unique_ptr<RetainedWordSelection> prepared_receipt;
   std::unique_ptr<SelectionRead> confirmed_selection;
+  const auto capture_prepared_receipt = [&] {
+    prepared_receipt = std::make_unique<RetainedWordSelection>(
+        RetainedWordSelection{*confirmed_selection, *initial_focus,
+                              lease->generation(), request.text_input_sequence,
+                              false, outcome.editor_token, editor_child});
+  };
+  const auto cleanup_failed_layout_preflight = [&] {
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    std::fprintf(stderr, "[punto-e2e] layout_first_rejection stage=%.*s\n",
+                 static_cast<int>(outcome.rejection_stage.size()),
+                 outcome.rejection_stage.data());
+#endif
+    // Failed cleanup must not orphan our confirmed temporary selection.
+    // Retain lineage only; fresh input still needs a new proven range.
+    ScopeExit failed_preparation_lineage{[&] {
+      if (prepared_receipt && !preparation_lineage_revoked &&
+          !focus_return_pending) {
+        prepared_receipt->requires_fresh_text_input = true;
+        if (revoked_word_context_ &&
+            revoked_word_context_->focus_window == *initial_focus &&
+            revoked_word_context_->session_generation == lease->generation() &&
+            revoked_word_context_->editor_child == editor_child &&
+            revoked_word_context_->text_input_sequence ==
+                request.text_input_sequence) {
+          revoked_word_context_.reset();
+        }
+        retained_word_selection_ = std::move(prepared_receipt);
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+        punto_e2e_cleanup_receipt_retained();
+#endif
+      }
+    }};
+    // A protocol error closes the transaction connection.  The XI2 interval
+    // across a replacement connection is unknowable, so do not collapse the
+    // selection.  Keep only its exact ClipboardManager identity as lineage;
+    // it cannot authorize replay of the old request.
+    if (post_bridge_keymap_connection_lost && prepared_receipt) {
+      validate_transition_raw_keys = false;
+      return;
+    }
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    const auto fixture_pause =
+        std::chrono::nanoseconds{punto_e2e_layout_cleanup_phase(0)};
+    hard_deadline += fixture_pause;
+    deadline += fixture_pause;
+#endif
+    const auto cleanup_started = Clock::now();
+    if (cleanup_started >= hard_deadline) {
+      return;
+    }
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    punto_e2e_delay_layout_cleanup();
+#endif
+    deadline = std::min(hard_deadline,
+                        cleanup_started + kDesktopLayoutCleanupBudget);
+    if (cleanup_and_retain(prepared_receipt, true, deadline) &&
+        !preparation_lineage_revoked && !focus_return_pending) {
+      if (outcome.layout_transition !=
+          DesktopLayoutTransitionState::TargetObserved) {
+        outcome.retry_policy = WordEditRetryPolicy::AfterFreshInput;
+      }
+    }
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    (void)punto_e2e_layout_cleanup_phase(2);
+#endif
+    validate_transition_raw_keys = false;
+  };
+  const auto cleanup_failed_paste_layout_preflight = [&](PasteRefusal refusal) {
+    if (refusal != PasteRefusal::LayoutPreflight || !word || inverse ||
+        kind != ActiveWindowKind::Gui ||
+        outcome.status != WordEditStatus::PreparedNotReplayed) {
+      return false;
+    }
+    if (!prepared_receipt)
+      capture_prepared_receipt();
+    validate_transition_raw_keys =
+        observe_gui_word_transition &&
+        outcome.target_layout != initial_state->group;
+    cleanup_failed_layout_preflight();
+    return true;
+  };
   std::unique_ptr<SelectionRead> prepared_selection;
   Deadline prepared_selection_since{};
   bool prepared_selection_stable = false;
@@ -6959,16 +7043,17 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
           is_plain_space_stroke(replacement->back(), outcome.target_layout)));
     if (paste_word || layout_word_paste || !replacement ||
         (paragraph_word && !direct_replay_interior_paragraph)) {
-      bool paste_clean_refusal_eligible = false;
-      paste_replacement(confirmed_selection.get(), false, 0,
-                        &paste_clean_refusal_eligible);
+      PasteRefusal refusal{};
+      paste_replacement(confirmed_selection.get(), false, 0, &refusal);
+      if (cleanup_failed_paste_layout_preflight(refusal))
+        return outcome;
       if (outcome.status == WordEditStatus::Dispatched)
         outcome.layout_word_pasted = layout_word_paste;
       if (outcome.status == WordEditStatus::PreparedNotReplayed) {
         const bool cleaned =
             cleanup_selection(*confirmed_selection, hard_deadline);
         if (cleaned && inverse && request.protected_space_inverse() &&
-            paste_clean_refusal_eligible && !preparation_lineage_revoked &&
+            refusal != PasteRefusal::None && !preparation_lineage_revoked &&
             !focus_return_pending && !cancelled && lease->valid() &&
             connection.is_open()) {
           if (group != initial_state->group) {
@@ -6997,10 +7082,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return outcome;
     }
     prepared_owner = confirmed_selection->owner;
-    prepared_receipt = std::make_unique<RetainedWordSelection>(
-        RetainedWordSelection{*confirmed_selection, *initial_focus,
-                              lease->generation(), request.text_input_sequence,
-                              false, outcome.editor_token, editor_child});
+    capture_prepared_receipt();
   }
 
   {
@@ -7008,68 +7090,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     validate_transition_raw_keys =
         observe_gui_word_transition &&
         outcome.target_layout != initial_state->group;
-    const bool layout_ready = finish_layout();
-    if (!layout_ready) {
-#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-      std::fprintf(stderr, "[punto-e2e] layout_first_rejection stage=%.*s\n",
-                   static_cast<int>(outcome.rejection_stage.size()),
-                   outcome.rejection_stage.data());
-#endif
-      // Failed cleanup must not orphan our confirmed temporary selection.
-      // Retain lineage only; fresh input still needs a new proven range.
-      ScopeExit failed_preparation_lineage{[&] {
-        if (prepared_receipt && !preparation_lineage_revoked &&
-            !focus_return_pending) {
-          prepared_receipt->requires_fresh_text_input = true;
-          if (revoked_word_context_ &&
-              revoked_word_context_->focus_window == *initial_focus &&
-              revoked_word_context_->session_generation ==
-                  lease->generation() &&
-              revoked_word_context_->editor_child == editor_child &&
-              revoked_word_context_->text_input_sequence ==
-                  request.text_input_sequence) {
-            revoked_word_context_.reset();
-          }
-          retained_word_selection_ = std::move(prepared_receipt);
-#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-          punto_e2e_cleanup_receipt_retained();
-#endif
-        }
-      }};
-      // A protocol error closes the transaction connection.  The XI2 interval
-      // across a replacement connection is unknowable, so do not collapse the
-      // selection.  Keep only its exact ClipboardManager identity as lineage;
-      // it cannot authorize replay of the old request.
-      if (post_bridge_keymap_connection_lost && prepared_receipt) {
-        validate_transition_raw_keys = false;
-        return outcome;
-      }
-#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-      const auto fixture_pause =
-          std::chrono::nanoseconds{punto_e2e_layout_cleanup_phase(0)};
-      hard_deadline += fixture_pause;
-      deadline += fixture_pause;
-#endif
-      const auto cleanup_started = Clock::now();
-      if (cleanup_started >= hard_deadline) {
-        return outcome;
-      }
-#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-      punto_e2e_delay_layout_cleanup();
-#endif
-      deadline = std::min(hard_deadline,
-                          cleanup_started + kDesktopLayoutCleanupBudget);
-      if (cleanup_and_retain(prepared_receipt, true, deadline) &&
-          !preparation_lineage_revoked && !focus_return_pending) {
-        if (outcome.layout_transition !=
-            DesktopLayoutTransitionState::TargetObserved) {
-          outcome.retry_policy = WordEditRetryPolicy::AfterFreshInput;
-        }
-      }
-#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-      (void)punto_e2e_layout_cleanup_phase(2);
-#endif
-      validate_transition_raw_keys = false;
+    if (!finish_layout()) {
+      cleanup_failed_layout_preflight();
       return outcome;
     }
     validate_transition_raw_keys = false;
@@ -7099,8 +7121,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (held_tab_paste) {
       // GTK retains the source widget for a whole paste, unlike later key
       // strokes that a nested deletion handler can deliver to a new focus.
-      paste_replacement(&prepared_receipt->selection, false);
-      if (outcome.status == WordEditStatus::PreparedNotReplayed) {
+      PasteRefusal refusal{};
+      paste_replacement(&prepared_receipt->selection, false, 0, &refusal);
+      if (!cleanup_failed_paste_layout_preflight(refusal) &&
+          outcome.status == WordEditStatus::PreparedNotReplayed) {
         (void)cleanup_and_retain(prepared_receipt, true, hard_deadline);
       }
       return outcome;

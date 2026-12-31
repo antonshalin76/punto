@@ -1308,8 +1308,8 @@ public:
 
   bool poll_valid(BoundedXcbConnection &connection,
                   Deadline limit = Deadline::max(),
-                  bool *limit_reached = nullptr) {
-    return poll_events(connection, limit, false, limit_reached);
+                  bool *settlement_expired = nullptr) {
+    return poll_events(connection, limit, false, settlement_expired);
   }
 
   RawKeyHistoryResult observe_raw_keys(
@@ -1447,9 +1447,9 @@ private:
   }
 
   bool poll_events(BoundedXcbConnection &connection, Deadline limit,
-                   bool ignore_focus_out, bool *limit_reached = nullptr) {
-    if (limit_reached)
-      *limit_reached = false;
+                   bool ignore_focus_out, bool *settlement_expired = nullptr) {
+    if (settlement_expired)
+      *settlement_expired = false;
     if (invalidated_ || !subscribed_ || !connection.is_open() ||
         connection.get() != connection_) {
       invalidated_ = true;
@@ -1470,18 +1470,24 @@ private:
         invalidated_ = true;
         return false;
       }
-      if (now >= limit) {
-        if (limit_reached)
-          *limit_reached = true;
+      const bool expired = now >= limit;
+      if (expired && !settlement_expired) {
         return false;
       }
-      auto *event = xcb_poll_for_event(connection.get());
+      // Settling can still use events already read alongside a reply.
+      auto *event = expired ? xcb_poll_for_queued_event(connection.get())
+                            : xcb_poll_for_event(connection.get());
       if (event == nullptr) {
         if (xcb_connection_has_error(connection.get()) != 0) {
           invalidated_ = true;
           return false;
         }
-        return true;
+        if (settlement_expired) {
+          if (has_intervening_input())
+            return false;
+          *settlement_expired = expired;
+        }
+        return !expired;
       }
       const bool button = reject_raw_button(event);
       const bool invalid = is_invalidation_event(event);
@@ -3399,6 +3405,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     FocusChanged,
     PointerObservation,
     PointerChanged,
+    KeyboardChanged,
   };
   StableContextFailure stable_context_failure = StableContextFailure::None;
   std::optional<x11_detail::XcbOperationResult>
@@ -3406,6 +3413,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   std::optional<x11_detail::XcbOperationResult> diagnostic_focus_result;
   std::optional<xcb_window_t> diagnostic_focus_reply;
   bool focus_return_pending = false;
+  bool settlement_poll_expired = false;
   const auto handle_stable_observation_failure =
       [&](x11_detail::XcbOperationResult result, bool interrupted_wait_is_safe,
           bool retain_on_timeout) {
@@ -3422,6 +3430,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
   const auto stable_context_matches = [&](bool interrupted_wait_is_safe = false,
                                           bool allow_focus_transition = false,
                                           bool retain_on_timeout = false) {
+    const bool settling_receipt = current_receipt_active &&
+                                  outcome.status == WordEditStatus::Dispatched;
     stable_context_failure = StableContextFailure::None;
     stable_context_observation_result.reset();
     diagnostic_focus_result.reset();
@@ -3471,6 +3481,8 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (focus_changed) {
       focus_return_pending = true;
     }
+    if (settling_receipt && Clock::now() >= deadline)
+      return false;
     x11_detail::XcbOperationResult pointer_result{};
     const auto pointer_sequence =
         xcb_query_pointer(connection.get(), *initial_focus).sequence;
@@ -3483,8 +3495,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     constexpr std::uint16_t buttons = XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 |
                                       XCB_BUTTON_MASK_3 | XCB_BUTTON_MASK_4 |
                                       XCB_BUTTON_MASK_5;
-    // Core pointer state also carries the XKB group. idle_layout validates
-    // keyboard state against the group selected by this executor.
     if (!current) {
       stable_context_failure = StableContextFailure::PointerObservation;
       stable_context_observation_result = pointer_result;
@@ -3508,7 +3518,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     if (current_receipt_active && punto_e2e_expire_post_dispatch_poll())
       deadline = Clock::now();
 #endif
-    bool poll_expired = false;
+    // Core state exposes effective modifiers in bits 0-7 and group in 13-14.
+    // A later XKB reply cannot erase a change already visible here.
+    if (settling_receipt &&
+        (static_cast<std::uint8_t>(current->mask) != initial_state->locked_mods ||
+         ((current->mask >> 13U) & 3) != group)) {
+      stable_context_failure = StableContextFailure::KeyboardChanged;
+      invalidate_retained_context();
+      return false;
+    }
     if (allow_focus_transition) {
       if (!keyboard_binding.confirm_focus_at(connection, focus_sequence,
                                              deadline)) {
@@ -3523,11 +3541,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         }
         return false;
       }
-    } else if (!keyboard_binding.poll_valid(connection, deadline, &poll_expired)) {
-      // During post-dispatch settling a deadline ends observation. It is
-      // not evidence of a focus change. The next edit revalidates the receipt.
-      if (poll_expired && current_receipt_active && interrupted_wait_is_safe &&
-          lease->valid() && !focus_return_pending)
+    } else if (!keyboard_binding.poll_valid(
+                   connection, deadline,
+                   settling_receipt ? &settlement_poll_expired : nullptr)) {
+      if (settlement_poll_expired && lease->valid() && !focus_return_pending)
         return false;
       stable_context_failure = (!connection.is_open() || !lease->valid())
                                    ? StableContextFailure::Session
@@ -3583,6 +3600,9 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       report_context_failure(outcome.rejection_stage);
       return false;
     }
+    if (current_receipt_active && outcome.status == WordEditStatus::Dispatched &&
+        Clock::now() >= deadline)
+      return false;
     x11_detail::XcbOperationResult layout_result{};
     const auto observed =
         idle_layout(connection, keyboard_binding, allowed_locks, deadline,
@@ -7185,9 +7205,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
 #endif
     // Server acceptance can precede the client's processing of the replacement.
     // Let our prepared selection settle before another word macro's preflight.
-    while (prepared_owner != XCB_WINDOW_NONE && context_matches(true)) {
+    while (prepared_owner != XCB_WINDOW_NONE && context_matches(true, true) &&
+           Clock::now() < deadline) {
       x11_detail::XcbOperationResult owner_result{};
-      const auto current_owner = reply<xcb_get_selection_owner_reply_t>(
+      const auto current_owner = read_reply<xcb_get_selection_owner_reply_t>(
           connection,
           xcb_get_selection_owner(connection.get(), XCB_ATOM_PRIMARY).sequence,
           deadline, &owner_result);
@@ -7206,6 +7227,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       if (!wait(Clock::now() + std::chrono::milliseconds{1})) {
         break;
       }
+    }
+    if (retained_word_selection_ && Clock::now() >= deadline &&
+        !settlement_poll_expired) {
+      if (lease->valid() && !focus_return_pending) {
+        (void)keyboard_binding.poll_valid(connection, deadline,
+                                          &settlement_poll_expired);
+      }
+      if (!settlement_poll_expired)
+        invalidate_retained_context();
     }
     current_receipt_active = false;
   }

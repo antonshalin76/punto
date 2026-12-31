@@ -5010,7 +5010,7 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "punto-e2e-expire-post-dispatch-poll")
 
     def assert_post_dispatch_context_change_invalidates_new_receipt(
-            self, *, after_retained, change, restore):
+            self, *, after_retained, change, restore, expire_poll=False):
         authority = (self.harness.process.pid,
                      gtk.process_start_time(self.harness.process.pid),
                      self.clipboard_owner(),
@@ -5037,10 +5037,18 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.pump_until(markers["punto-e2e-after-word-dispatch"].exists,
                         "successful replay reached post-dispatch settlement")
         change()
+        expiry_marker = None
+        if expire_poll:
+            expiry_marker = pathlib.Path("/run", "punto-e2e-expire-post-dispatch-poll")
+            expiry_marker.unlink(missing_ok=True)
+            expiry_marker.touch(mode=0o600)
+            self.addCleanup(expiry_marker.unlink, missing_ok=True)
         markers["punto-e2e-release-after-word-dispatch"].touch(mode=0o600)
         dispatch = 2 if after_retained else 1
         text = "ghbdtn" if after_retained else "привет"
         self.wait_word_dispatches(dispatch, "successful dispatch completes after context change")
+        if expiry_marker is not None:
+            self.assertFalse(expiry_marker.exists(), f"{expiry_marker.name} was not reached")
         self.pump_until(lambda: self.browser_state()[:3] == [text, 6, 6],
                         "successful replay is visible after context change")
         restore()
@@ -5074,11 +5082,12 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             restore=restore_focus,
         )
 
-    def post_dispatch_lock_change(self, after_retained):
+    def post_dispatch_lock_change(self, after_retained, *, expire_poll=False):
         self.assert_post_dispatch_context_change_invalidates_new_receipt(
             after_retained=after_retained,
             change=lambda: self.keyboard_locks(2),
             restore=lambda: self.keyboard_locks(0),
+            expire_poll=expire_poll,
         )
 
     def test_post_dispatch_pointer_change_invalidates_first_receipt(self):
@@ -5098,6 +5107,9 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
 
     def test_post_dispatch_lock_change_invalidates_retained_receipt(self):
         self.post_dispatch_lock_change(True)
+
+    def test_post_dispatch_lock_change_at_poll_deadline_invalidates_retained_receipt(self):
+        self.post_dispatch_lock_change(True, expire_poll=True)
 
     def test_correction_uses_desktop_layout_shortcut(self):
         self.first_manual_conversion()

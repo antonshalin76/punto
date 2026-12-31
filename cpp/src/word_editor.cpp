@@ -57,7 +57,7 @@ extern "C" void punto_e2e_before_terminal_activation();
 extern "C" void punto_e2e_before_repair_tap();
 extern "C" std::int64_t punto_e2e_after_paste_delivered(void (*pump)(void *),
                                                         void *owner);
-extern "C" void punto_e2e_after_word_dispatch();
+extern "C" void punto_e2e_after_word_dispatch(bool before_state);
 extern "C" bool punto_e2e_expire_post_dispatch_poll();
 extern "C" void punto_e2e_before_clipboard_open();
 extern "C" void punto_e2e_before_post_dispatch_wait();
@@ -3600,14 +3600,27 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       report_context_failure(outcome.rejection_stage);
       return false;
     }
-    if (current_receipt_active && outcome.status == WordEditStatus::Dispatched &&
-        Clock::now() >= deadline)
-      return false;
+    const bool settling_receipt = current_receipt_active &&
+                                  outcome.status == WordEditStatus::Dispatched;
+    if (settling_receipt) {
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+      punto_e2e_after_word_dispatch(true);
+#endif
+      if (Clock::now() >= deadline)
+        return false;
+    }
     x11_detail::XcbOperationResult layout_result{};
-    const auto observed =
-        idle_layout(connection, keyboard_binding, allowed_locks, deadline,
-                    &layout_result, &context_keyboard_snapshot,
-                    retain_on_timeout);
+    // Settlement reads must keep the input fence from the completed edit.
+    const auto observed = settling_receipt
+                              ? idle_layout(connection, allowed_locks, deadline,
+                                            &layout_result,
+                                            &context_keyboard_snapshot,
+                                            retain_on_timeout)
+                              : idle_layout(connection, keyboard_binding,
+                                            allowed_locks, deadline,
+                                            &layout_result,
+                                            &context_keyboard_snapshot,
+                                            retain_on_timeout);
     context_layout_result = layout_result;
     if (!observed) {
       if (observation_failure_invalidates(layout_result,
@@ -7201,7 +7214,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     retained_word_selection_ = std::move(prepared_receipt);
     current_receipt_active = retained_word_selection_ != nullptr;
 #if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
-    punto_e2e_after_word_dispatch();
+    punto_e2e_after_word_dispatch(false);
 #endif
     // Server acceptance can precede the client's processing of the replacement.
     // Let our prepared selection settle before another word macro's preflight.
@@ -7228,10 +7241,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         break;
       }
     }
-    if (retained_word_selection_ && Clock::now() >= deadline &&
-        !settlement_poll_expired) {
+    if (retained_word_selection_ && !settlement_poll_expired) {
       if (lease->valid() && !focus_return_pending) {
-        (void)keyboard_binding.poll_valid(connection, deadline,
+        // Replies can queue events after the last poll, even on normal exit.
+        (void)keyboard_binding.poll_valid(connection, Clock::now(),
                                           &settlement_poll_expired);
       }
       if (!settlement_poll_expired)

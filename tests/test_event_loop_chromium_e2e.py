@@ -5010,7 +5010,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             "punto-e2e-expire-post-dispatch-poll")
 
     def assert_post_dispatch_context_change_invalidates_new_receipt(
-            self, *, after_retained, change, restore, expire_poll=False):
+            self, *, after_retained, change, restore=None, before_state=False,
+            expiry_marker_name=None):
         authority = (self.harness.process.pid,
                      gtk.process_start_time(self.harness.process.pid),
                      self.clipboard_owner(),
@@ -5021,8 +5022,10 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.harness.type_word("ghbdtn")
             self.pump_until(lambda: self.browser_state()[:3] == ["ghbdtn", 6, 6],
                             "browser source before first dispatch")
+        arm = ("punto-e2e-arm-before-post-dispatch-state" if before_state
+               else "punto-e2e-arm-after-word-dispatch")
         marker_names = (
-            "punto-e2e-arm-after-word-dispatch",
+            arm,
             "punto-e2e-after-word-dispatch",
             "punto-e2e-release-after-word-dispatch",
         )
@@ -5032,14 +5035,14 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.addCleanup(marker.unlink, missing_ok=True)
         self.addCleanup(markers["punto-e2e-release-after-word-dispatch"].touch,
                         exist_ok=True)
-        markers["punto-e2e-arm-after-word-dispatch"].touch(mode=0o600)
+        markers[arm].touch(mode=0o600)
         self.harness.send_key(gtk.KEY_PAUSE)
         self.pump_until(markers["punto-e2e-after-word-dispatch"].exists,
                         "successful replay reached post-dispatch settlement")
         change()
         expiry_marker = None
-        if expire_poll:
-            expiry_marker = pathlib.Path("/run", "punto-e2e-expire-post-dispatch-poll")
+        if expiry_marker_name is not None:
+            expiry_marker = pathlib.Path("/run", expiry_marker_name)
             expiry_marker.unlink(missing_ok=True)
             expiry_marker.touch(mode=0o600)
             self.addCleanup(expiry_marker.unlink, missing_ok=True)
@@ -5051,7 +5054,8 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             self.assertFalse(expiry_marker.exists(), f"{expiry_marker.name} was not reached")
         self.pump_until(lambda: self.browser_state()[:3] == [text, 6, 6],
                         "successful replay is visible after context change")
-        restore()
+        if restore is not None:
+            restore()
         self.assert_pause_rejected()
         self.assert_pause_rejected()
         self.assert_fresh_physical_manual_recovery(authority)
@@ -5082,12 +5086,19 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
             restore=restore_focus,
         )
 
-    def post_dispatch_lock_change(self, after_retained, *, expire_poll=False):
+    def post_dispatch_lock_change(self, after_retained, *, before_state=False,
+                                  expiry_marker_name=None):
+        def change():
+            self.keyboard_locks(2)
+            if before_state:
+                self.keyboard_locks(0)
+
         self.assert_post_dispatch_context_change_invalidates_new_receipt(
             after_retained=after_retained,
-            change=lambda: self.keyboard_locks(2),
-            restore=lambda: self.keyboard_locks(0),
-            expire_poll=expire_poll,
+            change=change,
+            restore=None if before_state else lambda: self.keyboard_locks(0),
+            before_state=before_state,
+            expiry_marker_name=expiry_marker_name,
         )
 
     def test_post_dispatch_pointer_change_invalidates_first_receipt(self):
@@ -5109,7 +5120,16 @@ class ChromiumE2E(gtk.EventLoopGtkE2E):
         self.post_dispatch_lock_change(True)
 
     def test_post_dispatch_lock_change_at_poll_deadline_invalidates_retained_receipt(self):
-        self.post_dispatch_lock_change(True, expire_poll=True)
+        self.post_dispatch_lock_change(
+            True, expiry_marker_name="punto-e2e-expire-post-dispatch-poll")
+
+    def test_post_dispatch_restored_lock_before_state_invalidates_retained_receipt(self):
+        self.post_dispatch_lock_change(True, before_state=True)
+
+    def test_post_dispatch_restored_lock_before_state_invalidates_receipt_at_deadline(self):
+        self.post_dispatch_lock_change(
+            True, before_state=True,
+            expiry_marker_name="punto-e2e-expire-in-post-dispatch-wait")
 
     def test_correction_uses_desktop_layout_shortcut(self):
         self.first_manual_conversion()

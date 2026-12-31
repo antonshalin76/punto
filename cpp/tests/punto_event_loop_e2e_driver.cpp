@@ -459,13 +459,15 @@ extern "C" void punto_e2e_after_x11_session_commit(const char *session_id) {
   }
 }
 
-extern "C" void punto_e2e_after_word_dispatch() {
-  if (consume_private_fault_marker(
+extern "C" void punto_e2e_after_word_dispatch(bool before_state) {
+  if (!before_state && consume_private_fault_marker(
           "/run/punto-e2e-expire-before-post-dispatch-context")) {
     std::this_thread::sleep_for(std::chrono::milliseconds{350});
     return;
   }
-  if (!consume_private_fault_marker("/run/punto-e2e-arm-after-word-dispatch")) {
+  const char *arm = before_state ? "/run/punto-e2e-arm-before-post-dispatch-state"
+                                 : "/run/punto-e2e-arm-after-word-dispatch";
+  if (!consume_private_fault_marker(arm)) {
     return;
   }
   mark_private_macro_event("/run/punto-e2e-after-word-dispatch");

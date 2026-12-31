@@ -2231,17 +2231,22 @@ class EventLoopGtkE2E(unittest.TestCase):
         block.touch(mode=0o600)
         self.pump_until(blocked.exists, "periodic session refresh held", timeout=4.5)
         progress = int(self.stats_fields()[1]["x11_last_progress_ms"])
-        snapshots = diagnostic().count("[fixture] session_snapshot")
         self.set_desktop_layout(1)
         self.assertEqual(self.keyboard_group(), 1)
+        offset = len(self.harness.stderr)
+
+        def fresh_group() -> bytes | None:
+            data = self.harness.stderr[offset:]
+            value, end, _ = data.partition(b"[fixture] session_snapshot group=")[2].partition(b"\n")
+            return bytes(value) if end else None
+
         block.unlink()
         self.pump_until(
-            lambda: diagnostic().count("[fixture] session_snapshot") > snapshots,
+            lambda: fresh_group() is not None,
             "fresh actual session snapshot after releasing refresh",
         )
         self.assertEqual(
-            diagnostic().rsplit("[fixture] session_snapshot group=", 1)[1][0],
-            "1", "session refresh must sample current XKB, not a startup constant",
+            fresh_group(), b"1", "session refresh must sample current XKB, not a startup constant",
         )
         self.pump_until(
             lambda: int(self.stats_fields()[1]["x11_last_progress_ms"]) > progress
@@ -2929,6 +2934,11 @@ class EventLoopGtkE2E(unittest.TestCase):
             lambda: self.selection_text(Gdk.SELECTION_PRIMARY) is None,
             "empty primary selection",
         )
+
+    def prepare_entry_selection(self) -> None:
+        # Programmatic selections can precede the first idle AT-SPI probe.
+        self.prepare_word_editor()
+        self.wait_source_entry("selection source Entry focus")
 
     def real_layout_bridge_manual_correction(self) -> None:
         self.prepare_word_editor()
@@ -5134,7 +5144,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.show_all()
         self.entry.grab_focus()
         self.pump_until(self.entry.has_focus, "moving range editor focus")
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn ghbdtn")
         if explicit:
             self.entry.select_region(0, 6)
@@ -6512,8 +6522,7 @@ class EventLoopGtkE2E(unittest.TestCase):
     def assert_selection_correction(self, source: str, replacement: str,
                                     modifiers: tuple[int, ...], *,
                                     paste: bool = False) -> None:
-        self.prepare_word_editor()
-        self.wait_source_entry("selection source Entry focus")
+        self.prepare_entry_selection()
         clipboard_owner = self.selection_owner("CLIPBOARD")
         pastes = []
         handler = self.entry.connect("paste-clipboard", lambda _editor: pastes.append(True))
@@ -6570,7 +6579,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertFalse(self.key_is_down(KEY_LEFTSHIFT))
 
     def test_shift_press_and_pause_in_one_frame_change_selection(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("first ghbdtn")
         self.entry.select_region(6, 12)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
@@ -6684,7 +6693,7 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "fresh press corrects the selection")
 
     def prepare_released_primary(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn")
         self.entry.select_region(0, -1)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
@@ -6699,7 +6708,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
     def check_selection_at_press(self, *, buffered: bool, expire: bool = False,
                                  empty: bool = False) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         original = "first ghbdtn"
         self.entry.set_text(original)
         if empty:
@@ -6732,8 +6741,7 @@ class EventLoopGtkE2E(unittest.TestCase):
                         "fresh command corrects the new selection")
 
     def test_selection_layout_long_plain_paste_and_immediate_inverse(self) -> None:
-        self.prepare_word_editor()
-        self.wait_source_entry("long selection source Entry focus")
+        self.prepare_entry_selection()
         source = "a" * 147
         self.entry.set_text("before " + source + " after")
         self.entry.select_region(7, 7 + len(source))
@@ -6770,7 +6778,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             "a!@#$%^&*()", 0, 'ф!"№;%:?*()', 1, selected=True)
 
     def test_selection_layout_derives_shift_under_caps_lock(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.keyboard_locks(2)
         self.entry.set_text("бБ")
         self.entry.select_region(0, -1)
@@ -7227,7 +7235,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertIsNone(self.harness.process.poll())
 
     def test_selection_paste_accepts_maximum_utf8_source_range(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         source = "ф" * 2046 + "🙂"
         replacement = "a" * 2046 + "🙂"
         self.assertEqual(len(source.encode("utf-8")), 4096)
@@ -7279,7 +7287,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.wait_word_dispatches(2, "post-limit recovery dispatched")
 
     def assert_selection_uses_reasserting_desktop_owner(self, source_group: int) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.set_desktop_layout(source_group)
         self.enable_desktop_reassertion()
         activations = self.desktop_activation_count()
@@ -7334,7 +7342,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.desktop_activation_count(), activations)
 
     def test_plain_paste_accelerator_keeps_ru_layout(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.set_desktop_layout(1)
         self.layout_shortcut.enabled = False
         self.layout_shortcut.reassert_source = True
@@ -7411,7 +7419,7 @@ class EventLoopGtkE2E(unittest.TestCase):
     def assert_selection_change_before_first_write_refuses_and_recovers(
             self, boundary: str, paste: bool = True, word: bool = False,
             same_range: bool = False) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         if boundary in ("after-replay-layout", "before-paste-publication"):
             self.set_desktop_layout(1)
         status = 1 if word else (0 if boundary in ("after-replay-layout", "before-paste-publication") else 1)
@@ -7546,7 +7554,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             "after-replay-layout", paste=False, word=True)
 
     def test_selection_layout_stall_refuses_before_replay(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn")
         self.entry.select_region(0, 6)
         self.pump_until(
@@ -7568,7 +7576,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.layout_shortcut.activations, 0)
 
     def test_selection_paste_same_layout_does_not_require_desktop_toggle(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.set_desktop_layout(1)
         self.entry.set_text("AbC")
         self.entry.select_region(0, 3)
@@ -7589,7 +7597,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "1")
 
     def real_layout_bridge_selection_tolerates_slow_desktop_transitions(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         daemon_pid = self.harness.process.pid
         self.entry.set_text("ghbdtn")
         self.entry.select_region(0, 6)
@@ -7629,7 +7637,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertIsNone(self.harness.process.poll())
 
     def test_selection_layout_legacy_grab_disturbance_refuses(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn")
         self.entry.select_region(0, 6)
         self.pump_until(
@@ -7658,7 +7666,7 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.assertFalse(self.key_is_down(key))
 
     def real_layout_bridge_selection_disturbance_refuses_and_recovers(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn suffix")
         self.entry.select_region(0, 6)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
@@ -7702,7 +7710,7 @@ class EventLoopGtkE2E(unittest.TestCase):
 
 
     def test_selection_layout_never_retargets_adjacent_duplicate(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("aa suffix")
         self.entry.select_region(0, 1)
         self.pump_until(
@@ -7721,7 +7729,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.stats_fields()[1]["word_dispatches"], "0")
 
     def test_selection_layout_activation_limit_refuses_before_replay(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn")
         self.entry.select_region(0, 6)
         self.pump_until(
@@ -7753,7 +7761,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.check_selection_case_replay_interruption(click=True)
 
     def check_selection_case_replay_interruption(self, *, click: bool) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("before AB after")
         self.entry.select_region(7, 9)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "AB",
@@ -7821,8 +7829,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.window.show_all()
         self.entry.grab_focus()
         self.pump_until(self.entry.has_focus, "original entry focused")
-        self.prepare_word_editor()
-        self.wait_source_entry("original entry ready for queued replay")
+        self.prepare_entry_selection()
         self.entry.set_text("before AB after")
         self.entry.select_region(7, 9)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "AB",
@@ -7901,8 +7908,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.set_selection(Gdk.SELECTION_CLIPBOARD, "plain clipboard")
 
     def prepare_selected_case_paste(self) -> None:
-        self.prepare_word_editor()
-        self.wait_source_entry("selected paste source Entry focus")
+        self.prepare_entry_selection()
         self.entry.set_text(PASTE_CASE_ORIGINAL)
         self.entry.select_region(*PASTE_CASE_BOUNDS)
         self.pump_until(
@@ -8566,7 +8572,7 @@ class EventLoopGtkE2E(unittest.TestCase):
     def assert_layout_follows_actual_source(self, source: str, desktop_group: int,
                                           expected: str, target_group: int,
                                           *, selected: bool = False) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.assertEqual(ipc_request(b"SET_STATUS 0\n"), b"OK DISABLED\n")
         self.entry.set_text(source)
         self.entry.set_position(-1)
@@ -8888,7 +8894,7 @@ class EventLoopGtkE2E(unittest.TestCase):
                          "startup clipboard baseline")
 
     def test_selected_combining_mark_and_space_keep_plain_text(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         source = "Cafe\u0301 "
         self.entry.set_text("before " + source + "after")
         self.entry.select_region(7, 7 + len(source))
@@ -8955,7 +8961,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.output_count(KEY_Z, 0), 0)
 
     def test_inverse_restores_exact_explicit_selection_inside_word(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("leftghbdtnright")
         self.entry.select_region(4, 10)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
@@ -8970,7 +8976,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.output_count(KEY_Z, 1), 0)
 
     def test_inverse_after_explicit_selection_rejects_moved_duplicate_word(self) -> None:
-        self.prepare_word_editor()
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn привет")
         self.entry.select_region(0, 6)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",
@@ -8995,8 +9001,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         self.assertEqual(self.output_count(KEY_Z, 1), 0)
 
     def test_inverse_after_explicit_selection_rejects_active_selection_on_xinput_outage(self) -> None:
-        self.prepare_word_editor()
-        self.wait_source_entry("entry ready for explicit selection and undo")
+        self.prepare_entry_selection()
         self.entry.set_text("ghbdtn other")
         self.entry.select_region(0, 6)
         self.pump_until(lambda: self.selection_text(Gdk.SELECTION_PRIMARY) == "ghbdtn",

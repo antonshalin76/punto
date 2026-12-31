@@ -1628,8 +1628,9 @@ punto::x11_detail::ProbeResult probe_test_session() {
     info.observed_keyboard_layout = group;
   }
 
-  std::cerr << "[fixture] session_snapshot group="
-            << info.observed_keyboard_layout << "\n";
+  // Emit one record so other threads cannot log between the label and value.
+  std::cerr << "[fixture] session_snapshot group=" +
+                   std::to_string(info.observed_keyboard_layout) + "\n";
   return {punto::x11_detail::ProbeStatus::Healthy, std::move(info)};
 }
 

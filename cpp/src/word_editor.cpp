@@ -4500,11 +4500,11 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                    !editor_matches(std::nullopt, &matched_observed_us)) {
           return reject("selection_source_editor");
         }
-        if (refreshed)
-          source = *current;
         if (!lease->valid() ||
             !keyboard_binding.poll_valid(connection, deadline))
           return reject("selection_source_context_after");
+        if (refreshed)
+          source = *current;
         if (observed_us != nullptr)
           *observed_us = matched_observed_us;
         return true;
@@ -4699,7 +4699,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
         }
       };
   enum class PasteRefusal { None, Clean, LayoutPreflight };
-  const auto paste_replacement = [&](const SelectionRead *source, bool terminal,
+  const auto paste_replacement = [&](SelectionRead *source, bool terminal,
                                      std::size_t erase_count = 0,
                                      PasteRefusal *refusal = nullptr,
                                      std::optional<std::int32_t> selection_count =
@@ -4845,15 +4845,15 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return;
     }
     outcome.rejection_stage = "selection_confirmation";
-    std::optional<SelectionRead> confirmed;
     if (source) {
-      confirmed = clipboard_->get_text_with_owner(Selection::Primary, deadline);
-      if (!confirmed || !same_selection(*source, *confirmed)) {
+      const auto current =
+          clipboard_->get_text_with_owner(Selection::Primary, deadline);
+      if (!current || !same_selection(*source, *current)) {
         return;
       }
     }
     const auto primary_still_matches = [&] {
-      if (!confirmed) {
+      if (!source) {
         return true;
       }
       const auto check_deadline =
@@ -4861,7 +4861,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return clipboard_ && clipboard_->is_open() &&
              Clock::now() < check_deadline &&
              clipboard_->selection_identity_matches(
-                 Selection::Primary, *confirmed, check_deadline);
+                 Selection::Primary, *source, check_deadline);
     };
     bool source_pinned = false;
     const auto source_matches = [&](Deadline *admit_until = nullptr,
@@ -4877,14 +4877,14 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
                    static_cast<int>(outcome.rejection_stage.size()),
                    outcome.rejection_stage.data());
 #endif
-      if (!confirmed && erase_count != 0) {
+      if (!source && erase_count != 0) {
         return terminal_child_matches(admit_until);
       }
       const auto proof_started = Clock::now();
       std::uint64_t observed_us = 0;
       const bool matched =
-          confirmed
-              ? selection_source_matches(*confirmed, SelectionCheck::Paste,
+          source
+              ? selection_source_matches(*source, SelectionCheck::Paste,
                                          !source_pinned, &observed_us,
                                          source_paragraph_count)
               : (context_matches() &&
@@ -4924,6 +4924,12 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       }
       return true;
     };
+#if defined(PUNTO_EVENT_LOOP_E2E_TESTING)
+    if (source && word && !inverse && kind == ActiveWindowKind::Gui &&
+        outcome.status == WordEditStatus::PreparedNotReplayed) {
+      (void)punto_e2e_layout_cleanup_phase(4);
+    }
+#endif
     if (!source_matches()) {
       return;
     }
@@ -4977,7 +4983,6 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     prepared->previous = *previous_clipboard;
     prepared->retirement_deadline = Clock::now() + kPendingPasteNoReceiptBudget +
                                     kPendingPasteReceiptMaxBudget;
-    const auto *pinned_primary = confirmed ? &*confirmed : nullptr;
     const bool protected_publication =
         trimmed_spec.has_value() || request.expected_selection_origin.has_value();
     const InputIdleFunction admit_raw_input = [&](Deadline limit) {
@@ -4989,7 +4994,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
     outcome.rejection_stage = "clipboard_ownership";
     prepared->publication = clipboard_->set_payload_if_owner(
         Selection::Clipboard, prepared->previous.origin, replacement_payload,
-        deadline, !inverse, pinned_primary,
+        deadline, !inverse, source,
         protected_publication ? &admit_idle_input : &admit_raw_input, true);
     if (!prepared->publication.submitted &&
         prepared->publication.retryable_prewrite_timeout) {
@@ -5019,7 +5024,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       outcome.rejection_stage = "clipboard_ownership";
       prepared->publication = clipboard_->set_payload_if_owner(
           Selection::Clipboard, prepared->previous.origin, replacement_payload,
-          deadline, false, pinned_primary, &admit_idle_input, true);
+          deadline, false, source, &admit_idle_input, true);
     }
     if (!prepared->publication.submitted) {
       mark_clean_refusal();
@@ -5058,8 +5063,7 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return;
     }
     const auto receipt = clipboard_->arm_paste_receipt(
-        Selection::Clipboard, *active_client, generation, deadline,
-        confirmed ? &*confirmed : nullptr);
+        Selection::Clipboard, *active_client, generation, deadline, source);
     if (!receipt) {
       mark_clean_refusal(primary_still_matches());
       return;
@@ -5080,10 +5084,10 @@ WordEditOutcome WordEditor::execute(const WordEditRequest &request) {
       return;
     }
     const bool context_ready =
-        erase_count == 0 && confirmed
+        erase_count == 0 && source
             ? clipboard_time() && context_matches() &&
                   clipboard_->selection_identity_matches(Selection::Primary,
-                                                         *confirmed, deadline) &&
+                                                         *source, deadline) &&
                   (!terminal || terminal_child_matches())
             : source_matches();
     if (!context_ready) {

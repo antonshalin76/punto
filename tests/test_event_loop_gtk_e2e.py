@@ -4113,15 +4113,48 @@ class EventLoopGtkE2E(unittest.TestCase):
                     (event.owner, event.selection_time)),
             )
             self.addCleanup(primary.disconnect, handler)
-        phase = 1
-        arm = pathlib.Path(f"/run/punto-e2e-arm-layout-cleanup-phase-{phase}")
-        reached = pathlib.Path(
-            f"/run/punto-e2e-layout-cleanup-phase-{phase}-reached")
-        release = pathlib.Path(
-            f"/run/punto-e2e-release-layout-cleanup-phase-{phase}")
-        for marker in (arm, reached, release):
-            marker.unlink(missing_ok=True)
-            self.addCleanup(marker.unlink, missing_ok=True)
+
+        def arm_cleanup_phase(phase: int) -> tuple[pathlib.Path, pathlib.Path]:
+            arm = pathlib.Path(f"/run/punto-e2e-arm-layout-cleanup-phase-{phase}")
+            reached = pathlib.Path(
+                f"/run/punto-e2e-layout-cleanup-phase-{phase}-reached")
+            release = pathlib.Path(
+                f"/run/punto-e2e-release-layout-cleanup-phase-{phase}")
+            for marker in (arm, reached, release):
+                marker.unlink(missing_ok=True)
+                self.addCleanup(marker.unlink, missing_ok=True)
+            arm.touch(mode=0o600)
+            return reached, release
+
+        def renew_gtk_primary(expected: str | None) -> None:
+            owner = self.selection_owner()
+            self.assertNotEqual(owner, 0)
+            self.pump_until(
+                lambda: any(window and window.get_xid() == owner
+                            for window, _stamp in ownership),
+                "real PRIMARY ownership event for the GTK window",
+            )
+            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), expected)
+            owner_window, old_stamp = next(
+                (window, stamp) for window, stamp in reversed(ownership)
+                if window and window.get_xid() == owner
+            )
+            previous_events = len(ownership)
+            self.assertTrue(Gdk.selection_owner_set_for_display(
+                Gdk.Display.get_default(), owner_window, Gdk.SELECTION_PRIMARY,
+                Gdk.CURRENT_TIME, False,
+            ))
+            Gdk.flush()
+            self.pump_until(
+                lambda: any(window and window.get_xid() == owner and
+                            stamp != old_stamp
+                            for window, stamp in ownership[previous_events:]),
+                "same GTK connection renews actual server PRIMARY identity",
+            )
+            self.assertEqual(self.selection_owner(), owner)
+            self.assertEqual(self.selection_text(Gdk.SELECTION_PRIMARY), expected)
+
+        reached, release = arm_cleanup_phase(1)
         receipt_arm = pathlib.Path("/run/punto-e2e-arm-cleanup-receipt-retained")
         receipt_retained = pathlib.Path("/run/punto-e2e-cleanup-receipt-retained")
         if renew_primary:
@@ -4129,7 +4162,6 @@ class EventLoopGtkE2E(unittest.TestCase):
                 marker.unlink(missing_ok=True)
                 self.addCleanup(marker.unlink, missing_ok=True)
             receipt_arm.touch(mode=0o600)
-        arm.touch(mode=0o600)
         if self.real_layout_bridge is not None:
             self.addCleanup(self.real_layout_bridge.release_result_loss)
             self.real_layout_bridge.arm_result_loss()
@@ -4137,16 +4169,28 @@ class EventLoopGtkE2E(unittest.TestCase):
             self.layout_shortcut.arm_blocked_activation()
             self.addCleanup(self.layout_shortcut.permit_activation.set)
 
+        unchanged = "ghbdtn—ghbdtn" if paste_word else "ghbdtn "
         if paste_word:
             self.entry.set_text("ghbdtn—")
             self.entry.set_position(-1)
             self.wait_source_entry("literal prefix ready")
             self.harness.type_word("ghbdtn")
             self.pump_until(
-                lambda: self.entry.get_text() == "ghbdtn—ghbdtn",
+                lambda: self.entry.get_text() == unchanged,
                 "complete literal word",
             )
+            source_gate = arm_cleanup_phase(4) if renew_primary else None
             self.harness.send_key(KEY_PAUSE)
+            if source_gate is not None:
+                source_reached, source_release = source_gate
+                self.pump_until(source_reached.exists,
+                                "first paste source validation reached")
+                self.assertEqual(self.entry.get_selection_bounds(),
+                                 (0, len(unchanged)))
+                renew_gtk_primary(unchanged)
+                self.assertEqual(self.entry.get_selection_bounds(),
+                                 (0, len(unchanged)))
+                source_release.touch(mode=0o600)
         else:
             self.harness.type_word("ghbdtn")
             self.harness.send_key(KEY_SPACE)
@@ -4175,7 +4219,6 @@ class EventLoopGtkE2E(unittest.TestCase):
             "GTK automatic activation completed during cleanup",
         )
         release.touch(mode=0o600)
-        unchanged = "ghbdtn—ghbdtn" if paste_word else "ghbdtn "
         self.pump_until(lambda: self.entry.get_text() == unchanged,
                         "GTK failed automatic text remains collapsed")
         self.pump_until(
@@ -4188,30 +4231,7 @@ class EventLoopGtkE2E(unittest.TestCase):
         if renew_primary:
             self.pump_until(receipt_retained.exists,
                             "service-owned cleanup identity retained")
-            owner = self.selection_owner()
-            self.assertNotEqual(owner, 0)
-            self.pump_until(
-                lambda: any(window and window.get_xid() == owner
-                            for window, _stamp in ownership),
-                "real PRIMARY ownership event for the retained GTK window",
-            )
-            owner_window, old_stamp = next(
-                (window, stamp) for window, stamp in reversed(ownership)
-                if window and window.get_xid() == owner
-            )
-            self.assertIsNone(self.selection_text(Gdk.SELECTION_PRIMARY))
-            self.assertTrue(Gdk.selection_owner_set_for_display(
-                Gdk.Display.get_default(), owner_window, Gdk.SELECTION_PRIMARY,
-                Gdk.CURRENT_TIME, False,
-            ))
-            Gdk.flush()
-            self.pump_until(
-                lambda: any(window and window.get_xid() == owner and
-                            stamp != old_stamp for window, stamp in ownership),
-                "same GTK connection renews actual server PRIMARY identity",
-            )
-            self.assertEqual(self.selection_owner(), owner)
-            self.assertIsNone(self.selection_text(Gdk.SELECTION_PRIMARY))
+            renew_gtk_primary(None)
             if paste_word:
                 self.harness.send_key(KEY_SPACE)
         if renew_primary and not paste_word:
